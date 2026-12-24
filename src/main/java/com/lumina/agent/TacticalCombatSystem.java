@@ -212,7 +212,7 @@ public final class TacticalCombatSystem {
             if (Pathfinder.isHazard(level, step1) || Pathfinder.isHazard(level, step1.below()) || isNearCliffOrLava(level, step1)) {
                 hardVetoRing[s] = true;
                 dangerRing[s] += 2.5;
-            } else if (!Pathfinder.isPassable(level, step1) && !Pathfinder.isStandable(level, step1.above(), false)) {
+            } else if (!Pathfinder.isPassable(level, step1) && !Pathfinder.isLowWalkableBlock(level, step1) && !Pathfinder.isStandable(level, step1.above(), false)) {
                 dangerRing[s] += 1.0;
             }
             if (Pathfinder.isHazard(level, step2) || isNearCliffOrLava(level, step2)) {
@@ -924,6 +924,9 @@ public final class TacticalCombatSystem {
         }
         if (Pathfinder.isWater(level, at) || (Pathfinder.isWater(level, at.below()) && Pathfinder.isPassable(level, at))) {
             return '~';
+        }
+        if (Pathfinder.isLowWalkableBlock(level, at)) {
+            return '.';
         }
         if (!Pathfinder.isPassable(level, at)) {
             if (Pathfinder.isStandable(level, at.above(), false) && Pathfinder.isPassable(level, at.above(2))) {

@@ -158,7 +158,6 @@ public final class Pathfinder {
                 if (isPassable(level, flat)) {
                     for (int drop = 1; drop <= MAX_DROP_SCAN; drop++) {
                         BlockPos dropPos = new BlockPos(nx, cur.pos.getY() - drop, nz);
-                        if (!isPassable(level, dropPos)) break; // Hit solid ceiling/wall
 
                         if (isWater(level, dropPos)) {
                             // Water pool landing: 0 damage from any height!
@@ -188,6 +187,8 @@ public final class Pathfinder {
                             }
                             break;
                         }
+
+                        if (!isPassable(level, dropPos)) break; // Hit solid ceiling/wall
                     }
                 }
 
@@ -216,7 +217,8 @@ public final class Pathfinder {
             for (int[] dir : DIAGONAL) {
                 BlockPos c1 = cur.pos.offset(dir[0], 0, 0);
                 BlockPos c2 = cur.pos.offset(0, 0, dir[1]);
-                if (isPassable(level, c1) && isPassable(level, c2)) {
+                if ((isPassable(level, c1) || isLowWalkableBlock(level, c1))
+                    && (isPassable(level, c2) || isLowWalkableBlock(level, c2))) {
                     BlockPos diag = cur.pos.offset(dir[0], 0, dir[1]);
                     tryNeighbor(level, cur, diag, StepType.WALK, 1.414, goal, dyWeight, caps.allowFly(), avoided, open, bestG, closed);
                 }
@@ -285,12 +287,43 @@ public final class Pathfinder {
         return path;
     }
 
+    /**
+     * Returns the walkable top-surface offset inside a block (e.g. 0.5 for bottom slabs, 0.0 for air/fluids/doors).
+     */
+    public static double getSupportHeight(ServerLevel level, BlockPos pos) {
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir() || isWater(level, pos) || isInteractiveDoorOrGate(level, pos) || isClimbable(level, pos)) {
+            return 0.0;
+        }
+        VoxelShape shape = state.getCollisionShape(level, pos);
+        return shape.isEmpty() ? 0.0 : shape.max(Direction.Axis.Y);
+    }
+
+    /**
+     * True for low walkable surfaces within a cell (bottom slabs, carpets, thin snow, bottom trapdoors)
+     * whose collision top is in (0, 0.55] and have passable space directly above.
+     */
+    public static boolean isLowWalkableBlock(ServerLevel level, BlockPos pos) {
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir() || isHazard(level, pos) || isInteractiveDoorOrGate(level, pos) || isClimbable(level, pos)) {
+            return false;
+        }
+        double h = getSupportHeight(level, pos);
+        return h > 0.0 && h <= 0.55 && isPassable(level, pos.above());
+    }
+
     public static boolean isStandable(ServerLevel level, BlockPos pos, boolean allowFly) {
+        // Bottom slabs / carpets / thin snow occupy pos itself: treat pos as the canonical standable node
+        if (!isHazard(level, pos) && isLowWalkableBlock(level, pos)) {
+            return true;
+        }
         if (!isPassable(level, pos)) return false;
         if (allowFly || isWater(level, pos) || isClimbable(level, pos)) return true;
         BlockState below = level.getBlockState(pos.below());
         if (below.isAir()) return false;
         if (isClimbable(level, pos.below())) return true;
+        // Avoid duplicating a bottom slab as two stacked nodes (pos.below() is already standable on its own)
+        if (isLowWalkableBlock(level, pos.below())) return false;
         // Never treat the top of a 1.5-block-tall fence/wall as standable from ground level
         if (isTallBarrier(level, pos.below())) return false;
         VoxelShape shape = below.getCollisionShape(level, pos.below());

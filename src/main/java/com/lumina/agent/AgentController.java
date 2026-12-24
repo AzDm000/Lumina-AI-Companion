@@ -2080,9 +2080,10 @@ public final class AgentController {
             if (hDist <= 2.4 && hDist >= 0.9) {
                 bot.jumpFromGround();
             }
-        } else if (waypoint.getY() > bot.getY() + 0.55 && bot.onGround()
+        } else if ((waypoint.getY() + Pathfinder.getSupportHeight(bot.serverLevel(), waypoint)) > bot.getY() + 0.55
+            && bot.onGround()
             && Pathfinder.isPassable(bot.serverLevel(), bot.blockPosition().above())) {
-            // Only jump when step-up exceeds vanilla 0.6 auto-step height (smoothly walk up slabs/stairs!)
+            // Only jump when step-up exceeds vanilla 0.6 auto-step height (smoothly walk across/up half-slabs & stairs!)
             bot.setJumping(true);
         } else if (bot.onGround() && !bot.isInWater()
             && step.type() == Pathfinder.StepType.WALK
@@ -2197,6 +2198,10 @@ public final class AgentController {
 
         if (Pathfinder.isHazard(level, probe) || Pathfinder.isHazard(level, probe.below())) {
             return true;
+        }
+        // Allow stepping from a bottom slab up onto an adjacent full block (0.5m step)
+        if (!Pathfinder.isTallBarrier(level, probe) && Pathfinder.isStandable(level, probe.above(), false)) {
+            return false;
         }
         // Safe if there is solid standable ground or water within 3 blocks below probe
         for (int dy = 0; dy <= 3; dy++) {

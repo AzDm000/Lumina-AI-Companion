@@ -10,8 +10,10 @@ import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.level.GameRules;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -29,6 +31,17 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             BridgeServer.start(server);
+            // Defer to first server tick so WorldManager/Fantasy finishes loading custom dimensions
+            server.execute(() -> {
+                for (ServerLevel lvl : server.getAllLevels()) {
+                    String dimId = lvl.dimension().location().toString();
+                    if ("minecraft:mainland".equals(dimId) || "minecraft:lostland".equals(dimId)) {
+                        lvl.getGameRules().getRule(GameRules.RULE_KEEPINVENTORY).set(true, server);
+                        boolean verified = lvl.getGameRules().getBoolean(GameRules.RULE_KEEPINVENTORY);
+                        LOGGER.info("[LuminaAgent] Enabled keepInventory=true on custom dimension {} (verified={})", dimId, verified);
+                    }
+                }
+            });
             LOGGER.info("[LuminaAgent] v4.0 initialized (bot={}, model={}, bridge={}:{})",
                 AgentConfig.get().botName, AgentConfig.get().modelKey,
                 AgentConfig.get().bridgeBind, AgentConfig.get().bridgePort);
