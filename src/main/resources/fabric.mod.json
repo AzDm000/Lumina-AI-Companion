@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "lumina_agent",
+  "version": "${version}",
+  "name": "Lumina Agent",
+  "description": "Server-side AI companion (Deepseek / DaFeiYu Winter) with 0.9-block hitbox, auto-sleep lifecycle, motion/combat reflex, Ledger sensitive audit, and external brain bridge.",
+  "authors": ["Lumina"],
+  "environment": "server",
+  "entrypoints": {
+    "server": [
+      "com.lumina.agent.LuminaAgentMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

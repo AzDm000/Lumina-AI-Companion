@@ -1,0 +1,5 @@
+.gradle/
+build/
+src/main/java/com/lumina/agent.zip
+*.log
+
