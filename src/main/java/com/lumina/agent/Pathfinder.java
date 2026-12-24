@@ -13,6 +13,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.LadderBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.VineBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluids;
@@ -425,6 +426,8 @@ public final class Pathfinder {
                         return false;
                     }
                     if (isInteractiveDoorOrGate(level, mp) || isClimbable(level, mp)) continue;
+                    // Hand-openable open (vertical) trapdoors can be flipped flat to walk through
+                    if (isHandOpenableTrapdoor(state) && state.getValue(TrapDoorBlock.OPEN)) continue;
                     VoxelShape shape = state.getCollisionShape(level, mp);
                     if (shape.isEmpty()) continue;
                     for (AABB bb : shape.toAabbs()) {
@@ -459,6 +462,9 @@ public final class Pathfinder {
         if (isHazard(level, bp) || (Math.abs(surfY - Math.floor(surfY)) < 0.05 && isHazard(level, bp.below()))) return;
 
         double penalty = isWater(level, bp) ? 0.5 : (isInteractiveDoorOrGate(level, bp) ? 0.4 : 0.0);
+        if (isHandOpenableTrapdoor(level.getBlockState(bp)) && level.getBlockState(bp).getValue(TrapDoorBlock.OPEN)) {
+            penalty += 0.5;
+        }
         penalty += specialBlockPenalty(level, bp) + specialBlockPenalty(level, bp.below());
         if (avoided.contains(bp)) penalty += 18.0;
 
@@ -574,6 +580,10 @@ public final class Pathfinder {
         List<Entity> vehicles = level.getEntities((Entity) null, box,
             e -> e.isAlive() && (e instanceof AbstractBoat || e instanceof AbstractMinecart || e instanceof AbstractHorse));
         return !vehicles.isEmpty();
+    }
+
+    public static boolean isHandOpenableTrapdoor(BlockState state) {
+        return state.getBlock() instanceof TrapDoorBlock && state.getBlock() != Blocks.IRON_TRAPDOOR;
     }
 
     public static boolean isInteractiveDoorOrGate(ServerLevel level, BlockPos pos) {

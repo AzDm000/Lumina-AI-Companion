@@ -1868,6 +1868,30 @@ public final class AgentController {
         } else if (state.getBlock() instanceof FenceGateBlock && !state.getValue(FenceGateBlock.OPEN)) {
             level.setBlock(pos, state.setValue(FenceGateBlock.OPEN, true), 10);
             bot.swing(InteractionHand.MAIN_HAND, true);
+        } else if (Pathfinder.isHandOpenableTrapdoor(state) && state.getValue(TrapDoorBlock.OPEN)) {
+            // Vertical open trapdoor blocking horizontal passage -> flip it flat to walk through!
+            level.setBlock(pos, state.setValue(TrapDoorBlock.OPEN, false), 10);
+            bot.swing(InteractionHand.MAIN_HAND, true);
+        }
+    }
+
+    private void tryOpenTrapdoorVertical(BlockPos pos) {
+        ServerLevel level = bot.serverLevel();
+        BlockState state = level.getBlockState(pos);
+        if (Pathfinder.isHandOpenableTrapdoor(state) && !state.getValue(TrapDoorBlock.OPEN)) {
+            level.setBlock(pos, state.setValue(TrapDoorBlock.OPEN, true), 10);
+            bot.swing(InteractionHand.MAIN_HAND, true);
+        }
+    }
+
+    private void tryOpenDoorOrGateAlong(double dirX, double dirZ) {
+        BlockPos cur = bot.blockPosition();
+        BlockPos ahead = BlockPos.containing(bot.getX() + dirX * 0.95, bot.getY(), bot.getZ() + dirZ * 0.95);
+        tryOpenDoorOrGate(cur);
+        tryOpenDoorOrGate(cur.above());
+        if (!ahead.equals(cur)) {
+            tryOpenDoorOrGate(ahead);
+            tryOpenDoorOrGate(ahead.above());
         }
     }
 
@@ -2164,6 +2188,11 @@ public final class AgentController {
         BlockPos waypoint = step.pos();
         tryOpenDoorOrGate(waypoint);
         tryOpenDoorOrGate(waypoint.above());
+        if (waypoint.getY() != bot.blockPosition().getY() || bot.onClimbable()) {
+            tryOpenTrapdoorVertical(waypoint);
+            tryOpenTrapdoorVertical(bot.blockPosition().above());
+            tryOpenTrapdoorVertical(bot.blockPosition().below());
+        }
         tryDeployBoatInWater(dest);
 
         // For PLACE_BRIDGE: NEVER step forward into thin air until the support block beneath waypoint is actually solid!
@@ -2397,6 +2426,7 @@ public final class AgentController {
         bot.setSprinting(sprint && combat.getSprintResetTicks() == 0 && !sneak && forwardInput > 0.55f);
 
         if (bot.horizontalCollision) {
+            tryOpenDoorOrGateAlong(norm.x, norm.z);
             if (bot.onGround()) {
                 if (canJumpStepAhead(norm.x, norm.z)) {
                     bot.setJumping(true);
@@ -2454,8 +2484,11 @@ public final class AgentController {
         bot.zza = 1.0f;
         bot.setSprinting(true);
         if (bot.horizontalCollision) {
+            double h = Math.hypot(dx, dz);
+            if (h > 0.05) {
+                tryOpenDoorOrGateAlong(dx / h, dz / h);
+            }
             if (bot.onGround()) {
-                double h = Math.hypot(dx, dz);
                 if (h > 0.05 && canJumpStepAhead(dx / h, dz / h)) {
                     bot.setJumping(true);
                 }

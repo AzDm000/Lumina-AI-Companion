@@ -406,7 +406,9 @@ public final class CombatBehavior {
             || choice.mode() == WeaponArsenal.WeaponMode.SHOOT_CROSSBOW
             || choice.mode() == WeaponArsenal.WeaponMode.THROW_TRIDENT;
 
-        if (!suppressMainHand && isRangedMode && bot.hasLineOfSight(target)) {
+        boolean canHitPhysically = hasPhysicalAttackLine(bot, target);
+
+        if (!suppressMainHand && isRangedMode && canHitPhysically) {
             if (choice.slot() >= 0 && choice.slot() < 9 && bot.getInventory().selected != choice.slot()) {
                 cancelRangedDraw();
                 bot.getInventory().selected = choice.slot();
@@ -425,13 +427,13 @@ public final class CombatBehavior {
         arbiter.submit(ChannelArbiter.Channel.OFFHAND, 72, 2, "combat_shield",
             () -> tc.updateReactiveShield(bot, target, null, reachDist, false, tbb));
 
-        // MAINHAND channel: melee strike with W-Tap sprint reset & crit jump
+        // MAINHAND channel: melee strike ONLY with unobstructed COLLIDER ray (never swing through glass/bars/closed doors!)
         if (!suppressMainHand) {
             arbiter.submit(ChannelArbiter.Channel.MAINHAND, 70, 1, "combat_melee", () -> {
                 if (choice.slot() >= 0 && choice.slot() < 9 && bot.getInventory().selected != choice.slot()) {
                     bot.getInventory().selected = choice.slot();
                 }
-                if (reachDist <= 3.25 && !bot.isBlocking() && attackCooldownTicks == 0
+                if (reachDist <= 3.25 && canHitPhysically && !bot.isBlocking() && attackCooldownTicks == 0
                     && bot.getAttackStrengthScale(0.0f) >= 1.0f) {
                     if ((stance == TacticalCombatSystem.CombatStance.PRESSURE || comboFollowUpTicks > 0 || tc.isPvpDesperationBurst())
                         && !safelyElevated && bot.onGround()
@@ -465,6 +467,11 @@ public final class CombatBehavior {
                 case DISENGAGE_COVER -> 8.5;
             };
             arbiter.submit(ChannelArbiter.Channel.MOVE, 65, 0, "combat_move", () -> {
+                // If close in Euclidean distance but blocked by glass/bars/closed door, route around via A*!
+                if (!canHitPhysically && reachDist <= 4.5) {
+                    ctrl.navigateToward(target.blockPosition(), false);
+                    return;
+                }
                 // Wire pickTacticalMovePos (EQS) as macro destination hint for steering!
                 BlockPos eqsGoal = (reachDist > 4.2 || stance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER)
                     ? tc.pickTacticalMovePos(bot, target, stance, desiredDist, stance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER, bb)
@@ -743,6 +750,21 @@ public final class CombatBehavior {
             }
         }
         return best;
+    }
+
+    /**
+     * Physical COLLIDER line-of-attack check (blocks glass, glass panes, iron bars, closed doors, etc.,
+     * unlike LivingEntity.hasLineOfSight which only clips VISUAL opacity).
+     */
+    public static boolean hasPhysicalAttackLine(AgentPlayer bot, LivingEntity target) {
+        Vec3 from = bot.getEyePosition();
+        Vec3 chest = target.position().add(0.0, target.getBbHeight() * 0.55, 0.0);
+        Vec3 head = target.getEyePosition();
+        ServerLevel level = bot.serverLevel();
+        BlockHitResult chestHit = level.clip(new ClipContext(from, chest, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot));
+        if (chestHit.getType() == HitResult.Type.MISS) return true;
+        BlockHitResult headHit = level.clip(new ClipContext(from, head, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot));
+        return headHit.getType() == HitResult.Type.MISS;
     }
 
     public int countTridentsInInventory() {
