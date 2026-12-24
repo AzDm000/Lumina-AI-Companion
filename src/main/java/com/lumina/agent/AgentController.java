@@ -177,6 +177,13 @@ public final class AgentController {
     private boolean hasIdleAnchor = false;
     private long lastPassiveMoveEmitMs = 0;
     private int recentActiveTicks = 0; // Grace window after combat/strafe/respawn so residual momentum isn't misread as a push!
+    // Generalized two-stage passive-displacement tracker (report only on damage or high return-path cost)
+    @Nullable private Vec3 pendingPassiveOrigin = null;
+    private long pendingPassiveAtMs = 0L;
+    private double pendingPassiveDist = 0.0;
+    private String pendingPassiveCause = "";
+    private static final long PASSIVE_DAMAGE_WINDOW_MS = 4_000L;
+    private static final long PASSIVE_EMIT_COOLDOWN_MS = 20_000L;
 
     public void resetIdleAnchor() {
         hasIdleAnchor = false;
@@ -500,6 +507,18 @@ public final class AgentController {
      */
     public boolean onDamaged(@Nullable Entity attacker, String damageType, float amount) {
         long now = System.currentTimeMillis();
+        // If a low-cost passive displacement happened recently and caused real damage within 4s, escalate to LLM now!
+        if (pendingPassiveOrigin != null && (now - pendingPassiveAtMs) <= PASSIVE_DAMAGE_WINDOW_MS
+            && (now - lastPassiveMoveEmitMs) > PASSIVE_EMIT_COOLDOWN_MS) {
+            lastPassiveMoveEmitMs = now;
+            String cause = pendingPassiveCause;
+            double dist = pendingPassiveDist;
+            pendingPassiveOrigin = null;
+            BridgeServer.emitActionEvent(bot, "passive_move",
+                String.format("被动位移 %.1f 格（原因:%s）后短时间内受到伤害（类型:%s, %.1f 点），现位于 (%d,%d,%d)，请判断干扰来源并决策",
+                    dist, cause, damageType, amount,
+                    bot.blockPosition().getX(), bot.blockPosition().getY(), bot.blockPosition().getZ()));
+        }
         if (attacker instanceof LivingEntity living && living != bot) {
             var existing = tacticalBlackboard.getBelief(living.getUUID());
             boolean isExplicitDuel = living.getUUID().equals(bb.explicitAttackUuid) || (existing != null && existing.isHostile());
@@ -522,6 +541,9 @@ public final class AgentController {
         clearInputs();
         arbiter.beginTick();
         pruneOldThreats();
+        if (pendingPassiveOrigin != null && (System.currentTimeMillis() - pendingPassiveAtMs) > PASSIVE_DAMAGE_WINDOW_MS) {
+            pendingPassiveOrigin = null;
+        }
 
         if (++senseCooldown >= 2) {
             senseCooldown = 0;
@@ -985,7 +1007,9 @@ public final class AgentController {
             bot.setXRot(Mth.lerp(0.12f, bot.getXRot(), idleTargetPitch));
         }
 
-        // 4. Passive displacement detection (water current, player pushing, fishing rod, moving minecart/boat)
+        // 4. Generalized passive displacement detection:
+        // Escalate to LLM ONLY when displacement immediately causes high return-path cost, fall/hazard risk,
+        // or subsequent damage within PASSIVE_DAMAGE_WINDOW_MS (handled in onDamaged).
         if (recentActiveTicks > 0 || bot.hurtTime > 0) {
             hasIdleAnchor = false;
             return;
@@ -997,14 +1021,44 @@ public final class AgentController {
         }
         double moved = bot.position().distanceTo(lastIdleAnchorPos);
         long now = System.currentTimeMillis();
-        if (moved >= 2.2 && now - lastPassiveMoveEmitMs > 8_000L) {
-            lastPassiveMoveEmitMs = now;
+        if (moved >= 2.2) {
             String cause = bot.isPassenger() ? "乘坐载具移动"
                 : (bot.isInWater() ? "水流推动" : "外力推动/击退");
-            lastIdleAnchorPos = bot.position();
-            BridgeServer.emitActionEvent(bot, "passive_move",
-                String.format("待机时发生被动位移 %.1f 格（原因:%s），现位于 (%d,%d,%d)",
-                    moved, cause, bot.blockPosition().getX(), bot.blockPosition().getY(), bot.blockPosition().getZ()));
+            ServerLevel lvl = bot.serverLevel();
+            BlockPos curBp = bot.blockPosition();
+            BlockPos originBp = BlockPos.containing(lastIdleAnchorPos);
+            boolean allowFly = bot.gameMode.getGameModeForPlayer() == GameType.CREATIVE && bot.getAbilities().flying;
+            Pathfinder.Capabilities caps = new Pathfinder.Capabilities(
+                allowFly, false, false, false, false,
+                bot.getHealth(), bb.acceptableHpAfterFall, hasBlockLineOfSight(originBp)
+            );
+            List<Pathfinder.PathStep> returnPath = Pathfinder.findPath(lvl, curBp, originBp, 1.5, caps);
+            double dropY = lastIdleAnchorPos.y - bot.getY();
+            boolean inHazard = Pathfinder.isHazard(lvl, curBp) || Pathfinder.isHazard(lvl, curBp.below());
+            boolean highReturnCost = inHazard
+                || dropY >= 2.5
+                || (moved >= 2.5 && returnPath.isEmpty())
+                || returnPath.size() >= Math.max(8, (int) Math.ceil(moved * 2.2));
+
+            if (highReturnCost && (now - lastPassiveMoveEmitMs) > PASSIVE_EMIT_COOLDOWN_MS) {
+                lastPassiveMoveEmitMs = now;
+                pendingPassiveOrigin = null;
+                String costReason = inHazard ? "落入危险方块"
+                    : (dropY >= 2.5 ? String.format("落差 %.1f 格", dropY)
+                    : (returnPath.isEmpty() ? "无法自行返回原位"
+                    : String.format("返回绕路需 %d 步", returnPath.size())));
+                lastIdleAnchorPos = bot.position();
+                BridgeServer.emitActionEvent(bot, "passive_move",
+                    String.format("待机时发生高代价被动位移 %.1f 格（原因:%s，后果:%s），现位于 (%d,%d,%d)",
+                        moved, cause, costReason, curBp.getX(), curBp.getY(), curBp.getZ()));
+            } else {
+                // Low-cost push (e.g. gentle current on open ground): stay silent unless damage follows within 4s
+                pendingPassiveOrigin = lastIdleAnchorPos;
+                pendingPassiveAtMs = now;
+                pendingPassiveDist = moved;
+                pendingPassiveCause = cause;
+                lastIdleAnchorPos = bot.position();
+            }
         }
     }
 

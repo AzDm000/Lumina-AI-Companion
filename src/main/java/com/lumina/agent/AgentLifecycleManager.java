@@ -193,9 +193,22 @@ public final class AgentLifecycleManager {
 
         if (nearPlayer != null) {
             targetLevel = nearPlayer.serverLevel();
-            x = nearPlayer.getX() + 1.5;
-            y = nearPlayer.getY();
-            z = nearPlayer.getZ() + 1.5;
+            BlockPos safe = findSafeStandableNear(targetLevel, nearPlayer.blockPosition(), 4);
+            if (safe != null) {
+                x = safe.getX() + 0.5;
+                y = safe.getY();
+                z = safe.getZ() + 0.5;
+            } else if (nearPlayer.onGround()) {
+                x = nearPlayer.getX();
+                y = nearPlayer.getY();
+                z = nearPlayer.getZ();
+            } else {
+                BlockPos sp = targetLevel.getSharedSpawnPos();
+                BlockPos spSafe = findSafeStandableNear(targetLevel, sp, 6);
+                x = (spSafe != null ? spSafe.getX() : sp.getX()) + 0.5;
+                y = spSafe != null ? spSafe.getY() : Math.max(targetLevel.getMinY() + 2, sp.getY() + 1.0);
+                z = (spSafe != null ? spSafe.getZ() : sp.getZ()) + 0.5;
+            }
             yaw = nearPlayer.getYRot();
         } else if (validSaved) {
             x = cfg.lastState.x;
@@ -206,9 +219,22 @@ public final class AgentLifecycleManager {
             gm = "creative".equalsIgnoreCase(cfg.lastState.gameMode) ? GameType.CREATIVE : GameType.SURVIVAL;
         } else if (fallbackAnchor != null) {
             targetLevel = fallbackAnchor.serverLevel();
-            x = fallbackAnchor.getX() + 1.5;
-            y = fallbackAnchor.getY();
-            z = fallbackAnchor.getZ() + 1.5;
+            BlockPos safe = findSafeStandableNear(targetLevel, fallbackAnchor.blockPosition(), 4);
+            if (safe != null) {
+                x = safe.getX() + 0.5;
+                y = safe.getY();
+                z = safe.getZ() + 0.5;
+            } else if (fallbackAnchor.onGround()) {
+                x = fallbackAnchor.getX();
+                y = fallbackAnchor.getY();
+                z = fallbackAnchor.getZ();
+            } else {
+                BlockPos sp = targetLevel.getSharedSpawnPos();
+                BlockPos spSafe = findSafeStandableNear(targetLevel, sp, 6);
+                x = (spSafe != null ? spSafe.getX() : sp.getX()) + 0.5;
+                y = spSafe != null ? spSafe.getY() : Math.max(targetLevel.getMinY() + 2, sp.getY() + 1.0);
+                z = (spSafe != null ? spSafe.getZ() : sp.getZ()) + 0.5;
+            }
             yaw = fallbackAnchor.getYRot();
         } else {
             BlockPos spawnPos = targetLevel.getSharedSpawnPos();
@@ -313,9 +339,22 @@ public final class AgentLifecycleManager {
             }
             if (anchor != null) {
                 targetLevel = anchor.serverLevel();
-                rx = anchor.getX() + 2.5;
-                ry = anchor.getY();
-                rz = anchor.getZ() + 2.5;
+                BlockPos safe = findSafeStandableNear(targetLevel, anchor.blockPosition(), 4);
+                if (safe != null) {
+                    rx = safe.getX() + 0.5;
+                    ry = safe.getY();
+                    rz = safe.getZ() + 0.5;
+                } else if (anchor.onGround()) {
+                    rx = anchor.getX();
+                    ry = anchor.getY();
+                    rz = anchor.getZ();
+                } else {
+                    BlockPos sp = targetLevel.getSharedSpawnPos();
+                    BlockPos spSafe = findSafeStandableNear(targetLevel, sp, 6);
+                    rx = (spSafe != null ? spSafe.getX() : sp.getX()) + 0.5;
+                    ry = spSafe != null ? spSafe.getY() : Math.max(targetLevel.getMinY() + 2, sp.getY() + 1.0);
+                    rz = (spSafe != null ? spSafe.getZ() : sp.getZ()) + 0.5;
+                }
             } else {
                 targetLevel = server.overworld();
                 BlockPos sp = targetLevel.getSharedSpawnPos();
@@ -333,6 +372,39 @@ public final class AgentLifecycleManager {
         LOGGER.info("[LuminaAgent] Respawned {} in-place at {} ({}, {}, {})",
             bot.getGameProfile().getName(), targetLevel.dimension().location(), Math.round(rx), Math.round(ry), Math.round(rz));
         BridgeServer.emitLifecycleEvent("respawned", "In-place respawn complete");
+    }
+
+    /**
+     * Searches nearby cells for a genuinely standable, non-hazard landing spot (prevents void/wall respawns).
+     * Prefers distances in [1.5, 3.0] blocks around the anchor so the bot appears neatly beside the player.
+     */
+    @Nullable
+    private static BlockPos findSafeStandableNear(ServerLevel level, BlockPos center, int radius) {
+        BlockPos best = null;
+        double bestScore = -Double.MAX_VALUE;
+        for (int r = 0; r <= radius; r++) {
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
+                    for (int dy = 2; dy >= -4; dy--) {
+                        BlockPos cand = center.offset(dx, dy, dz);
+                        if (cand.getY() < level.getMinY() + 2) continue;
+                        if (Pathfinder.isStandable(level, cand, false)
+                            && !Pathfinder.isHazard(level, cand)
+                            && !Pathfinder.isHazard(level, cand.below())) {
+                            double dist = Math.hypot(dx, dz);
+                            double score = -Math.abs(dist - 2.2) - Math.abs(dy) * 0.5;
+                            if (score > bestScore) {
+                                bestScore = score;
+                                best = cand.immutable();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return best;
     }
 
     public static void saveState(AgentPlayer bot) {

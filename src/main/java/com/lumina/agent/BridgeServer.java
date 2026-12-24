@@ -461,7 +461,11 @@ public final class BridgeServer {
                 }
                 try {
                     server.getCommands().performPrefixedCommand(
-                        server.createCommandSourceStack().withEntity(bot).withPosition(bot.position()),
+                        server.createCommandSourceStack()
+                            .withLevel(bot.serverLevel())
+                            .withEntity(bot)
+                            .withPosition(bot.position())
+                            .withRotation(bot.getRotationVector()),
                         cmd
                     );
                     LOGGER.info("[LuminaAgent] Executed admin-authorized command via {}: /{}", bot.getGameProfile().getName(), cmd);
