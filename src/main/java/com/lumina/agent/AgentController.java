@@ -38,17 +38,34 @@ import net.minecraft.world.item.TridentItem;
 import net.minecraft.world.item.component.ChargedProjectiles;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.AnvilBlock;
+import net.minecraft.world.level.block.BellBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CartographyTableBlock;
+import net.minecraft.world.level.block.ComposterBlock;
+import net.minecraft.world.level.block.CraftingTableBlock;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.GrindstoneBlock;
+import net.minecraft.world.level.block.LanternBlock;
+import net.minecraft.world.level.block.LeverBlock;
+import net.minecraft.world.level.block.LoomBlock;
+import net.minecraft.world.level.block.NoteBlock;
+import net.minecraft.world.level.block.RedstoneLampBlock;
+import net.minecraft.world.level.block.SmithingTableBlock;
+import net.minecraft.world.level.block.StonecutterBlock;
 import net.minecraft.world.level.block.SweetBerryBushBlock;
+import net.minecraft.world.level.block.TorchBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -194,13 +211,17 @@ public final class AgentController {
     private float idleTargetPitch = 0.0f;
     private boolean waitingForElevatedTarget = false;
 
-    // Idle wandering state (Elastic Home-Residency Wander around homeAnchor)
+    // Idle wandering state (Elastic Home-Residency Wander + sliding-window novelty & man-made block density drift)
     @Nullable private BlockPos homeAnchor = null;
     @Nullable private BlockPos wanderPos = null;
     @Nullable private UUID wanderFriendUuid = null;
     private int wanderCooldown = 80;
     private int wanderTimeout = 0;
     private double homeTimeRatio = 0.85; // EMA of time spent within 8 blocks of homeAnchor (0.0..1.0)
+    private final Map<Long, Long> visitedSectors = new ConcurrentHashMap<>();
+    private static final long VISIT_WINDOW_MS = 600_000L; // 10-minute sliding window
+    private int visitRecordCooldown = 0;
+    private int anchorDriftCooldown = 600; // ~30-50s between interest-center drifts
 
     // Universal task efficiency monitor (elapsed vs effective progress ticks)
     private ActiveBehavior trackedTaskBehavior = ActiveBehavior.IDLE;
@@ -250,7 +271,7 @@ public final class AgentController {
                 bot.getHealth(), Math.max(4.0f, bb.acceptableHpAfterFall - 2.0f),
                 hasBlockLineOfSight(goal)
             );
-            currentPath = Pathfinder.findPath(bot.serverLevel(), bot.blockPosition(), goal, 1.5, caps, failedWaypoints.keySet());
+            currentPath = Pathfinder.findPath(bot.serverLevel(), bot.getX(), bot.getY(), bot.getZ(), goal, 1.5, caps, failedWaypoints.keySet());
             pathIndex = 0;
             lastPathGoal = goal;
             repathCooldown = 12;
@@ -608,6 +629,14 @@ public final class AgentController {
             return;
         }
         if (homeAnchor == null) homeAnchor = bot.blockPosition();
+
+        // Record 8x8 coarse visited sector every 20 ticks for sliding-window novelty drift
+        if (++visitRecordCooldown >= 20) {
+            visitRecordCooldown = 0;
+            long nowVisit = System.currentTimeMillis();
+            visitedSectors.put(packSectorXZ(bot.blockPosition().getX(), bot.blockPosition().getZ()), nowVisit);
+            visitedSectors.entrySet().removeIf(e -> (nowVisit - e.getValue()) > VISIT_WINDOW_MS);
+        }
 
         // Update Elastic Home-Residency EMA (core zone = within 8 blocks of homeAnchor)
         boolean inHomeCore = bot.blockPosition().distSqr(homeAnchor) <= 64.0;
@@ -977,6 +1006,9 @@ public final class AgentController {
                     hasIdleAnchor = false;
                     wanderCooldown = 100 + bot.getRandom().nextInt(100);
                 }
+            } else if (--anchorDriftCooldown <= 0) {
+                anchorDriftCooldown = 600 + bot.getRandom().nextInt(400);
+                tryDriftHomeAnchor();
             } else if (--wanderCooldown <= 0) {
                 pickIdleWanderTarget();
             }
@@ -1086,6 +1118,111 @@ public final class AgentController {
         if (safeNeighbors <= 1) return Math.max(bb.followDistance, 8.5);
         if (safeNeighbors <= 3) return Math.max(bb.followDistance, 6.0);
         return bb.followDistance;
+    }
+
+    private static long packSectorXZ(int x, int z) {
+        return ((long) (x >> 3) << 32) ^ ((z >> 3) & 0xFFFFFFFFL);
+    }
+
+    /**
+     * Generalized detector for man-made functional blocks (covers all vanilla & modded BlockEntities
+     * plus stateless workstations, doors, lights, redstone controls, bells, and composters).
+     */
+    private static boolean isManMadeFunctionalBlock(BlockState state) {
+        if (state.isAir()) return false;
+        if (state.hasBlockEntity()) return true;
+        Block b = state.getBlock();
+        return b instanceof CraftingTableBlock
+            || b instanceof AnvilBlock
+            || b instanceof GrindstoneBlock
+            || b instanceof StonecutterBlock
+            || b instanceof LoomBlock
+            || b instanceof CartographyTableBlock
+            || b instanceof SmithingTableBlock
+            || b instanceof NoteBlock
+            || b instanceof DoorBlock
+            || b instanceof TrapDoorBlock
+            || b instanceof LanternBlock
+            || b instanceof TorchBlock
+            || b instanceof RedstoneLampBlock
+            || b instanceof ButtonBlock
+            || b instanceof LeverBlock
+            || b instanceof BellBlock
+            || b instanceof ComposterBlock;
+    }
+
+    /**
+     * Randomly drifts homeAnchor while biasing toward 8x8 sectors that have NOT been visited in the
+     * 10-minute sliding window and have a higher local density of man-made functional blocks.
+     */
+    private void tryDriftHomeAnchor() {
+        ServerLevel level = bot.serverLevel();
+        BlockPos origin = homeAnchor != null ? homeAnchor : bot.blockPosition();
+        long now = System.currentTimeMillis();
+
+        List<BlockPos> candidates = new ArrayList<>();
+        List<Double> weights = new ArrayList<>();
+        double totalWeight = 0.0;
+
+        for (int i = 0; i < 8; i++) {
+            double ang = (i * (Math.PI * 2.0 / 8.0)) + (bot.getRandom().nextDouble() - 0.5) * 0.45;
+            double dist = 10.0 + bot.getRandom().nextDouble() * 16.0;
+            int cx = (int) Math.round(origin.getX() + Math.cos(ang) * dist);
+            int cz = (int) Math.round(origin.getZ() + Math.sin(ang) * dist);
+
+            double surfY = Pathfinder.findBestSurfaceInColumn(level, cx, cz, origin.getY() - 5.0, origin.getY() + 6.0, origin.getY());
+            if (Double.isNaN(surfY)) continue;
+            BlockPos stand = new BlockPos(cx, (int) Math.floor(surfY + 0.01), cz);
+            if (Pathfinder.isHazard(level, stand) || Pathfinder.isHazard(level, stand.below())
+                || Pathfinder.isWater(level, stand) || Pathfinder.isWater(level, stand.below())) {
+                continue;
+            }
+
+            // Sliding-window novelty factor [0.15, 1.0]
+            Long lastVisit = visitedSectors.get(packSectorXZ(cx, cz));
+            double novelty = lastVisit == null ? 1.0 : (0.15 + 0.85 * UtilityCurves.linear(now - lastVisit, 0.0, VISIT_WINDOW_MS));
+
+            // Sparse local 5x5x5 probe (step=2) for man-made functional block density
+            int funcCount = 0;
+            BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+            for (int ox = -4; ox <= 4; ox += 2) {
+                for (int oy = -2; oy <= 2; oy += 2) {
+                    for (int oz = -4; oz <= 4; oz += 2) {
+                        mp.set(cx + ox, stand.getY() + oy, cz + oz);
+                        if (isManMadeFunctionalBlock(level.getBlockState(mp))) {
+                            funcCount++;
+                        }
+                    }
+                }
+            }
+            double density = UtilityCurves.logistic(funcCount, 2.0, 0.75);
+            double randBonus = bot.getRandom().nextDouble() * 0.45;
+            double score = (0.35 + density * 1.15) * novelty + randBonus;
+
+            candidates.add(stand);
+            weights.add(score);
+            totalWeight += score;
+        }
+
+        if (candidates.isEmpty() || totalWeight <= 0.0) {
+            pickIdleWanderTarget();
+            return;
+        }
+
+        double roll = bot.getRandom().nextDouble() * totalWeight;
+        double acc = 0.0;
+        BlockPos chosen = candidates.get(0);
+        for (int i = 0; i < candidates.size(); i++) {
+            acc += weights.get(i);
+            if (roll <= acc) {
+                chosen = candidates.get(i);
+                break;
+            }
+        }
+        homeAnchor = chosen;
+        wanderPos = chosen;
+        wanderTimeout = 160;
+        wanderCooldown = 100 + bot.getRandom().nextInt(100);
     }
 
     private void pickIdleWanderTarget() {
@@ -1960,7 +2097,7 @@ public final class AgentController {
             );
             long now = System.currentTimeMillis();
             failedWaypoints.entrySet().removeIf(e -> e.getValue() < now);
-            currentPath = Pathfinder.findPath(bot.serverLevel(), bot.blockPosition(), dest, 1.5, caps, failedWaypoints.keySet());
+            currentPath = Pathfinder.findPath(bot.serverLevel(), bot.getX(), bot.getY(), bot.getZ(), dest, 1.5, caps, failedWaypoints.keySet());
             pathIndex = 0;
             repathCooldown = 15;
             lastPathGoal = dest;
@@ -2042,15 +2179,15 @@ public final class AgentController {
             return;
         }
 
-        Vec3 wpCenter = Vec3.atBottomCenterOf(waypoint);
+        Vec3 wpCenter = new Vec3(waypoint.getX() + 0.5, step.surfaceY(), waypoint.getZ() + 0.5);
         double dx = wpCenter.x - bot.getX();
         double dz = wpCenter.z - bot.getZ();
-        if (dx * dx + dz * dz < 0.45 && Math.abs(wpCenter.y - bot.getY()) < 1.2) {
+        if (dx * dx + dz * dz < 0.45 && Math.abs(step.surfaceY() - bot.getY()) < 0.85) {
             pathIndex++;
             if (pathIndex >= currentPath.size()) return;
             step = currentPath.get(pathIndex);
             waypoint = step.pos();
-            wpCenter = Vec3.atBottomCenterOf(waypoint);
+            wpCenter = new Vec3(waypoint.getX() + 0.5, step.surfaceY(), waypoint.getZ() + 0.5);
         }
 
         boolean allowIntentionalDrop = step.type() == Pathfinder.StepType.WATER_DROP
@@ -2080,10 +2217,10 @@ public final class AgentController {
             if (hDist <= 2.4 && hDist >= 0.9) {
                 bot.jumpFromGround();
             }
-        } else if ((waypoint.getY() + Pathfinder.getSupportHeight(bot.serverLevel(), waypoint)) > bot.getY() + 0.55
+        } else if ((step.type() == Pathfinder.StepType.JUMP_STEP || (step.surfaceY() - bot.getY()) > Pathfinder.MAX_AUTO_STEP)
             && bot.onGround()
-            && Pathfinder.isPassable(bot.serverLevel(), bot.blockPosition().above())) {
-            // Only jump when step-up exceeds vanilla 0.6 auto-step height (smoothly walk across/up half-slabs & stairs!)
+            && Pathfinder.hasEntityClearance(bot.serverLevel(), bot.getX(), bot.getY() + Math.max(0.7, step.surfaceY() - bot.getY()), bot.getZ(), Pathfinder.ENTITY_WIDTH, Pathfinder.ENTITY_HEIGHT)) {
+            // Jump cleanly ONLY when 2.5D step delta is genuinely in (0.60, 1.22] and headroom is clear!
             bot.setJumping(true);
         } else if (bot.onGround() && !bot.isInWater()
             && step.type() == Pathfinder.StepType.WALK
@@ -2193,24 +2330,20 @@ public final class AgentController {
 
         double probeX = bot.getX() + (dx / horiz) * 0.85;
         double probeZ = bot.getZ() + (dz / horiz) * 0.85;
-        BlockPos probe = BlockPos.containing(probeX, bot.getY(), probeZ);
+        int px = (int) Math.floor(probeX);
+        int pz = (int) Math.floor(probeZ);
+        BlockPos probe = new BlockPos(px, (int) Math.floor(bot.getY()), pz);
         ServerLevel level = bot.serverLevel();
 
         if (Pathfinder.isHazard(level, probe) || Pathfinder.isHazard(level, probe.below())) {
             return true;
         }
-        // Allow stepping from a bottom slab up onto an adjacent full block (0.5m step)
-        if (!Pathfinder.isTallBarrier(level, probe) && Pathfinder.isStandable(level, probe.above(), false)) {
-            return false;
-        }
-        // Safe if there is solid standable ground or water within 3 blocks below probe
+        // Safe if there is water within 3 blocks below OR a reachable standable surface in [botY - 3.05, botY + 1.22]
         for (int dy = 0; dy <= 3; dy++) {
-            BlockPos check = probe.below(dy);
-            if (Pathfinder.isWater(level, check) || Pathfinder.isStandable(level, check, false)) {
-                return false;
-            }
+            if (Pathfinder.isWater(level, probe.below(dy))) return false;
         }
-        return true;
+        double surf = Pathfinder.findBestSurfaceInColumn(level, px, pz, bot.getY() - 3.05, bot.getY() + Pathfinder.MAX_JUMP_HEIGHT, bot.getY());
+        return Double.isNaN(surf);
     }
 
     /**

@@ -201,18 +201,22 @@ public final class TacticalCombatSystem {
             }
         }
 
-        // 2. Project local terrain hazards (extended probe distances: 1.4, 2.6, 3.8 blocks)
+        // 2. Project local terrain hazards using exact 2.5D column surface deltas (no slab-as-wall bugs!)
+        double botY = bot.getY();
         for (int s = 0; s < SECTORS; s++) {
             double sAng = s * (Math.PI * 2.0 / SECTORS);
             double sx = Math.cos(sAng);
             double sz = Math.sin(sAng);
-            BlockPos step1 = BlockPos.containing(bot.getX() + sx * 1.4, bot.getY(), bot.getZ() + sz * 1.4);
-            BlockPos step2 = BlockPos.containing(bot.getX() + sx * 2.6, bot.getY(), bot.getZ() + sz * 2.6);
-            BlockPos step3 = BlockPos.containing(bot.getX() + sx * 3.8, bot.getY(), bot.getZ() + sz * 3.8);
+            int x1 = (int) Math.floor(bot.getX() + sx * 1.4);
+            int z1 = (int) Math.floor(bot.getZ() + sz * 1.4);
+            BlockPos step1 = new BlockPos(x1, (int) Math.floor(botY), z1);
+            BlockPos step2 = BlockPos.containing(bot.getX() + sx * 2.6, botY, bot.getZ() + sz * 2.6);
+            BlockPos step3 = BlockPos.containing(bot.getX() + sx * 3.8, botY, bot.getZ() + sz * 3.8);
+            double surf1 = Pathfinder.findBestSurfaceInColumn(level, x1, z1, botY - 3.05, botY + Pathfinder.MAX_JUMP_HEIGHT, botY);
             if (Pathfinder.isHazard(level, step1) || Pathfinder.isHazard(level, step1.below()) || isNearCliffOrLava(level, step1)) {
                 hardVetoRing[s] = true;
                 dangerRing[s] += 2.5;
-            } else if (!Pathfinder.isPassable(level, step1) && !Pathfinder.isLowWalkableBlock(level, step1) && !Pathfinder.isStandable(level, step1.above(), false)) {
+            } else if (Double.isNaN(surf1) && !Pathfinder.isWater(level, step1)) {
                 dangerRing[s] += 1.0;
             }
             if (Pathfinder.isHazard(level, step2) || isNearCliffOrLava(level, step2)) {
@@ -925,25 +929,21 @@ public final class TacticalCombatSystem {
         if (Pathfinder.isWater(level, at) || (Pathfinder.isWater(level, at.below()) && Pathfinder.isPassable(level, at))) {
             return '~';
         }
-        if (Pathfinder.isLowWalkableBlock(level, at)) {
-            return '.';
+        double surf = Pathfinder.findBestSurfaceInColumn(level, x, z, y0 - 3.5, y0 + 2.5, y0);
+        if (!Double.isNaN(surf)) {
+            double dy = surf - y0;
+            if (dy > Pathfinder.MAX_JUMP_HEIGHT) return '#';
+            if (dy > Pathfinder.MAX_AUTO_STEP) return '^';
+            if (dy >= -0.6) return '.';
+            return 'v';
         }
         if (!Pathfinder.isPassable(level, at)) {
-            if (Pathfinder.isStandable(level, at.above(), false) && Pathfinder.isPassable(level, at.above(2))) {
-                return '^';
-            }
             return '#';
-        }
-        if (Pathfinder.isStandable(level, at, false)) {
-            return '.';
         }
         for (int drop = 1; drop <= 3; drop++) {
             BlockPos below = at.below(drop);
             if (Pathfinder.isHazard(level, below)) return '!';
             if (Pathfinder.isWater(level, below)) return '~';
-            if (Pathfinder.isStandable(level, below, false)) {
-                return 'v';
-            }
         }
         return 'V';
     }
