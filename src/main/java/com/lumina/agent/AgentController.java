@@ -2182,7 +2182,15 @@ public final class AgentController {
         Vec3 wpCenter = new Vec3(waypoint.getX() + 0.5, step.surfaceY(), waypoint.getZ() + 0.5);
         double dx = wpCenter.x - bot.getX();
         double dz = wpCenter.z - bot.getZ();
-        if (dx * dx + dz * dz < 0.45 && Math.abs(step.surfaceY() - bot.getY()) < 0.85) {
+        boolean nextNeedsClimb = false;
+        if (pathIndex + 1 < currentPath.size()) {
+            Pathfinder.PathStep nextStep = currentPath.get(pathIndex + 1);
+            nextNeedsClimb = nextStep.type() == Pathfinder.StepType.JUMP_STEP
+                || nextStep.surfaceY() > step.surfaceY() + 0.1;
+        }
+        double horizTolSq = nextNeedsClimb ? 0.22 : 0.45;
+        double vertTol = nextNeedsClimb ? 0.25 : 0.35;
+        if (dx * dx + dz * dz < horizTolSq && Math.abs(step.surfaceY() - bot.getY()) < vertTol) {
             pathIndex++;
             if (pathIndex >= currentPath.size()) return;
             step = currentPath.get(pathIndex);
@@ -2390,7 +2398,9 @@ public final class AgentController {
 
         if (bot.horizontalCollision) {
             if (bot.onGround()) {
-                bot.setJumping(true);
+                if (canJumpStepAhead(norm.x, norm.z)) {
+                    bot.setJumping(true);
+                }
             } else if (bot.isInWater()) {
                 BlockPos front = bot.blockPosition().relative(bot.getDirection());
                 if (Pathfinder.isPassable(bot.serverLevel(), front.above())
@@ -2417,6 +2427,23 @@ public final class AgentController {
         moveDirectlyToward(target);
     }
 
+    /**
+     * Only allow reflexive wall-jump on horizontalCollision when there is actually a reachable
+     * step surface in (botY + 0.15, botY + MAX_JUMP_HEIGHT] ahead with clear overhead headroom.
+     */
+    private boolean canJumpStepAhead(double dirX, double dirZ) {
+        ServerLevel level = bot.serverLevel();
+        int tx = (int) Math.floor(bot.getX() + dirX * 0.7);
+        int tz = (int) Math.floor(bot.getZ() + dirZ * 0.7);
+        double surf = Pathfinder.findBestSurfaceInColumn(
+            level, tx, tz, bot.getY() + 0.15, bot.getY() + Pathfinder.MAX_JUMP_HEIGHT, bot.getY() + 0.8
+        );
+        if (Double.isNaN(surf)) return false;
+        double dy = surf - bot.getY();
+        return Pathfinder.hasEntityClearance(level, bot.getX(), bot.getY() + Math.max(0.65, dy), bot.getZ(),
+            Pathfinder.ENTITY_WIDTH, Pathfinder.ENTITY_HEIGHT);
+    }
+
     void moveDirectlyToward(Vec3 target) {
         double dx = target.x - bot.getX();
         double dz = target.z - bot.getZ();
@@ -2428,7 +2455,10 @@ public final class AgentController {
         bot.setSprinting(true);
         if (bot.horizontalCollision) {
             if (bot.onGround()) {
-                bot.setJumping(true);
+                double h = Math.hypot(dx, dz);
+                if (h > 0.05 && canJumpStepAhead(dx / h, dz / h)) {
+                    bot.setJumping(true);
+                }
             } else if (bot.isInWater()) {
                 // Vanilla water-to-shore hop: pop cleanly onto 1-block-tall docks/steps from shallow water!
                 BlockPos front = bot.blockPosition().relative(bot.getDirection());

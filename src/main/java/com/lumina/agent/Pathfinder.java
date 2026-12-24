@@ -66,7 +66,7 @@ public final class Pathfinder {
     public static final double ENTITY_WIDTH = 0.56;
     public static final double ENTITY_HEIGHT = 0.90;
     public static final double MAX_AUTO_STEP = 0.60;
-    public static final double MAX_JUMP_HEIGHT = 1.22;
+    public static final double MAX_JUMP_HEIGHT = 1.05;
 
     private static final int MAX_NODES = 1100;
     private static final int MAX_DROP_SCAN = 14;
@@ -255,19 +255,21 @@ public final class Pathfinder {
                     tryBridgeNode(level, cur, nx, nz, Math.floor(cur.surfaceY), 6.0, goal, dyWeight, open, bestG, closed);
                 }
 
-                // 2. Sprint-jump across 1-block gap ONLY with full jump clearance
+                // 2. Sprint-jump across a genuine 1-block gap ONLY (flat/downward, never upward onto ledges/railings!)
                 int jx = cur.x + dir[0] * 2;
                 int jz = cur.z + dir[1] * 2;
-                if (hasEntityClearance(level, cur.x + 0.5, cur.surfaceY + 0.9, cur.z + 0.5, ENTITY_WIDTH, ENTITY_HEIGHT)
+                boolean isGap = !hasAnySurfaceInRange(surfaces, cur.surfaceY - 0.6, cur.surfaceY + 0.6);
+                if (isGap
+                    && hasEntityClearance(level, cur.x + 0.5, cur.surfaceY + 0.9, cur.z + 0.5, ENTITY_WIDTH, ENTITY_HEIGHT)
                     && hasEntityClearance(level, nx + 0.5, cur.surfaceY + 0.2, nz + 0.5, ENTITY_WIDTH, ENTITY_HEIGHT + 0.5)
                     && !isTallBarrier(level, flat.below()) && !isHazard(level, flat.below())) {
                     double[] landSurfs = getCachedSurfaces(level, colCache, jx, jz, yMin, yMax, caps.allowFly(), cur.surfaceY);
                     for (double landY : landSurfs) {
                         double ldy = landY - cur.surfaceY;
-                        if (ldy >= -1.2 && ldy <= 1.05) {
+                        if (ldy >= -1.2 && ldy <= 0.05) {
                             BlockPos landBp = new BlockPos(jx, (int) Math.floor(landY + 0.01), jz);
                             if (!isHazard(level, landBp)) {
-                                tryAddNode(level, cur, jx, jz, landY, StepType.SPRINT_JUMP, 2.25 + Math.max(0.0, ldy) * 0.4, goal, dyWeight, avoided, open, bestG, closed);
+                                tryAddNode(level, cur, jx, jz, landY, StepType.SPRINT_JUMP, 2.8, goal, dyWeight, avoided, open, bestG, closed);
                             }
                         }
                     }
