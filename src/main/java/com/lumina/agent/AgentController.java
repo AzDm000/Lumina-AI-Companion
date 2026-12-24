@@ -94,11 +94,10 @@ public final class AgentController {
     private final WeaponArsenal arsenal = new WeaponArsenal();
     private final TacticalBlackboard tacticalBlackboard = new TacticalBlackboard();
     private final TacticalCombatSystem tacticalCombat = new TacticalCombatSystem();
+    private final ChannelArbiter arbiter = new ChannelArbiter();
+    private final CombatBehavior combat;
     private ActiveBehavior activeBehavior = ActiveBehavior.IDLE;
 
-    // Vanilla 32-tick eating windup state (symmetric with real players!)
-    private int eatingTicks = 0;
-    private int eatingSlot = -1;
     private int senseCooldown = 0;
 
     // Distant foraging roam + return-home state
@@ -110,21 +109,7 @@ public final class AgentController {
     @Nullable private BlockPos returnHomePos = null;
     private int returnHomeTimeout = 0;
 
-    // PvP Combo state (Sprint-Reset W-Tap + Crossbow/Shield-Break follow-up window)
-    private int sprintResetTicks = 0;
-    private int comboFollowUpTicks = 0;
-
-    // Universal Movement & Water-Spin Watchdog (catches spinning/wedging across ALL mobile behaviors!)
-    private Vec3 watchdogAnchorPos = Vec3.ZERO;
-    private int watchdogTicks = 0;
-    private int watchdogStrikeCount = 0;
-    @Nullable private BlockPos waterEscapeShorePos = null;
-    private int waterEscapeTicks = 0;
-
-    // Ranged / Trident combat state
-    private int rangedDrawTicks = 0;
-    private long tridentReturnLockUntilMs = 0L;
-    private int tridentCountBeforeThrow = 0;
+    // Combat runtime moved into CombatBehavior + TacticalBlackboard (single source of truth)
     private int offhandCheckCooldown = 0;
 
     // Decision-collapse hysteresis state (prevents FOLLOW <-> PICKUP_ITEM twitching!)
@@ -175,26 +160,16 @@ public final class AgentController {
     @Nullable private BlockPos mlgWaterPickupPos = null;
     private int mlgWaterPickupDelay = 0;
 
-    // Combat & threat state
-    private final Map<UUID, Long> threats = new ConcurrentHashMap<>();
-    private final Map<UUID, Long> lastDamageNotifyMs = new ConcurrentHashMap<>();
-    private final Map<UUID, Long> detourIgnoredTargets = new ConcurrentHashMap<>();
-    @Nullable private UUID activeCombatUuid = null;
+    // Universal Movement & Water-Spin Watchdog (catches spinning/wedging across ALL mobile behaviors!)
+    private Vec3 watchdogAnchorPos = Vec3.ZERO;
+    private int watchdogTicks = 0;
+    private int watchdogStrikeCount = 0;
+    @Nullable private BlockPos waterEscapeShorePos = null;
+    private int waterEscapeTicks = 0;
 
-    // Combat Belief-State (Last Known Position + Velocity Extrapolation + Peek/LOS Seeking)
-    private static final class TargetBelief {
-        UUID uuid;
-        Vec3 lastSeenPos;
-        Vec3 lastSeenVel;
-        long lastSeenMs;
-        boolean highUrgency;
-    }
-    @Nullable private TargetBelief combatBelief = null;
-    @Nullable private BlockPos cachedPeekPos = null;
-    private int peekSampleCooldown = 0;
-    private int attackCooldownTicks = 0;
+    // Combat notification cooldown (beliefs live solely in TacticalBlackboard)
+    private final Map<UUID, Long> lastDamageNotifyMs = new ConcurrentHashMap<>();
     private int pickupCooldown = 0;
-    private int eatCooldown = 0;
     private int invOrganizeCooldown = 0;
     @Nullable private String lastFollowDimension = null;
     private boolean portalHintSentForCurrentDim = false;
@@ -243,6 +218,49 @@ public final class AgentController {
 
     public AgentController(AgentPlayer bot) {
         this.bot = bot;
+        this.combat = new CombatBehavior(this, bot);
+    }
+
+    public WeaponArsenal getArsenal() {
+        return arsenal;
+    }
+
+    public ChannelArbiter getArbiter() {
+        return arbiter;
+    }
+
+    public void markRecentCombat() {
+        this.recentCombatTicks = 200;
+    }
+
+    public Vec3 computePathLookaheadDir(BlockPos goal) {
+        if (currentPath.isEmpty() || lastPathGoal == null || lastPathGoal.distSqr(goal) > 9) {
+            boolean allowFly = bot.gameMode.getGameModeForPlayer() == GameType.CREATIVE && bot.getAbilities().flying;
+            Pathfinder.Capabilities caps = new Pathfinder.Capabilities(
+                allowFly, bb.allowHelperBlocks, countSolidBlocksInHotbar() > 0,
+                InventoryManager.findWaterBucketInHotbar(bot.getInventory()) >= 0,
+                InventoryManager.findBoatInHotbar(bot.getInventory()) >= 0,
+                bot.getHealth(), Math.max(4.0f, bb.acceptableHpAfterFall - 2.0f),
+                hasBlockLineOfSight(goal)
+            );
+            currentPath = Pathfinder.findPath(bot.serverLevel(), bot.blockPosition(), goal, 1.5, caps, failedWaypoints.keySet());
+            pathIndex = 0;
+            lastPathGoal = goal;
+            repathCooldown = 12;
+        }
+        if (currentPath.isEmpty()) {
+            Vec3 toG = Vec3.atBottomCenterOf(goal).subtract(bot.position());
+            return toG.horizontalDistanceSqr() > 0.04 ? new Vec3(toG.x, 0.0, toG.z).normalize() : Vec3.ZERO;
+        }
+        // Advance past waypoints already reached, then aim 3-4 steps ahead for smooth Path-Guided steering
+        while (pathIndex < currentPath.size() - 1
+            && Vec3.atBottomCenterOf(currentPath.get(pathIndex).pos()).distanceToSqr(bot.position()) < 1.2) {
+            pathIndex++;
+        }
+        int lookIdx = Math.min(currentPath.size() - 1, pathIndex + 3);
+        Vec3 wp = Vec3.atBottomCenterOf(currentPath.get(lookIdx).pos());
+        Vec3 delta = wp.subtract(bot.position());
+        return delta.horizontalDistanceSqr() > 0.04 ? new Vec3(delta.x, 0.0, delta.z).normalize() : Vec3.ZERO;
     }
 
     public AgentBlackboard getBlackboard() {
@@ -279,9 +297,7 @@ public final class AgentController {
     }
 
     public void registerIndirectThreat(UUID playerUuid) {
-        if (playerUuid != null) {
-            threats.put(playerUuid, System.currentTimeMillis());
-        }
+        tacticalBlackboard.markIndirectHostile(bot, playerUuid);
     }
 
     public void onPlayerInteracted(String playerName) {
@@ -371,15 +387,15 @@ public final class AgentController {
         bb.clearMovementGoals();
         bb.huntMode = AgentBlackboard.HuntMode.RETALIATE_ONLY;
         bb.huntTypes.clear();
-        threats.clear();
+        tacticalBlackboard.clearAllHostility();
+        tacticalBlackboard.perceptionQueue.clear();
+        combat.reset();
+        arbiter.reset();
         failedWaypoints.clear();
         lastDamageNotifyMs.clear();
-        combatBelief = null;
-        cachedPeekPos = null;
         currentSearchWaypoint = null;
         goalContracts.clearAll();
         clearBlockTask();
-        activeCombatUuid = null;
         activeBehavior = ActiveBehavior.IDLE;
         resetPath();
         clearInputs();
@@ -387,15 +403,14 @@ public final class AgentController {
 
     public void forgiveEntity(@Nullable UUID uuid) {
         if (uuid == null) {
-            threats.clear();
+            tacticalBlackboard.clearAllHostility();
             bb.explicitAttackUuid = null;
-            activeCombatUuid = null;
+            combat.clearActiveCombat();
             return;
         }
-        threats.remove(uuid);
         tacticalBlackboard.calmPlayer(uuid);
         if (uuid.equals(bb.explicitAttackUuid)) bb.explicitAttackUuid = null;
-        if (uuid.equals(activeCombatUuid)) activeCombatUuid = null;
+        if (uuid.equals(combat.getActiveCombatUuid())) combat.clearActiveCombat();
     }
 
     public void setGoto(BlockPos pos, double closeEnough, String reason) {
@@ -425,7 +440,10 @@ public final class AgentController {
     public void setAttack(UUID entityUuid, String reason) {
         if (bot.isPassenger()) bot.stopRiding();
         bb.explicitAttackUuid = entityUuid;
-        threats.put(entityUuid, System.currentTimeMillis());
+        Entity e = bot.serverLevel().getEntity(entityUuid);
+        if (e instanceof LivingEntity le) {
+            tacticalBlackboard.markExplicitHostile(bot, le);
+        }
         resetPath();
         selectBestWeapon();
     }
@@ -483,11 +501,9 @@ public final class AgentController {
     public boolean onDamaged(@Nullable Entity attacker, String damageType, float amount) {
         long now = System.currentTimeMillis();
         if (attacker instanceof LivingEntity living && living != bot) {
-            boolean isExplicitDuel = living.getUUID().equals(bb.explicitAttackUuid) || threats.containsKey(living.getUUID());
-            boolean becameHostile = tacticalBlackboard.onDamagedBy(bot, living, amount, isExplicitDuel);
-            if (becameHostile) {
-                threats.put(living.getUUID(), now);
-            }
+            var existing = tacticalBlackboard.getBelief(living.getUUID());
+            boolean isExplicitDuel = living.getUUID().equals(bb.explicitAttackUuid) || (existing != null && existing.isHostile());
+            tacticalBlackboard.onDamagedBy(bot, living, amount, isExplicitDuel);
             boolean isPlayer = living instanceof ServerPlayer;
             boolean criticalHp = bot.getHealth() <= bb.retreatHp;
             Long prev = lastDamageNotifyMs.get(living.getUUID());
@@ -504,16 +520,20 @@ public final class AgentController {
 
     public void tick() {
         clearInputs();
+        arbiter.beginTick();
         pruneOldThreats();
 
         if (++senseCooldown >= 2) {
             senseCooldown = 0;
-            tacticalBlackboard.tickSense(bot, bb.explicitAttackUuid, bb.huntMode);
+            tacticalBlackboard.tickSense(bot, bb.explicitAttackUuid, bb.huntMode, bb.huntTypes);
+        } else {
+            tacticalBlackboard.perceptionQueue.drainReady(System.currentTimeMillis());
         }
         // Apply brief lateral sidestep pulse on accidental friendly-fire tap (no instant grudge!)
         Vec3 ffPulse = tacticalBlackboard.consumeSidestepPulse();
         if (ffPulse.horizontalDistanceSqr() > 0.01 && activeBehavior == ActiveBehavior.IDLE) {
-            moveAlongWorldVector(ffPulse, false, false);
+            arbiter.submit(ChannelArbiter.Channel.MOVE, 30, 0, "ff_sidestep",
+                () -> moveAlongWorldVector(ffPulse, false, false));
         }
 
         // If we finished foraging far away and now have food, queue a smooth return to homeAnchor!
@@ -539,21 +559,11 @@ public final class AgentController {
             offhandCheckCooldown = 0;
             TacticalCombatSystem.manageOffhand(bot);
         }
-        // Unlock Loyalty Trident return slot reservation as soon as trident returns to inventory
-        if (tridentReturnLockUntilMs > 0L) {
-            if (System.currentTimeMillis() >= tridentReturnLockUntilMs
-                || countTridentsInInventory() >= tridentCountBeforeThrow) {
-                tridentReturnLockUntilMs = 0L;
-            }
-        }
-        if (eatCooldown > 0) eatCooldown--;
-        if (attackCooldownTicks > 0) attackCooldownTicks--;
+        combat.tickTimers();
         if (caveDigCooldown > 0) caveDigCooldown--;
         if (bucketRefillCooldown > 0) bucketRefillCooldown--;
         if (forageScanCooldown > 0) forageScanCooldown--;
         if (recentCombatTicks > 0) recentCombatTicks--;
-        if (sprintResetTicks > 0) sprintResetTicks--;
-        if (comboFollowUpTicks > 0) comboFollowUpTicks--;
 
         // Execute brief water-shore escape if Universal Watchdog caught us spinning in water!
         if (waterEscapeTicks > 0 && waterEscapeShorePos != null) {
@@ -629,53 +639,56 @@ public final class AgentController {
             return;
         }
 
-        // === 20Hz Utility AI Scorer ===
+        // === 20Hz Multi-Channel Arbitration Controller ===
         Entity followTarget = resolveFollowTarget();
-        LivingEntity bestCombatTarget = selectBestCombatTarget(followTarget);
-        LivingEntity swellingCreeper = findSwellingCreeper();
+        LivingEntity bestCombatTarget = combat.selectBestCombatTarget(followTarget);
+        LivingEntity swellingCreeper = combat.findImminentExplosive();
         boolean survivalMode = bot.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
 
         double bestScore = 5.0; // IDLE baseline
         ActiveBehavior chosen = ActiveBehavior.IDLE;
 
-        // 0. Urgent Creeper Blast Kiting (highest priority!)
+        // 0. Urgent explosive kiting (highest priority -> submits MOVE/LOOK/OFFHAND concurrently)
+        boolean urgentFlee = false;
+        LivingEntity fleeThreat = null;
         if (survivalMode && swellingCreeper != null) {
             double kiteScore = 98.0 * bb.wSurvival;
             if (kiteScore > bestScore) {
                 bestScore = kiteScore;
                 chosen = ActiveBehavior.FLEE;
-                bestCombatTarget = swellingCreeper;
+                urgentFlee = true;
+                fleeThreat = swellingCreeper;
             }
         }
 
-        // 1. Auto-Eat Food (Quality-Aware & Combat-Safe!)
-        // Never stand in open melee chewing low-nutrition food (e.g. sweet berries) while taking free hits!
+        // 1. Concurrent Auto-Eat on MAINHAND channel (no longer blocks strafing/cover/glancing!)
         int bestFoodSlot = findEdibleSlot();
-        if (survivalMode && eatCooldown == 0 && bestFoodSlot >= 0) {
+        boolean wantEat = false;
+        boolean urgentEat = false;
+        if (survivalMode && combat.getEatCooldown() == 0 && bestFoodSlot >= 0) {
             ItemStack foodStack = bot.getInventory().getItem(bestFoodSlot);
             var foodProps = foodStack.get(DataComponents.FOOD);
             int nutrition = foodProps != null ? foodProps.nutrition() : 0;
-            boolean inActiveFight = (bestCombatTarget != null && bot.distanceTo(bestCombatTarget) < 12.0 && bot.hasLineOfSight(bestCombatTarget));
-            boolean inOpenMelee = (bestCombatTarget != null && bot.distanceTo(bestCombatTarget) < 5.8 && bot.hasLineOfSight(bestCombatTarget));
-
-            boolean wantEat;
+            boolean inActiveFight = bestCombatTarget != null && bot.distanceTo(bestCombatTarget) < 14.0;
             if (inActiveFight) {
-                // During active PvP/combat: never eat junk food (nutrition < 4 like sweet berries) in enemy LOS,
-                // and never eat in open melee (< 5.8m) — let FLEE disengage behind cover first!
-                wantEat = !inOpenMelee && nutrition >= 4
-                    && (bot.getHealth() <= 11.5f || bot.getFoodData().getFoodLevel() <= 6);
+                // In combat, eat nutritious food (nutrition >= 4) concurrently while kiting via MOVE channel!
+                wantEat = nutrition >= 4 && (bot.getHealth() <= 11.5f || bot.getFoodData().getFoodLevel() <= 6);
+                urgentEat = bot.getHealth() <= bb.retreatHp;
             } else {
                 wantEat = (bot.getHealth() < 16.0f || bot.getFoodData().getFoodLevel() < 14);
+                urgentEat = bot.getHealth() <= bb.retreatHp;
             }
-
             if (wantEat) {
-                // Below FLEE (92) when critically injured in combat so she disengages/breaks LOS before chewing!
-                double eatScore = (bot.getHealth() <= bb.retreatHp ? 88.0 : 66.0) * bb.wSurvival;
-                if (eatScore > bestScore) {
+                combat.submitEatFood(arbiter, bestFoodSlot, bestCombatTarget, urgentEat);
+                double eatScore = (urgentEat ? 88.0 : 66.0) * bb.wSurvival;
+                if (eatScore > bestScore && !inActiveFight) {
                     bestScore = eatScore;
                     chosen = ActiveBehavior.EAT_FOOD;
                 }
             }
+        }
+        if (!wantEat && combat.isEating()) {
+            combat.cancelEating();
         }
 
         // 2. Survival Flee (low HP + nearby threat)
@@ -684,11 +697,12 @@ public final class AgentController {
             if (fleeScore > bestScore) {
                 bestScore = fleeScore;
                 chosen = ActiveBehavior.FLEE;
+                urgentFlee = true;
+                fleeThreat = bestCombatTarget;
             }
         }
 
         // 3. Explicit Block / Pillar Task
-        // Active PILLAR_UP must outrank COMBAT (85-91) so Iron Golem auto-pillar isn't preempted & reset mid-jump!
         if (blockTask != BlockTaskType.NONE) {
             double taskScore = (blockTask == BlockTaskType.PILLAR_UP) ? 94.0 : (82.0 * bb.wTask);
             if (taskScore > bestScore) {
@@ -703,14 +717,15 @@ public final class AgentController {
             }
         }
 
-        // 4. Combat (visible target) OR 4b. SEEK_LOS (Belief-State Peek / Vantage when LOS lost < 8s)
-        updateCombatBelief(bestCombatTarget);
+        // 4. Combat (visible target) OR 4b. SEEK_LOS (strictly from TacticalBlackboard phantom beliefs!)
+        TacticalBlackboard.EntityBelief seekBelief = bestCombatTarget == null ? combat.findBestSeekLosBelief() : null;
         if (bestCombatTarget != null) {
             double dist = bot.distanceTo(bestCombatTarget);
             double absDy = Math.abs(bestCombatTarget.getY() - bot.getY());
             boolean canSee = bot.hasLineOfSight(bestCombatTarget);
             boolean isExplicit = bestCombatTarget.getUUID().equals(bb.explicitAttackUuid);
-            boolean isThreat = threats.containsKey(bestCombatTarget.getUUID());
+            var cbBelief = tacticalBlackboard.getBelief(bestCombatTarget.getUUID());
+            boolean isThreat = cbBelief != null && cbBelief.isHostile();
             double base = isExplicit ? 80.0 : (isThreat ? 75.0 : 62.0);
             double proximityBonus = Math.max(0.0, (16.0 - dist) * 0.8);
             double verticalPenalty = absDy > 2.5 ? (absDy - 2.5) * 9.0 : 0.0;
@@ -720,21 +735,16 @@ public final class AgentController {
                 bestScore = combatScore;
                 chosen = ActiveBehavior.COMBAT;
             }
-        } else if (combatBelief != null) {
-            double confidence = computeBeliefConfidence(combatBelief);
-            if (confidence > 0.05) {
-                double urgency = combatBelief.highUrgency ? 1.0 : 0.72;
-                double seekLosScore = 64.0 * confidence * urgency * bb.wCombat;
-                if (seekLosScore > bestScore) {
-                    bestScore = seekLosScore;
-                    chosen = ActiveBehavior.SEEK_LOS;
-                }
-            } else {
-                combatBelief = null;
-                cachedPeekPos = null;
+        } else if (seekBelief != null) {
+            double confidence = seekBelief.confidence(System.currentTimeMillis());
+            double urgency = seekBelief.highUrgency ? 1.0 : 0.72;
+            double seekLosScore = 64.0 * confidence * urgency * bb.wCombat;
+            if (seekLosScore > bestScore) {
+                bestScore = seekLosScore;
+                chosen = ActiveBehavior.SEEK_LOS;
             }
-        } else if (activeCombatUuid != null) {
-            activeCombatUuid = null;
+        } else if (combat.getActiveCombatUuid() != null) {
+            combat.clearActiveCombat();
             if (bb.explicitAttackUuid != null) {
                 bb.explicitAttackUuid = null;
                 BridgeServer.emitActionEvent(bot, "combat_end", "Combat target defeated or gone");
@@ -829,26 +839,16 @@ public final class AgentController {
         tickTaskEfficiencyMonitor(chosen, bestCombatTarget, effectiveFollow);
         tickUniversalMotionWatchdog(chosen, bestCombatTarget);
 
-        // Release shield, main-hand draw, or eating windup cleanly when switching behaviors
-        if (chosen != ActiveBehavior.EAT_FOOD && eatingTicks > 0) {
-            if (bot.isUsingItem() && bot.getUsedItemHand() == InteractionHand.MAIN_HAND) {
-                bot.stopUsingItem();
-            }
-            eatingTicks = 0;
-            eatingSlot = -1;
-        }
-        if (chosen != ActiveBehavior.COMBAT && chosen != ActiveBehavior.FLEE) {
+        // Release shield/draw cleanly when exiting combat
+        if (chosen != ActiveBehavior.COMBAT && chosen != ActiveBehavior.FLEE && !urgentFlee) {
             tacticalCombat.stopBlocking(bot);
-            if (rangedDrawTicks > 0) {
-                if (bot.isUsingItem()) bot.stopUsingItem();
-                rangedDrawTicks = 0;
-            }
+            combat.cancelRangedDraw();
         }
 
-        // === Execute Chosen Behavior ===
+        // === Submit & Execute via 4-Channel Arbiter ===
         if (chosen != ActiveBehavior.IDLE) {
             hasIdleAnchor = false;
-            recentActiveTicks = 35; // 1.75s grace window after combat/strafe/follow/pickup so momentum isn't misread as a push!
+            recentActiveTicks = 35;
             wanderPos = null;
             wanderFriendUuid = null;
             if (chosen == ActiveBehavior.FOLLOW || chosen == ActiveBehavior.GOTO) {
@@ -858,22 +858,35 @@ public final class AgentController {
             recentActiveTicks--;
             hasIdleAnchor = false;
         }
+
+        // Combat/Flee/SeekLos/Pillar submit into the 4-channel arbiter so concurrent eating & shielding work naturally!
+        if (urgentFlee && fleeThreat != null) {
+            combat.submitFlee(arbiter, fleeThreat);
+        }
+        if (chosen == ActiveBehavior.COMBAT && bestCombatTarget != null) {
+            combat.submitCombat(arbiter, bestCombatTarget, wantEat);
+        } else if (chosen == ActiveBehavior.SEEK_LOS && seekBelief != null) {
+            combat.submitSeekLos(arbiter, seekBelief);
+        } else if (chosen == ActiveBehavior.PILLAR_UP) {
+            arbiter.submit(ChannelArbiter.Channel.MOVE, 94, 2, "pillar", this::tickPillarUp);
+        }
+
+        // Non-combat macro behaviors (committed directly if their channels aren't claimed)
         switch (chosen) {
             case IDLE -> tickIdle(effectiveFollow);
-            case EAT_FOOD -> tickEatFood();
-            case FLEE -> tickFlee(bestCombatTarget);
-            case PILLAR_UP -> tickPillarUp();
+            case EAT_FOOD -> {} // handled by arbiter MAINHAND/MOVE intents above
+            case FLEE, COMBAT, SEEK_LOS, PILLAR_UP -> {} // handled by arbiter intents above
             case BREAK_BLOCK -> tickBreakBlock();
             case PLACE_BLOCK -> tickPlaceBlock();
             case INTERACT_BLOCK -> tickInteractBlock();
-            case COMBAT -> tickCombat(bestCombatTarget);
-            case SEEK_LOS -> tickSeekLos();
             case SEARCH_AREA -> tickSearchArea();
             case GOTO -> tickGoto();
             case FOLLOW -> tickFollow(effectiveFollow);
             case PICKUP_ITEM -> tickPickupItem(committedItem);
             case FORAGE_FOOD -> tickForageFood();
         }
+
+        arbiter.commit();
     }
 
     private void tickIdle(@Nullable Entity followTarget) {
@@ -1128,7 +1141,7 @@ public final class AgentController {
             double reach = distanceToHitbox(combatTarget);
             // Count melee dueling/strafing (<=4.8m), shield blocking, AND ranged shooting/drawing with LOS as effective!
             activeCombatProgress = (reach <= 4.8)
-                || rangedDrawTicks > 0
+                || combat.getRangedDrawTicks() > 0
                 || bot.isBlocking()
                 || (hasRangedWeapon() && curDist <= 28.0 && bot.hasLineOfSight(combatTarget));
         }
@@ -1148,8 +1161,8 @@ public final class AgentController {
                     bb.explicitAttackUuid = null;
                     bb.huntTypes.clear();
                     if (combatTarget != null) {
-                        threats.remove(combatTarget.getUUID());
-                        detourIgnoredTargets.put(combatTarget.getUUID(), System.currentTimeMillis() + 15_000L);
+                        tacticalBlackboard.calmPlayer(combatTarget.getUUID());
+                        tacticalBlackboard.ignoreForDetour(combatTarget.getUUID(), 15_000L);
                     }
                 }
                 resetPath();
@@ -1204,416 +1217,7 @@ public final class AgentController {
         return false;
     }
 
-    /**
-     * Symmetric vanilla 32-tick eating windup with movement slowdown (0.2x pace, interruptible by emergencies).
-     */
-    private void tickEatFood() {
-        int slot = findEdibleSlot();
-        if (slot < 0) {
-            eatingTicks = 0;
-            eatingSlot = -1;
-            if (bot.isUsingItem() && bot.getUsedItemHand() == InteractionHand.MAIN_HAND) bot.stopUsingItem();
-            return;
-        }
-        if (slot != eatingSlot) {
-            eatingSlot = slot;
-            eatingTicks = 0;
-            bot.getInventory().selected = slot;
-        }
-        bot.getInventory().selected = slot;
-        ItemStack food = bot.getInventory().getItem(slot);
-        var props = food.get(DataComponents.FOOD);
-        if (props == null) {
-            eatingTicks = 0;
-            return;
-        }
-
-        // Start vanilla eating hand animation & slow down movement during 32-tick windup
-        bot.setSprinting(false);
-        if (!bot.isUsingItem()) {
-            bot.startUsingItem(InteractionHand.MAIN_HAND);
-        }
-        Vec3 dm = bot.getDeltaMovement();
-        bot.setDeltaMovement(dm.x * 0.35, dm.y, dm.z * 0.35);
-
-        // If a threat is nearby while eating, gently backpedal using decoupled movement while chewing!
-        LivingEntity threat = getActiveCombatEntity();
-        if (threat != null && bot.distanceTo(threat) < 10.0) {
-            Vec3 away = bot.position().subtract(threat.position());
-            if (away.horizontalDistanceSqr() > 0.01) {
-                moveAlongWorldVector(away.normalize(), false, false);
-            }
-        }
-
-        if (++eatingTicks >= 32) {
-            if (bot.isUsingItem()) bot.stopUsingItem();
-            bot.getFoodData().eat(props);
-            if (bot.gameMode.getGameModeForPlayer() == GameType.SURVIVAL) {
-                food.shrink(1);
-            }
-            bot.swing(InteractionHand.MAIN_HAND, true);
-            eatingTicks = 0;
-            eatingSlot = -1;
-            eatCooldown = 16;
-        }
-    }
-
-    private void tickFlee(@Nullable LivingEntity threat) {
-        if (threat == null) return;
-        if (bot.isPassenger()) bot.stopRiding();
-        TacticalCombatSystem.manageOffhand(bot);
-
-        // If a swelling Creeper is right next to us and we have a Shield, face it & block for 0 blast damage!
-        if (threat instanceof Creeper && bot.distanceTo(threat) <= 5.8
-            && tacticalCombat.updateReactiveShield(bot, null, threat, bot.distanceTo(threat), false)) {
-            tacticalCombat.smoothLookAt(bot, threat.getEyePosition());
-            Vec3 backDir = bot.position().subtract(threat.position());
-            if (backDir.horizontalDistanceSqr() > 0.01) {
-                moveAlongWorldVector(backDir.normalize(), false, false);
-            }
-            return;
-        }
-
-        // Decoupled 12-Sector Context Steering breakout: run toward weakest sector while glancing/blocking threats!
-        Vec3 steerDir = tacticalCombat.computeContextSteeringVector(
-            bot, tacticalBlackboard, threat,
-            TacticalCombatSystem.CombatStance.DISENGAGE_COVER, 11.0,
-            Math.min(0.35, bb.effectiveRiskTolerance()), true
-        );
-        tacticalCombat.smoothLookAt(bot, threat.getEyePosition());
-        boolean blocking = tacticalCombat.updateReactiveShield(bot, threat, null, bot.distanceTo(threat), false);
-        moveAlongWorldVector(steerDir, !blocking && !tacticalCombat.isFeintSneaking(), tacticalCombat.isFeintSneaking());
-    }
-
-    private void tickCombat(@Nullable LivingEntity target) {
-        if (target == null || !target.isAlive() || target.level() != bot.level()) {
-            activeCombatUuid = null;
-            tacticalCombat.stopBlocking(bot);
-            if (rangedDrawTicks > 0) {
-                if (bot.isUsingItem()) bot.stopUsingItem();
-                rangedDrawTicks = 0;
-            }
-            return;
-        }
-        if (bot.isPassenger()) bot.stopRiding();
-        activeCombatUuid = target.getUUID();
-        recentCombatTicks = 200; // 10s combat cooldown so idle food-begging never interrupts PvP!
-        // Refresh threat timer during active duel so a long PvP fight never silently times out at 25s!
-        if (threats.containsKey(target.getUUID())) {
-            threats.put(target.getUUID(), System.currentTimeMillis());
-        }
-        TacticalCombatSystem.manageOffhand(bot);
-        if (target instanceof ServerPlayer) {
-            checkPvpLowSupply(target);
-        }
-
-        // Native Iron Golem 3-block pillar tactical subtree!
-        if (bb.autoIronGolemPillar && target instanceof IronGolem
-            && !bot.isInWater() && bot.onGround()
-            && (bot.getY() - target.getY()) < 2.2
-            && bot.distanceTo(target) < 6.0
-            && countSolidBlocksInHotbar() >= 3) {
-            tacticalCombat.stopBlocking(bot);
-            setPillarUp(3, null, "tactic_iron_golem_pillar");
-            return;
-        }
-
-        double reachDist = distanceToHitbox(target);
-        boolean safelyElevated = (bot.getY() - target.getY()) >= 2.2;
-
-        // 1. Update Opponent Intent Classifier (20Hz sliding window)
-        tacticalCombat.updateOpponentIntent(bot, target);
-
-        // 2. Count nearby enemies & non-hostile allies around target for Sweeping/Multishot/Friendly-Fire scoring
-        int nearbyEnemies = 1;
-        int nearbyAllies = 0;
-        for (LivingEntity other : bot.serverLevel().getEntitiesOfClass(
-            LivingEntity.class, target.getBoundingBox().inflate(2.5),
-            e -> e.isAlive() && e != bot && e != target
-        )) {
-            if (other instanceof Enemy || threats.containsKey(other.getUUID())) {
-                nearbyEnemies++;
-            } else if (other instanceof ServerPlayer) {
-                nearbyAllies++;
-            }
-        }
-
-        // 3. Query Logical Weapon Arsenal for optimal weapon + tactical mode
-        WeaponArsenal.WeaponChoice choice = arsenal.selectBestForTarget(
-            bot, target, reachDist, safelyElevated, nearbyEnemies, nearbyAllies, isTridentReturnLocked()
-        );
-        if (choice.slot() >= 0 && choice.slot() < 9 && bot.getInventory().selected != choice.slot()) {
-            if (rangedDrawTicks > 0 && bot.isUsingItem()) {
-                bot.stopUsingItem();
-                rangedDrawTicks = 0;
-            }
-            bot.getInventory().selected = choice.slot();
-        }
-
-        // 4. Evaluate Combat Stance FSM (PRESSURE / DUEL_TRADE / KITE_POKE / DISENGAGE_COVER)
-        TacticalCombatSystem.CombatStance stance = tacticalCombat.evaluateStance(bot, target, choice.mode(), reachDist);
-
-        // 5. Execute by WeaponMode (Ranged / Trident Throw vs Melee / Shield Break)
-        boolean isRangedMode = choice.mode() == WeaponArsenal.WeaponMode.SHOOT_BOW
-            || choice.mode() == WeaponArsenal.WeaponMode.SHOOT_CROSSBOW
-            || choice.mode() == WeaponArsenal.WeaponMode.THROW_TRIDENT;
-
-        if (isRangedMode && bot.hasLineOfSight(target)) {
-            tacticalCombat.stopBlocking(bot);
-            executeRangedAttack(target, choice, reachDist, safelyElevated, stance);
-            return;
-        }
-
-        // Leaving ranged mode -> cancel any partial draw
-        if (rangedDrawTicks > 0) {
-            if (bot.isUsingItem()) bot.stopUsingItem();
-            rangedDrawTicks = 0;
-        }
-
-        tacticalCombat.smoothLookAt(bot, target.getEyePosition());
-
-        // 6. Reactive Shield Defense (blocks arrows / melee CD / creepers; auto-lowers vs Axes!)
-        boolean blocking = tacticalCombat.updateReactiveShield(bot, target, null, reachDist, false);
-
-        if (reachDist <= 3.25) {
-            if (!blocking && attackCooldownTicks == 0 && bot.getAttackStrengthScale(0.0f) >= 1.0f) {
-                // Opportunistic crit jump when in PRESSURE stance, Combo Follow-Up (post shield-break/crossbow), or PvP Burst
-                if ((stance == TacticalCombatSystem.CombatStance.PRESSURE || comboFollowUpTicks > 0 || tacticalCombat.isPvpDesperationBurst())
-                    && !safelyElevated && bot.onGround()
-                    && Pathfinder.isPassable(bot.serverLevel(), bot.blockPosition().above())) {
-                    bot.jumpFromGround();
-                }
-                // Combo C (W-Tap Sprint Reset): brief sprint pulse on strike for knockback combo, then 2-tick reset!
-                if (!safelyElevated && sprintResetTicks == 0 && bot.zza > 0.2f) {
-                    bot.setSprinting(true);
-                }
-                bot.swing(InteractionHand.MAIN_HAND, true);
-                bot.attack(target);
-                attackCooldownTicks = Math.max(4, (int) Math.ceil(bot.getCurrentItemAttackStrengthDelay()));
-                sprintResetTicks = 3; // W-Tap: release sprint briefly so next hit re-applies sprint knockback!
-                if (choice.mode() == WeaponArsenal.WeaponMode.SHIELD_BREAK) {
-                    // Combo B: Shield-break -> 1.5s aggressive follow-up combo window!
-                    comboFollowUpTicks = 30;
-                }
-            }
-            // Don't walk off a 3-block pillar when fighting an Iron Golem below!
-            if (!safelyElevated) {
-                boolean enemyAimingRanged = TacticalCombatSystem.isEnemyAimingRanged(target)
-                    || tacticalCombat.getCurrentIntent() == TacticalCombatSystem.OpponentIntent.KITING_POKE;
-                boolean enemyHoldingAxe = target.getMainHandItem().getItem() instanceof AxeItem;
-                boolean multiThreat = tacticalCombat.getEncirclementIndex() >= 0.45;
-
-                if (enemyAimingRanged || enemyHoldingAxe || multiThreat || stance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER) {
-                    // Decoupled 12-Sector Context Steering: legs maneuver/dodge while eyes+shield stay locked on target!
-                    Vec3 steerDir = tacticalCombat.computeContextSteeringVector(
-                        bot, tacticalBlackboard, target, stance,
-                        stance == TacticalCombatSystem.CombatStance.PRESSURE ? 2.1 : 2.7,
-                        bb.effectiveRiskTolerance(), false
-                    );
-                    moveAlongWorldVector(steerDir, !blocking && !tacticalCombat.isFeintSneaking(), tacticalCombat.isFeintSneaking());
-                    if (enemyAimingRanged) {
-                        tacticalCombat.maybeAntiAimJumpJuke(bot, target, reachDist, safelyElevated);
-                    }
-                } else {
-                    // Pure 1v1 melee opponent: prioritize stable high-DPS melee uptime instead of jittery hops!
-                    if (reachDist > 2.55) {
-                        Vec3 toT = target.position().subtract(bot.position());
-                        if (toT.horizontalDistanceSqr() > 0.01) {
-                            moveAlongWorldVector(toT.normalize(), !blocking, false);
-                        }
-                    }
-                }
-            }
-        } else {
-            if (tacticalCombat.getEncirclementIndex() >= 0.65 && !tacticalCombat.isPvpDesperationBurst()) {
-                // Surrounded in 1vN: use decoupled Context Steering breakout!
-                Vec3 steerDir = tacticalCombat.computeContextSteeringVector(
-                    bot, tacticalBlackboard, target, stance, 3.0, bb.effectiveRiskTolerance(), false
-                );
-                moveAlongWorldVector(steerDir, !blocking, tacticalCombat.isFeintSneaking());
-            } else {
-                navigateToward(target.blockPosition(), false);
-            }
-            if (TacticalCombatSystem.isEnemyAimingRanged(target)) {
-                tacticalCombat.maybeAntiAimJumpJuke(bot, target, reachDist, safelyElevated);
-            }
-        }
-    }
-
-    private void executeRangedAttack(
-        LivingEntity target,
-        WeaponArsenal.WeaponChoice choice,
-        double reachDist,
-        boolean safelyElevated,
-        TacticalCombatSystem.CombatStance stance
-    ) {
-        ItemStack stack = bot.getMainHandItem();
-        boolean isPreloadedCrossbow = choice.mode() == WeaponArsenal.WeaponMode.SHOOT_CROSSBOW
-            && stack.getItem() instanceof CrossbowItem && CrossbowItem.isCharged(stack);
-
-        // Water-Shore Bow Draw Trade-off: never get pinned against a riverbank by 0.2x bow draw slowdown!
-        // If in water near a shore/dock and NOT holding an instant-fire preloaded crossbow, climb out first!
-        if (bot.isInWater() && !isPreloadedCrossbow) {
-            BlockPos shore = findNearestSafeShore(bot.serverLevel(), bot.blockPosition(), 4);
-            if (shore != null && (bot.horizontalCollision || bot.blockPosition().distSqr(shore) <= 9.0)) {
-                if (bot.isUsingItem()) bot.stopUsingItem();
-                rangedDrawTicks = 0;
-                moveDirectlyToward(Vec3.atBottomCenterOf(shore));
-                bot.setJumping(true);
-                return;
-            }
-        }
-
-        int targetBowTicks = (reachDist < 9.0 && choice.entry() != null && choice.entry().flame() > 0) ? 14 : 20;
-        boolean aboutToRelease = isPreloadedCrossbow
-            || (choice.mode() == WeaponArsenal.WeaponMode.SHOOT_BOW && rangedDrawTicks >= targetBowTicks - 2)
-            || (choice.mode() == WeaponArsenal.WeaponMode.THROW_TRIDENT && rangedDrawTicks >= 9);
-
-        // Compute exact release velocity for ballistic solver!
-        double projSpeed = switch (choice.mode()) {
-            case SHOOT_CROSSBOW -> 3.15;
-            case THROW_TRIDENT -> 2.5;
-            case SHOOT_BOW -> Math.max(0.6, BowItem.getPowerForTime(Math.max(rangedDrawTicks, targetBowTicks)) * 3.0);
-            default -> 3.0;
-        };
-        aimBallisticExact(target, choice.mode(), projSpeed);
-
-        // Anti-predictive-aim: decoupled 12-sector kiting + cover peek while charging, stabilize 2 ticks before release!
-        if (!safelyElevated) {
-            if (aboutToRelease) {
-                Vec3 dm = bot.getDeltaMovement();
-                bot.setDeltaMovement(dm.x * 0.25, dm.y, dm.z * 0.25);
-            } else {
-                boolean preferCoverPeek = TacticalCombatSystem.isEnemyAimingRanged(target);
-                Vec3 steerDir = tacticalCombat.computeContextSteeringVector(
-                    bot, tacticalBlackboard, target, stance, 9.5, bb.effectiveRiskTolerance(), preferCoverPeek
-                );
-                moveAlongWorldVector(steerDir, false, tacticalCombat.isFeintSneaking());
-                tacticalCombat.maybeAntiAimJumpJuke(bot, target, reachDist, safelyElevated);
-            }
-        }
-
-        if (choice.mode() == WeaponArsenal.WeaponMode.SHOOT_CROSSBOW && stack.getItem() instanceof CrossbowItem) {
-            if (CrossbowItem.isCharged(stack)) {
-                if (bot.isUsingItem()) bot.stopUsingItem();
-                bot.gameMode.useItem(bot, bot.serverLevel(), stack, InteractionHand.MAIN_HAND);
-                bot.swing(InteractionHand.MAIN_HAND, true);
-                rangedDrawTicks = 0;
-                // Combo A: Preloaded Crossbow opener -> trigger 1.5s follow-up combo window (instant melee swap if close)!
-                comboFollowUpTicks = 30;
-            } else {
-                if (!bot.isUsingItem()) {
-                    bot.startUsingItem(InteractionHand.MAIN_HAND);
-                    rangedDrawTicks = 1;
-                } else {
-                    rangedDrawTicks++;
-                    int needed = Math.max(6, CrossbowItem.getChargeDuration(stack, bot));
-                    if (rangedDrawTicks >= needed + 1) {
-                        bot.releaseUsingItem();
-                        rangedDrawTicks = 0;
-                    }
-                }
-            }
-            return;
-        }
-
-        if (choice.mode() == WeaponArsenal.WeaponMode.SHOOT_BOW && stack.getItem() instanceof BowItem) {
-            if (!bot.isUsingItem()) {
-                bot.startUsingItem(InteractionHand.MAIN_HAND);
-                rangedDrawTicks = 1;
-            } else {
-                rangedDrawTicks++;
-                if (rangedDrawTicks >= targetBowTicks) {
-                    bot.releaseUsingItem();
-                    rangedDrawTicks = 0;
-                }
-            }
-            return;
-        }
-
-        if (choice.mode() == WeaponArsenal.WeaponMode.THROW_TRIDENT && stack.getItem() instanceof TridentItem) {
-            if (!bot.isUsingItem()) {
-                bot.startUsingItem(InteractionHand.MAIN_HAND);
-                rangedDrawTicks = 1;
-            } else {
-                rangedDrawTicks++;
-                if (rangedDrawTicks >= 11) {
-                    // Lock 1 inventory slot for returning Loyalty Trident before releasing!
-                    tridentCountBeforeThrow = countTridentsInInventory();
-                    tridentReturnLockUntilMs = System.currentTimeMillis() + 8_000L;
-                    bot.releaseUsingItem();
-                    rangedDrawTicks = 0;
-                }
-            }
-        }
-    }
-
-    /**
-     * Exact MC 1.21.4 ballistic solver:
-     * - Aims at target chest/center mass (55% hitbox height), never top of head!
-     * - Iteratively leads target velocity & compensates shooter momentum.
-     * - Solves exact discrete MC projectile physics (drag=0.99/tick, gravity=0.05/tick) via 12-step binary search on pitch.
-     */
-    private void aimBallisticExact(LivingEntity target, WeaponArsenal.WeaponMode mode, double v0) {
-        Vec3 muzzle = new Vec3(bot.getX(), bot.getEyeY() - 0.1, bot.getZ());
-        Vec3 targetCenter = target.position().add(0.0, target.getBbHeight() * 0.55, 0.0);
-        Vec3 targetVel = target.getDeltaMovement();
-        Vec3 shooterVel = bot.getDeltaMovement();
-
-        // 2-iteration flight-time & velocity-lead refinement
-        double horizDist = Math.hypot(targetCenter.x - muzzle.x, targetCenter.z - muzzle.z);
-        double flightTicks = Math.max(1.0, horizDist / Math.max(0.8, v0));
-        Vec3 aimPoint = targetCenter;
-        for (int iter = 0; iter < 2; iter++) {
-            double clampedT = Math.min(28.0, flightTicks);
-            double leadX = targetVel.x * clampedT * 0.85 - shooterVel.x * clampedT * 0.45;
-            double leadY = target.onGround() ? 0.0 : targetVel.y * clampedT * 0.4;
-            double leadZ = targetVel.z * clampedT * 0.85 - shooterVel.z * clampedT * 0.45;
-            aimPoint = targetCenter.add(leadX, leadY, leadZ);
-            horizDist = Math.hypot(aimPoint.x - muzzle.x, aimPoint.z - muzzle.z);
-            double arg = 1.0 - (0.01 * horizDist) / Math.max(0.8, v0);
-            flightTicks = (arg > 0.05) ? (Math.log(arg) / Math.log(0.99)) : (horizDist / Math.max(0.8, v0));
-        }
-
-        double dx = aimPoint.x - muzzle.x;
-        double dz = aimPoint.z - muzzle.z;
-        double dy = aimPoint.y - muzzle.y;
-        double R = Math.max(0.05, Math.hypot(dx, dz));
-
-        // Exact closed-form MC drag (0.99) + gravity (0.05) binary search for launch elevation angle theta in radians:
-        // R(t) = v0 * cos(theta) * S(t), where S(t) = (1 - 0.99^t) / 0.01
-        // y(t) = (v0 * sin(theta) + 5.0) * S(t) - 5.0 * t
-        double lo = Math.toRadians(-75.0);
-        double hi = Math.toRadians(60.0);
-        double bestTheta = Math.atan2(dy, R);
-        for (int i = 0; i < 14; i++) {
-            double mid = 0.5 * (lo + hi);
-            double vx = v0 * Math.cos(mid);
-            double vy = v0 * Math.sin(mid);
-            double arg = 1.0 - (0.01 * R) / Math.max(0.05, vx);
-            if (arg <= 0.01) {
-                hi = mid; // Angle too steep to reach horizontal distance R
-                continue;
-            }
-            double t = Math.log(arg) / Math.log(0.99);
-            double S = (1.0 - Math.pow(0.99, t)) / 0.01;
-            double simY = (vy + 5.0) * S - 5.0 * t;
-            bestTheta = mid;
-            if (simY < dy) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-
-        float yaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
-        // MC pitch is negative when looking UP
-        float pitch = (float) Mth.clamp(-Math.toDegrees(bestTheta), -89.0, 89.0);
-        bot.setYRot(yaw);
-        bot.setYHeadRot(yaw);
-        bot.yBodyRot = yaw;
-        bot.setXRot(pitch);
-    }
+    // Combat execution moved to CombatBehavior.java (P1 god-class decomposition).
 
     public TacticalCombatSystem getTacticalCombat() {
         return tacticalCombat;
@@ -1625,25 +1229,11 @@ public final class AgentController {
 
     @Nullable
     public LivingEntity getActiveCombatEntity() {
-        if (activeCombatUuid == null) return null;
-        Entity e = bot.serverLevel().getEntity(activeCombatUuid);
-        return (e instanceof LivingEntity le && le.isAlive()) ? le : null;
+        return combat.getActiveCombatEntity();
     }
 
     private boolean isTridentReturnLocked() {
-        return tridentReturnLockUntilMs > 0L && System.currentTimeMillis() < tridentReturnLockUntilMs;
-    }
-
-    private int countTridentsInInventory() {
-        int count = 0;
-        var inv = bot.getInventory();
-        for (int i = 0; i < 36; i++) {
-            if (inv.getItem(i).getItem() instanceof TridentItem) count++;
-        }
-        for (ItemStack st : inv.offhand) {
-            if (st.getItem() instanceof TridentItem) count++;
-        }
-        return count;
+        return combat.isTridentReturnLocked();
     }
 
     @Nullable
@@ -1702,7 +1292,7 @@ public final class AgentController {
      * Real Minecraft melee reach: distance from Deepseek's eyes to the closest point on target's hitbox
      * (fixes hitting tall mobs like 2.7-block Iron Golems from on top of a 3-block pillar!).
      */
-    private double distanceToHitbox(Entity target) {
+    double distanceToHitbox(Entity target) {
         Vec3 eye = bot.getEyePosition();
         var box = target.getBoundingBox();
         double cx = Mth.clamp(eye.x, box.minX, box.maxX);
@@ -1711,111 +1301,7 @@ public final class AgentController {
         return eye.distanceTo(new Vec3(cx, cy, cz));
     }
 
-    private void updateCombatBelief(@Nullable LivingEntity visibleTarget) {
-        long now = System.currentTimeMillis();
-        if (visibleTarget != null && bot.hasLineOfSight(visibleTarget)) {
-            if (combatBelief == null || !combatBelief.uuid.equals(visibleTarget.getUUID())) {
-                combatBelief = new TargetBelief();
-                combatBelief.uuid = visibleTarget.getUUID();
-            }
-            combatBelief.lastSeenPos = visibleTarget.position();
-            combatBelief.lastSeenVel = visibleTarget.getDeltaMovement();
-            combatBelief.lastSeenMs = now;
-            combatBelief.highUrgency = threats.containsKey(visibleTarget.getUUID())
-                || visibleTarget.getUUID().equals(bb.explicitAttackUuid);
-            cachedPeekPos = null;
-            return;
-        }
-        // Target currently out of LOS: check if still alive & within 6-block audio-clue radius (non-crouching moving!)
-        if (combatBelief != null) {
-            Entity e = bot.serverLevel().getEntity(combatBelief.uuid);
-            if (!(e instanceof LivingEntity le) || !le.isAlive() || le.level() != bot.level()) {
-                combatBelief = null;
-                cachedPeekPos = null;
-                return;
-            }
-            if (bot.distanceTo(le) <= 6.0 && !le.isCrouching() && le.getDeltaMovement().horizontalDistanceSqr() > 0.002) {
-                // Subtle audio clue: refresh fuzzy LKP without granting X-ray
-                combatBelief.lastSeenPos = le.position();
-                combatBelief.lastSeenVel = Vec3.ZERO;
-                combatBelief.lastSeenMs = Math.max(combatBelief.lastSeenMs, now - 2500L);
-            }
-            if (now - combatBelief.lastSeenMs > 8_000L) {
-                combatBelief = null;
-                cachedPeekPos = null;
-            }
-        }
-    }
-
-    private double computeBeliefConfidence(TargetBelief b) {
-        double lostSec = (System.currentTimeMillis() - b.lastSeenMs) / 1000.0;
-        if (lostSec <= 1.5) return 1.0;
-        if (lostSec >= 8.0) return 0.0;
-        return 1.0 - ((lostSec - 1.5) / 6.5);
-    }
-
-    private Vec3 computeVirtualBeliefPos(TargetBelief b) {
-        double lostSec = (System.currentTimeMillis() - b.lastSeenMs) / 1000.0;
-        if (lostSec <= 2.0 && b.lastSeenVel.horizontalDistanceSqr() > 0.001) {
-            // Short-term inertial extrapolation (up to 1.2s, damped 0.6x, clipped against walls)
-            double extrapTicks = Math.min(lostSec, 1.2) * 20.0 * 0.6;
-            Vec3 projected = b.lastSeenPos.add(b.lastSeenVel.x * extrapTicks, 0, b.lastSeenVel.z * extrapTicks);
-            BlockHitResult clip = bot.serverLevel().clip(new ClipContext(
-                b.lastSeenPos.add(0, 0.8, 0), projected.add(0, 0.8, 0),
-                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot
-            ));
-            return clip.getType() == HitResult.Type.MISS ? projected : clip.getLocation();
-        }
-        return b.lastSeenPos;
-    }
-
-    private void tickSeekLos() {
-        if (combatBelief == null) return;
-        Vec3 virtualPos = computeVirtualBeliefPos(combatBelief);
-        lookAt(virtualPos.add(0, 0.9, 0));
-
-        if (peekSampleCooldown > 0) peekSampleCooldown--;
-        if (cachedPeekPos == null || peekSampleCooldown == 0) {
-            cachedPeekPos = findBestPeekVantage(virtualPos);
-            peekSampleCooldown = 20;
-        }
-        BlockPos dest = cachedPeekPos != null ? cachedPeekPos : BlockPos.containing(virtualPos);
-        navigateToward(dest, false, false);
-    }
-
-    @Nullable
-    private BlockPos findBestPeekVantage(Vec3 targetPos) {
-        ServerLevel level = bot.serverLevel();
-        BlockPos origin = bot.blockPosition();
-        BlockPos best = null;
-        double bestScore = -Double.MAX_VALUE;
-        int[][] offsets = {
-            {3, 0}, {-3, 0}, {0, 3}, {0, -3},
-            {4, 3}, {-4, 3}, {4, -3}, {-4, -3},
-            {2, 2}, {-2, 2}, {2, -2}, {-2, -2}
-        };
-        for (int[] off : offsets) {
-            for (int dy = 1; dy >= -1; dy--) {
-                BlockPos cand = origin.offset(off[0], dy, off[1]);
-                if (!Pathfinder.isStandable(level, cand, false) || Pathfinder.isHazard(level, cand)) continue;
-                Vec3 eye = Vec3.atBottomCenterOf(cand).add(0, 0.75, 0);
-                BlockHitResult hit = level.clip(new ClipContext(
-                    eye, targetPos.add(0, 0.9, 0),
-                    ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot
-                ));
-                if (hit.getType() == HitResult.Type.MISS) {
-                    // Prefer closer vantage points and slight high ground (+1 Y)
-                    double score = -Math.sqrt(cand.distSqr(origin)) + (dy > 0 ? 1.5 : 0.0);
-                    if (score > bestScore) {
-                        bestScore = score;
-                        best = cand;
-                    }
-                    break;
-                }
-            }
-        }
-        return best;
-    }
+    // Legacy TargetBelief/updateCombatBelief/tickSeekLos removed — unified in TacticalBlackboard + CombatBehavior.
 
     private void tickSearchArea() {
         ServerLevel level = bot.serverLevel();
@@ -2114,7 +1600,7 @@ public final class AgentController {
     }
 
     @Nullable
-    private BlockPos findNearestSafeShore(ServerLevel level, BlockPos origin, int radius) {
+    BlockPos findNearestSafeShore(ServerLevel level, BlockPos origin, int radius) {
         BlockPos best = null;
         double bestDistSq = Double.MAX_VALUE;
         for (int dx = -radius; dx <= radius; dx++) {
@@ -2138,94 +1624,7 @@ public final class AgentController {
         return best;
     }
 
-    @Nullable
-    private LivingEntity selectBestCombatTarget(@Nullable Entity followTarget) {
-        ServerLevel level = bot.serverLevel();
-        boolean hasRanged = hasRangedWeapon();
-
-        // 1. Explicit target first (up to 64 blocks so PvP invitations from across the arena engage immediately!)
-        if (bb.explicitAttackUuid != null) {
-            Entity e = level.getEntity(bb.explicitAttackUuid);
-            if (e instanceof LivingEntity le && le.isAlive() && bot.distanceTo(le) <= 64.0 && isReachableTarget(le, hasRanged)) {
-                return le;
-            }
-            if (e == null || !e.isAlive()) {
-                bb.explicitAttackUuid = null;
-            }
-        }
-
-        if (bb.huntMode == AgentBlackboard.HuntMode.PASSIVE && bb.huntTypes.isEmpty()) return null;
-
-        LivingEntity best = null;
-        double bestScore = -1.0;
-
-        List<LivingEntity> candidates = level.getEntitiesOfClass(
-            LivingEntity.class, bot.getBoundingBox().inflate(18.0, 6.0, 18.0),
-            e -> e.isAlive() && e != bot
-        );
-
-        for (LivingEntity le : candidates) {
-            if (!isReachableTarget(le, hasRanged)) continue;
-
-            boolean isThreat = threats.containsKey(le.getUUID());
-            boolean attackingFollowTarget = followTarget != null && le instanceof Mob mob && mob.getTarget() == followTarget;
-            if (!isThreat && detourIgnoredTargets.containsKey(le.getUUID())) continue;
-
-            String typeName = BuiltInRegistries.ENTITY_TYPE.getKey(le.getType()).getPath();
-            boolean inHuntTypes = bb.huntTypes.contains(typeName);
-            boolean isHostile = (bb.huntMode == AgentBlackboard.HuntMode.HOSTILES) && (le instanceof Enemy);
-
-            if (!isThreat && !attackingFollowTarget && !inHuntTypes && !isHostile) continue;
-
-            // Always hard-protect custom-named pets unless they attack us;
-            // explicit huntTypes (e.g. farming chicken/cow/sheep) bypass tickCount/persistence filters!
-            if (!isThreat && !attackingFollowTarget) {
-                if (le.hasCustomName()) continue;
-                if (!inHuntTypes) {
-                    if (le instanceof Mob mob && mob.isPersistenceRequired()) continue;
-                    if (le.tickCount > 6000) continue;
-                }
-            }
-
-            double dist = bot.distanceTo(le);
-            double absDy = Math.abs(le.getY() - bot.getY());
-            boolean canSee = bot.hasLineOfSight(le);
-
-            // Strict occlusion filter: never X-ray target heavily occluded mobs behind walls/buildings/caves!
-            if (!isThreat) {
-                if (!canSee && dist > 4.0) continue;
-                if (absDy > 4.5 && !hasRanged) continue;
-            }
-
-            double score = (isThreat ? 42.0 : (attackingFollowTarget ? 38.0 : (inHuntTypes ? 30.0 : 20.0)))
-                - dist
-                - (absDy * 4.5)
-                - (canSee ? 0.0 : 16.0);
-            // Apply PowerRating priority & Unified TransitToll (melee pays frontline toll; ranged with LOS skips toll!)
-            TacticalBlackboard.EntityBelief belief = tacticalBlackboard.getBelief(le.getUUID());
-            if (belief != null) {
-                score += belief.powerRating() * 3.5;
-            }
-            double transitToll = TacticalCombatSystem.computeTransitToll(
-                bot, le, tacticalBlackboard, hasRanged && canSee, bb.effectiveGambleDiscount()
-            );
-            score -= transitToll;
-            if (score > bestScore) {
-                bestScore = score;
-                best = le;
-            }
-        }
-        return best;
-    }
-
-    @Nullable
-    private LivingEntity findSwellingCreeper() {
-        List<Creeper> creepers = bot.serverLevel().getEntitiesOfClass(
-            Creeper.class, bot.getBoundingBox().inflate(6.5),
-            c -> c.isAlive() && c.getSwellDir() > 0
-        );
-        return creepers.isEmpty() ? null : creepers.get(0);
-    }
+    // Combat target selection & creeper check moved into CombatBehavior.java (reads TacticalBlackboard exclusively).
 
     private void checkFollowDimensionSwitch() {
         if (bb.followTargetName == null || bb.followTargetName.isBlank()) return;
@@ -2302,7 +1701,7 @@ public final class AgentController {
         }
     }
 
-    private boolean isReachableTarget(LivingEntity target, boolean hasRanged) {
+    boolean isReachableTarget(LivingEntity target, boolean hasRanged) {
         if (!bb.ignoreUnreachableFlying || hasRanged) return true;
         // Ignore high-flying mobs (e.g. Phantoms hovering >3.5 blocks above) when melee-only
         double dy = target.getY() - bot.getY();
@@ -2312,7 +1711,7 @@ public final class AgentController {
         return true;
     }
 
-    private boolean hasRangedWeapon() {
+    boolean hasRangedWeapon() {
         return arsenal.hasAnyRanged(bot.getInventory(), bot.gameMode.getGameModeForPlayer() == GameType.CREATIVE);
     }
 
@@ -2482,11 +1881,11 @@ public final class AgentController {
         }
     }
 
-    private void navigateToward(BlockPos dest, boolean reportStuck) {
+    void navigateToward(BlockPos dest, boolean reportStuck) {
         navigateToward(dest, reportStuck, bb.allowHelperBlocks);
     }
 
-    private void navigateToward(BlockPos dest, boolean reportStuck, boolean allowHelperBlocksNow) {
+    void navigateToward(BlockPos dest, boolean reportStuck, boolean allowHelperBlocksNow) {
         if (repathCooldown > 0) repathCooldown--;
         boolean hasLos = hasBlockLineOfSight(dest);
         boolean goalMoved = lastPathGoal == null || lastPathGoal.distSqr(dest) > 4;
@@ -2514,12 +1913,13 @@ public final class AgentController {
 
             // Excessive detour penalty for combat: if path requires > 2.2x straight-line distance (+6 blocks),
             // abandon chasing this mob so Deepseek doesn't run a marathon around buildings!
-            if (activeBehavior == ActiveBehavior.COMBAT && activeCombatUuid != null && !currentPath.isEmpty()) {
+            UUID activeUuid = combat.getActiveCombatUuid();
+            if (activeBehavior == ActiveBehavior.COMBAT && activeUuid != null && !currentPath.isEmpty()) {
                 double directDist = Math.sqrt(bot.blockPosition().distSqr(dest));
-                if (currentPath.size() > directDist * 2.2 + 6.0 && !activeCombatUuid.equals(bb.explicitAttackUuid)) {
-                    detourIgnoredTargets.put(activeCombatUuid, now + 15_000L);
-                    threats.remove(activeCombatUuid);
-                    activeCombatUuid = null;
+                if (currentPath.size() > directDist * 2.2 + 6.0 && !activeUuid.equals(bb.explicitAttackUuid)) {
+                    tacticalBlackboard.ignoreForDetour(activeUuid, 15_000L);
+                    tacticalBlackboard.calmPlayer(activeUuid);
+                    combat.clearActiveCombat();
                     resetPath();
                     return;
                 }
@@ -2759,7 +2159,7 @@ public final class AgentController {
      * into local (zza, xxa) inputs WITHOUT overwriting bot.setYRot()!
      * Enables backpedaling while shielding, strafing while aiming, and breaking out while watching threats.
      */
-    private void moveAlongWorldVector(Vec3 worldDir, boolean sprint, boolean sneak) {
+    void moveAlongWorldVector(Vec3 worldDir, boolean sprint, boolean sneak) {
         if (worldDir.horizontalDistanceSqr() < 0.001) return;
         Vec3 norm = new Vec3(worldDir.x, 0.0, worldDir.z).normalize();
         Vec3 probeTarget = bot.position().add(norm.scale(1.2));
@@ -2794,7 +2194,7 @@ public final class AgentController {
         bot.zza = Mth.clamp(forwardInput, -1.0f, 1.0f);
         bot.xxa = Mth.clamp(strafeInput, -1.0f, 1.0f);
         bot.setShiftKeyDown(sneak);
-        bot.setSprinting(sprint && sprintResetTicks == 0 && !sneak && forwardInput > 0.55f);
+        bot.setSprinting(sprint && combat.getSprintResetTicks() == 0 && !sneak && forwardInput > 0.55f);
 
         if (bot.horizontalCollision) {
             if (bot.onGround()) {
@@ -2825,7 +2225,7 @@ public final class AgentController {
         moveDirectlyToward(target);
     }
 
-    private void moveDirectlyToward(Vec3 target) {
+    void moveDirectlyToward(Vec3 target) {
         double dx = target.x - bot.getX();
         double dz = target.z - bot.getZ();
         float targetYaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
@@ -2907,7 +2307,7 @@ public final class AgentController {
     /**
      * During active PvP, briefly call out missing key tactical supplies (at most once per 40s).
      */
-    private void checkPvpLowSupply(LivingEntity opponent) {
+    void checkPvpLowSupply(LivingEntity opponent) {
         long now = System.currentTimeMillis();
         if (now - lastPvpSupplyNotifyMs < 40_000L) return;
         if (bot.gameMode.getGameModeForPlayer() == GameType.CREATIVE) return;
@@ -2978,20 +2378,7 @@ public final class AgentController {
 
     private void pruneOldThreats() {
         long now = System.currentTimeMillis();
-        ServerLevel level = bot.serverLevel();
-        threats.entrySet().removeIf(e -> {
-            Entity ent = level.getEntity(e.getKey());
-            // Players cool down faster (12s) if they stop attacking, or immediately if crouching in peace after 4s
-            if (ent instanceof ServerPlayer sp) {
-                long age = now - e.getValue();
-                if (age > 12_000L) return true;
-                if (age > 4_000L && sp.isCrouching()) return true;
-                return false;
-            }
-            return (now - e.getValue()) > 25_000L;
-        });
         lastDamageNotifyMs.entrySet().removeIf(e -> (now - e.getValue()) > 60_000L);
-        detourIgnoredTargets.entrySet().removeIf(e -> e.getValue() < now);
     }
 
     private void selectBestWeapon() {
@@ -3245,10 +2632,10 @@ public final class AgentController {
             lookAt(target.getEyePosition());
             double reach = distanceToHitbox(target);
             if (reach <= 3.2) {
-                if (attackCooldownTicks == 0 && bot.getAttackStrengthScale(0.0f) >= 1.0f) {
+                if (combat.getAttackCooldownTicks() == 0 && bot.getAttackStrengthScale(0.0f) >= 1.0f) {
                     bot.swing(InteractionHand.MAIN_HAND, true);
                     bot.attack(target);
-                    attackCooldownTicks = Math.max(4, (int) Math.ceil(bot.getCurrentItemAttackStrengthDelay()));
+                    combat.setAttackCooldownTicks(Math.max(4, (int) Math.ceil(bot.getCurrentItemAttackStrengthDelay())));
                 }
             } else {
                 navigateToward(target.blockPosition(), false, false);
@@ -3333,7 +2720,7 @@ public final class AgentController {
             || current == ActiveBehavior.PILLAR_UP
             || bot.isPassenger()
             || bot.isBlocking()
-            || rangedDrawTicks > 0
+            || combat.getRangedDrawTicks() > 0
             || (current == ActiveBehavior.COMBAT && combatTarget != null && distanceToHitbox(combatTarget) <= 3.4);
 
         if (intentionallyStationary) {

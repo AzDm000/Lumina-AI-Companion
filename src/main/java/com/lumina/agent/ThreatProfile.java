@@ -1,0 +1,78 @@
+package com.lumina.agent;
+
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.RangedAttackMob;
+import net.minecraft.world.item.BowItem;
+import net.minecraft.world.item.CrossbowItem;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.TridentItem;
+
+/**
+ * Capability-driven ThreatProfile (replaces instanceof IronGolem / Skeleton / Creeper scatter).
+ * Infers tactical physics properties from entity attributes, held items, and dimensions so
+ * behaviors like "pillar up against tall low-mobility melee brutes" generalize to Wardens,
+ * Ravagers, Iron Golems, and modded bosses automatically.
+ */
+public record ThreatProfile(
+    double effectiveReach,
+    boolean hasRanged,
+    double verticalMobility,
+    double burstThreat,
+    double speed,
+    boolean explosive
+) {
+    /** Centralized trait inference — the single place allowed to inspect mob archetype traits. */
+    public static ThreatProfile infer(LivingEntity le) {
+        double speed = 0.23;
+        var speedAttr = le.getAttribute(Attributes.MOVEMENT_SPEED);
+        if (speedAttr != null) speed = speedAttr.getValue();
+
+        double atkDmg = 2.0;
+        var atkAttr = le.getAttribute(Attributes.ATTACK_DAMAGE);
+        if (atkAttr != null) atkDmg = atkAttr.getValue();
+
+        // Effective melee reach scales naturally with bounding box width & height
+        double effectiveReach = Math.max(2.2, Math.min(4.8, 1.5 + le.getBbWidth() * 0.9 + le.getBbHeight() * 0.35));
+
+        ItemStack main = le.getMainHandItem();
+        boolean holdingRanged = main.getItem() instanceof BowItem
+            || main.getItem() instanceof CrossbowItem
+            || main.getItem() instanceof TridentItem;
+        boolean hasRanged = holdingRanged || (le instanceof RangedAttackMob);
+
+        // Vertical mobility estimate: flyers/climbers/players vs heavy ground brutes
+        double verticalMobility = 0.35;
+        if (le.isNoGravity()) verticalMobility = 1.0;
+        else if (le.getBbHeight() >= 2.3 && speed <= 0.28) verticalMobility = 0.1; // heavy bruiser cannot jump/pillar
+        else if (speed > 0.30) verticalMobility = 0.65;
+
+        // Explosive trait concentrated here (no scattered instanceof Creeper outside profile inference)
+        boolean explosive = (le instanceof Creeper);
+
+        double burstThreat = explosive
+            ? 2.2
+            : UtilityCurves.clamp01((atkDmg + (hasRanged ? 4.0 : 0.0)) / 18.0) * 1.6;
+
+        return new ThreatProfile(effectiveReach, hasRanged, verticalMobility, burstThreat, speed, explosive);
+    }
+
+    /** Normalized base power rating derived from physical threat attributes (no magic mob-type switch). */
+    public double basePowerRating() {
+        double reachF = UtilityCurves.linear(effectiveReach, 2.0, 4.8);
+        double burstF = UtilityCurves.clamp01(burstThreat / 1.6);
+        double rangedBonus = hasRanged ? 0.35 : 0.0;
+        double boomBonus = explosive ? 0.55 : 0.0;
+        return 0.8 + reachF * 0.55 + burstF * 1.15 + rangedBonus + boomBonus;
+    }
+
+    /** Emergent tactic: pillar up if enemy is a high-burst melee threat with low vertical mobility and no ranged. */
+    public boolean favorsVerticalEscape() {
+        return !hasRanged && !explosive && verticalMobility <= 0.20 && burstThreat >= 0.70;
+    }
+
+    public boolean isImminentExplosion(LivingEntity le) {
+        return explosive && (le instanceof Creeper c) && c.getSwellDir() > 0;
+    }
+}

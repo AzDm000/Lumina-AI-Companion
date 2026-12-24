@@ -194,7 +194,12 @@ public final class GoalContractManager {
                 }
                 Entity e = findTargetEntity(bot, p.target);
                 if (e instanceof LivingEntity le && le.isAlive()) {
-                    yield le.getHealth() <= threshold;
+                    TacticalBlackboard.EntityBelief b = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
+                    if (b != null) {
+                        double estHp = b.estimatedHpRatio() * 20.0;
+                        yield estHp <= threshold;
+                    }
+                    yield false;
                 }
                 yield false;
             }

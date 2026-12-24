@@ -284,15 +284,21 @@ public final class BridgeServer {
                 }
                 if (msg.has("riskTolerance")) {
                     bb.llmRiskTolerance = Math.max(0.2, Math.min(0.95, msg.get("riskTolerance").getAsDouble()));
-                    bb.llmPolicyExpireMs = System.currentTimeMillis() + 4_000L;
+                    bb.llmPolicyStartMs = System.currentTimeMillis();
+                    bb.llmPolicyExpireMs = bb.llmPolicyStartMs + 4_000L;
                 }
                 if (msg.has("posture")) {
                     bb.llmPosture = getStr(msg, "posture", "AUTO").toUpperCase();
-                    bb.llmPolicyExpireMs = System.currentTimeMillis() + 4_000L;
+                    bb.llmPolicyStartMs = System.currentTimeMillis();
+                    bb.llmPolicyExpireMs = bb.llmPolicyStartMs + 4_000L;
                 }
                 if (msg.has("gambleTollDiscount")) {
                     bb.llmGambleDiscount = Math.max(0.3, Math.min(1.0, msg.get("gambleTollDiscount").getAsDouble()));
-                    bb.llmPolicyExpireMs = System.currentTimeMillis() + 3_000L;
+                    bb.llmPolicyStartMs = System.currentTimeMillis();
+                    bb.llmPolicyExpireMs = bb.llmPolicyStartMs + 3_000L;
+                }
+                if (msg.has("tactical_intent") && msg.get("tactical_intent").isJsonObject()) {
+                    applyTacticalIntent(bb, msg.getAsJsonObject("tactical_intent"));
                 }
                 if (msg.has("playerHistoryMod") && msg.has("playerName")) {
                     bot.getController().getTacticalBlackboard().setPlayerHistoryMod(
@@ -370,6 +376,10 @@ public final class BridgeServer {
                 }
                 bot.getController().setAttack(target.getUUID(), getStr(msg, "reason", "brain_attack"));
                 sendCmdResult(session, msg, true, "attacking_" + target.getName().getString());
+            }
+            case "tactical_intent" -> {
+                applyTacticalIntent(bot.getController().getBlackboard(), msg);
+                sendCmdResult(session, msg, true, "tactical_intent_applied");
             }
             case "stop" -> {
                 bot.getController().stopAll("brain_stop");
@@ -706,7 +716,16 @@ public final class BridgeServer {
                 eo.addProperty("isAdmin", CompatBridge.isAdmin(sp));
             }
             if (e instanceof LivingEntity le) {
-                eo.addProperty("hp", Math.round(le.getHealth()));
+                // Symmetric info: emit observed hpBand ("healthy"/"hurt"/"critical") + opponent habits, NEVER raw le.getHealth()!
+                TacticalBlackboard.EntityBelief belief = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
+                if (belief != null) {
+                    eo.addProperty("hpBand", belief.estimatedHpBand());
+                    if (e instanceof ServerPlayer && belief.habits.samples >= 6) {
+                        eo.addProperty("habits", belief.habits.toCompactSummary());
+                    }
+                } else {
+                    eo.addProperty("hpBand", "healthy");
+                }
                 ItemStack main = le.getMainHandItem();
                 if (!main.isEmpty()) {
                     eo.addProperty("mainHand", BuiltInRegistries.ITEM.getKey(main.getItem()).getPath());
@@ -770,8 +789,46 @@ public final class BridgeServer {
         root.addProperty("encirclement", Math.round(bot.getController().getTacticalCombat().getEncirclementIndex() * 100.0) / 100.0);
         root.addProperty("blindRatio", Math.round(bot.getController().getTacticalBlackboard().getBlindRatio() * 100.0) / 100.0);
         root.addProperty("weakestDir", bot.getController().getTacticalCombat().getWeakestDirectionName());
+        root.addProperty("llmPosture", bb.effectivePosture());
         root.addProperty("egocentricGrid", TacticalCombatSystem.buildEgocentricGrid(bot, bot.getController().getActiveCombatEntity()));
         return root;
+    }
+
+    private static void applyTacticalIntent(AgentBlackboard bb, JsonObject obj) {
+        long now = System.currentTimeMillis();
+        long ttlMs = obj.has("ttlMs") ? Math.max(1500L, Math.min(5500L, obj.get("ttlMs").getAsLong())) : 4000L;
+        if (obj.has("posture")) {
+            String p = getStr(obj, "posture", "AUTO").toUpperCase();
+            if (p.equals("AUTO") || p.equals("PRESS") || p.equals("KITE") || p.equals("BREAKOUT") || p.equals("FEINT") || p.equals("HOLD")) {
+                bb.llmPosture = p;
+            }
+        }
+        if (obj.has("riskTolerance")) {
+            bb.llmRiskTolerance = Math.max(0.2, Math.min(0.95, obj.get("riskTolerance").getAsDouble()));
+        }
+        if (obj.has("gambleTollDiscount")) {
+            bb.llmGambleDiscount = Math.max(0.3, Math.min(1.0, obj.get("gambleTollDiscount").getAsDouble()));
+        }
+        if (obj.has("anchorDx")) {
+            bb.llmAnchorDx = Math.max(-12.0, Math.min(12.0, obj.get("anchorDx").getAsDouble()));
+        }
+        if (obj.has("anchorDz")) {
+            bb.llmAnchorDz = Math.max(-12.0, Math.min(12.0, obj.get("anchorDz").getAsDouble()));
+        }
+        if (obj.has("anchorWeight")) {
+            bb.llmAnchorWeight = Math.max(0.0, Math.min(1.5, obj.get("anchorWeight").getAsDouble()));
+        }
+        if (obj.has("aggression")) {
+            bb.llmAggression = Math.max(0.0, Math.min(1.0, obj.get("aggression").getAsDouble()));
+        }
+        if (obj.has("spacingBias")) {
+            bb.llmSpacingBias = Math.max(-2.0, Math.min(4.0, obj.get("spacingBias").getAsDouble()));
+        }
+        if (obj.has("coverBias")) {
+            bb.llmCoverBias = Math.max(0.0, Math.min(1.0, obj.get("coverBias").getAsDouble()));
+        }
+        bb.llmPolicyStartMs = now;
+        bb.llmPolicyExpireMs = now + ttlMs;
     }
 
     private static boolean consumeOrValidateAdminTurn(String turnId) {

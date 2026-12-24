@@ -63,18 +63,58 @@ public final class AgentBlackboard {
     public boolean autoBoatCrossing = true;
     public boolean allowHelperBlocks = true;
 
-    // Sparse LLM style knobs (TTL-bounded 2-4s, overridden by local Hard Safety Veto)
+    // Sparse LLM style knobs / Continuous TacticalIntent (TTL-bounded 2-5s, overridden by local Hard Safety Veto)
     public String llmPosture = "AUTO";        // AUTO / PRESS / KITE / BREAKOUT / FEINT / HOLD
     public double llmRiskTolerance = 0.55;    // [0.2, 0.9]
     public double llmGambleDiscount = 1.0;    // [0.3, 1.0] TransitToll discount for risky backline dive
+    public double llmAnchorDx = 0.0;          // Relative spatial anchor offset X
+    public double llmAnchorDz = 0.0;          // Relative spatial anchor offset Z
+    public double llmAnchorWeight = 0.0;      // [0.0, 1.5]
+    public double llmAggression = 0.5;        // [0.0, 1.0] smooth modulation for offensive stance utility
+    public double llmSpacingBias = 0.0;       // [-2.0, +4.0] shift to desired engagement distance
+    public double llmCoverBias = 0.0;         // [0.0, 1.0] extra weight on LOS cover sectors
+    public long llmPolicyStartMs = 0L;
     public long llmPolicyExpireMs = 0L;
 
+    /** Linear decay factor in [0, 1] as TTL expires (1.0 during first 60%, decays smoothly to 0.0 at expiry). */
+    public double llmIntentStrength() {
+        long now = System.currentTimeMillis();
+        if (now >= llmPolicyExpireMs || llmPolicyExpireMs <= llmPolicyStartMs) return 0.0;
+        double dur = llmPolicyExpireMs - llmPolicyStartMs;
+        double rem = llmPolicyExpireMs - now;
+        double ratio = rem / dur;
+        return ratio >= 0.4 ? 1.0 : Math.max(0.0, ratio / 0.4);
+    }
+
+    public String effectivePosture() {
+        return llmIntentStrength() > 0.15 ? llmPosture : "AUTO";
+    }
+
     public double effectiveRiskTolerance() {
-        return System.currentTimeMillis() < llmPolicyExpireMs ? llmRiskTolerance : 0.55;
+        double s = llmIntentStrength();
+        return 0.55 + (llmRiskTolerance - 0.55) * s;
     }
 
     public double effectiveGambleDiscount() {
-        return System.currentTimeMillis() < llmPolicyExpireMs ? llmGambleDiscount : 1.0;
+        double s = llmIntentStrength();
+        return 1.0 + (llmGambleDiscount - 1.0) * s;
+    }
+
+    public double effectiveAggression() {
+        double s = llmIntentStrength();
+        return 0.5 + (llmAggression - 0.5) * s;
+    }
+
+    public double effectiveSpacingBias() {
+        return llmSpacingBias * llmIntentStrength();
+    }
+
+    public double effectiveCoverBias() {
+        return llmCoverBias * llmIntentStrength();
+    }
+
+    public double effectiveAnchorWeight() {
+        return llmAnchorWeight * llmIntentStrength();
     }
 
     public synchronized void clearMovementGoals() {

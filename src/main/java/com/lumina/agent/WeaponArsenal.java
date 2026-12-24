@@ -6,7 +6,6 @@ import net.minecraft.tags.EntityTypeTags;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
-import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ArrowItem;
 import net.minecraft.world.item.AxeItem;
@@ -29,12 +28,12 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /**
- * Logical Weapon Arsenal with:
- * - Fingerprint-cached incremental rebuild (only rebuilds when inventory weapons change)
- * - Isomorphic deduplication (10 identical enchanted swords collapse into 1 logical slot)
- * - Real MC 1.21.4 attribute damage/speed + combat-effective enchantment evaluation
- * - Multi-dimensional tactical scoring (melee, shield break, loyalty trident, bow, multishot/piercing/preloaded crossbow)
- * - Strict Loyalty-only trident throw policy & hysteresis anti-flutter switching
+ * Logical Weapon Arsenal (IAUS Response-Curve + Affordance-Driven):
+ * - Keeps fingerprint-cached incremental rebuild & isomorphic weapon deduplication.
+ * - Replaces magic additive constants (+40/-32/+22) with normalized [0, 1] UtilityCurves + compensated products.
+ * - Incorporates opponent habit bias (shieldRate -> boosts Axe/Piercing Crossbow).
+ * - Evaluates tactical utility items (wind charge, ender pearl, snowball, cobweb, splash potion, golden apple)
+ *   as first-class Affordances alongside weapons.
  */
 public final class WeaponArsenal {
 
@@ -43,7 +42,8 @@ public final class WeaponArsenal {
         SHIELD_BREAK,
         THROW_TRIDENT,
         SHOOT_BOW,
-        SHOOT_CROSSBOW
+        SHOOT_CROSSBOW,
+        USE_UTILITY
     }
 
     public enum WeaponKind {
@@ -84,15 +84,60 @@ public final class WeaponArsenal {
         int breach
     ) {
         public boolean canThrowTrident() {
-            // Strict policy: only Loyalty tridents may be thrown; non-loyalty tridents are melee-only!
             return kind == WeaponKind.TRIDENT && loyalty >= 1;
         }
 
         public double durabilityMultiplier() {
             if (unbreakable || remainingDurability < 0) return 1.0;
-            if (remainingDurability <= 5) return 0.15;
-            if (remainingDurability <= 15) return 0.70;
-            return 1.0;
+            return UtilityCurves.linear(remainingDurability, 2.0, 20.0) * 0.85 + 0.15;
+        }
+
+        /** Exposes this weapon + mode as a normalized Affordance descriptor. */
+        public Affordance toAffordance(WeaponMode mode) {
+            return switch (mode) {
+                case MELEE -> new Affordance.SimpleAffordance(
+                    specKey, Affordance.Category.MELEE,
+                    0.5, 2.4, 4.2,
+                    1.0 / Math.max(0.6, attackSpeed),
+                    kind == WeaponKind.AXE ? 0.9 : 0.0,
+                    UtilityCurves.clamp01(knockback * 0.35),
+                    0.0, 0.0, 0.0,
+                    UtilityCurves.clamp01((baseDamage + sharpness * 0.6 + breach * 0.5) / 14.0)
+                );
+                case SHIELD_BREAK -> new Affordance.SimpleAffordance(
+                    specKey, Affordance.Category.SHIELD_BREAK,
+                    0.5, 2.4, 3.9,
+                    1.0 / Math.max(0.6, attackSpeed),
+                    1.0, 0.1, 0.0, 0.0, 0.0,
+                    UtilityCurves.clamp01((baseDamage + sharpness * 0.6) / 14.0)
+                );
+                case THROW_TRIDENT -> new Affordance.SimpleAffordance(
+                    specKey, Affordance.Category.RANGED,
+                    3.6, 12.0, 26.0,
+                    0.55, 0.0, 0.1, 0.0, 0.0, 0.0,
+                    UtilityCurves.clamp01((8.0 + impaling * 1.5 + channeling * 3.0) / 18.0)
+                );
+                case SHOOT_BOW -> new Affordance.SimpleAffordance(
+                    specKey, Affordance.Category.RANGED,
+                    4.0, 14.0, 36.0,
+                    1.0, 0.0, UtilityCurves.clamp01(punch * 0.4),
+                    0.0, 0.0, 0.0,
+                    UtilityCurves.clamp01((9.0 * (1.0 + (power > 0 ? 0.25 * (power + 1) : 0.0)) + flame * 2.5) / 24.0)
+                );
+                case SHOOT_CROSSBOW -> new Affordance.SimpleAffordance(
+                    specKey, Affordance.Category.RANGED,
+                    charged ? 1.5 : 4.5,
+                    13.0, 34.0,
+                    charged ? 0.05 : Math.max(0.25, 1.25 - 0.25 * quickCharge),
+                    piercing > 0 ? 0.95 : 0.0,
+                    0.0, 0.0, 0.0,
+                    multishot > 0 ? 0.4 : 0.0,
+                    UtilityCurves.clamp01((9.0 + piercing * 1.5 + multishot * 3.5) / 18.0)
+                );
+                case USE_UTILITY -> new Affordance.SimpleAffordance(
+                    specKey, Affordance.Category.CONTROL, 0.5, 4.0, 12.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.5, 0.1
+                );
+            };
         }
     }
 
@@ -136,7 +181,7 @@ public final class WeaponArsenal {
         int arrows = creative ? 64 : countArrows(inv);
         for (WeaponEntry e : entries) {
             if (e.canThrowTrident()) return true;
-            if (e.kind == WeaponKind.BOW && (arrows > 0)) return true;
+            if (e.kind == WeaponKind.BOW && arrows > 0) return true;
             if (e.kind == WeaponKind.CROSSBOW && (e.charged || arrows > 0)) return true;
         }
         return false;
@@ -146,14 +191,10 @@ public final class WeaponArsenal {
         int total = 0;
         for (int i = 0; i < 36; i++) {
             ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && st.getItem() instanceof ArrowItem) {
-                total += st.getCount();
-            }
+            if (!st.isEmpty() && st.getItem() instanceof ArrowItem) total += st.getCount();
         }
         for (ItemStack st : inv.offhand) {
-            if (!st.isEmpty() && st.getItem() instanceof ArrowItem) {
-                total += st.getCount();
-            }
+            if (!st.isEmpty() && st.getItem() instanceof ArrowItem) total += st.getCount();
         }
         return total;
     }
@@ -166,22 +207,25 @@ public final class WeaponArsenal {
         return empty;
     }
 
-    /**
-     * Static melee weapon score for InventoryManager hotbar promotion.
-     */
     public static int staticWeaponScore(ItemStack st) {
         WeaponEntry e = inspectStack(-1, st);
-        if (e == null) return 0;
-        if (e.kind == WeaponKind.BOW || e.kind == WeaponKind.CROSSBOW) return 0;
+        if (e == null || e.kind == WeaponKind.BOW || e.kind == WeaponKind.CROSSBOW) return 0;
         double dmg = e.baseDamage + (e.sharpness > 0 ? 0.5 * e.sharpness + 0.5 : 0) + e.fireAspect * 1.5;
         double dps = dmg * Math.max(0.8, e.attackSpeed);
         if (e.kind == WeaponKind.TRIDENT) dps += e.loyalty * 3.0 + e.impaling * 1.5;
         return (int) Math.round(dps * 10.0 * e.durabilityMultiplier());
     }
 
+    /** Backwards-compatible overload without TacticalBlackboard. */
+    public WeaponChoice selectBestForTarget(
+        AgentPlayer bot, LivingEntity target, double reachDist,
+        boolean safelyPillared, int nearbyEnemyCount, int nearbyAllyCount, boolean tridentReturnLocked
+    ) {
+        return selectBestForTarget(bot, target, reachDist, safelyPillared, nearbyEnemyCount, nearbyAllyCount, tridentReturnLocked, null);
+    }
+
     /**
-     * Evaluates all deduplicated logical weapons for the current combat context and selects the optimal
-     * weapon + mode with hysteresis anti-flutter protection.
+     * IAUS Normalized Utility Weapon Selection with hysteresis anti-flutter and opponent habit modulation.
      */
     public WeaponChoice selectBestForTarget(
         AgentPlayer bot,
@@ -190,27 +234,35 @@ public final class WeaponArsenal {
         boolean safelyPillared,
         int nearbyEnemyCount,
         int nearbyAllyCount,
-        boolean tridentReturnLocked
+        boolean tridentReturnLocked,
+        @Nullable TacticalBlackboard tbb
     ) {
         Inventory inv = bot.getInventory();
         refreshIfNeeded(inv);
+
+        long now = System.currentTimeMillis();
+        TacticalBlackboard.EntityBelief belief = tbb != null ? tbb.getBelief(target.getUUID()) : null;
+        double shieldBias = belief != null ? belief.habits.shieldRate : 0.0;
+        boolean perceivedBlocking = tbb != null
+            ? tbb.perceptionQueue.isPerceivedRaisingShield(target.getUUID(), now)
+            : target.isBlocking();
+        if (perceivedBlocking) shieldBias = Math.max(shieldBias, 0.95);
 
         boolean creative = bot.gameMode.getGameModeForPlayer() == GameType.CREATIVE;
         int arrows = creative ? 64 : countArrows(inv);
         double dy = target.getY() - bot.getY();
         boolean airborneOrHigh = dy > 3.2 || (!target.onGround() && dy > 2.2);
-        boolean targetBlocking = target.isBlocking();
         boolean targetFireImmune = target.fireImmune() || target.isInWaterOrRain();
         boolean targetUndead = target.getType().is(EntityTypeTags.SENSITIVE_TO_SMITE);
         boolean targetArthropod = target.getType().is(EntityTypeTags.SENSITIVE_TO_BANE_OF_ARTHROPODS);
         boolean targetAquatic = target.getType().is(EntityTypeTags.SENSITIVE_TO_IMPALING) || target.isInWaterOrRain();
-        boolean isCreeper = target instanceof Creeper;
+        boolean isExplosive = belief != null && belief.profile.explosive();
         boolean isThunder = bot.serverLevel().isThundering() && bot.serverLevel().canSeeSky(target.blockPosition());
 
-        // Hard Rule 1: Target is actively blocking with a shield in melee range -> instant Axe Shield-Break!
-        if (targetBlocking && reachDist <= 3.9) {
+        // Hard Rule 1: Perceived active shield in melee range -> instant Axe shield-break
+        if (perceivedBlocking && reachDist <= 3.9) {
             WeaponEntry bestAxe = null;
-            double bestAxeScore = -1;
+            double bestAxeScore = -1.0;
             for (WeaponEntry e : entries) {
                 if (e.kind == WeaponKind.AXE) {
                     double s = (e.baseDamage + e.sharpness) * e.durabilityMultiplier();
@@ -225,13 +277,11 @@ public final class WeaponArsenal {
                 lastSelectedSlot = hotbarSlot;
                 lastSelectedMode = WeaponMode.SHIELD_BREAK;
                 lastSwitchTick = bot.tickCount;
-                return new WeaponChoice(hotbarSlot, WeaponMode.SHIELD_BREAK, bestAxe, 200.0, true);
+                return new WeaponChoice(hotbarSlot, WeaponMode.SHIELD_BREAK, bestAxe, 1.0, true);
             }
         }
 
-        // Hard Rule 2: Close-Range Emergency Melee Override!
-        // If enemy rushes into close melee (<= 4.2m) and we are NOT holding an instant-fire preloaded crossbow,
-        // immediately snap to best MELEE weapon (bypassing 15-tick hysteresis so she never gets caught reloading a bow/crossbow!).
+        // Hard Rule 2: Close-range emergency melee override (unless holding an already-loaded crossbow)
         boolean holdingPreloadedNow = false;
         if (lastSelectedSlot >= 0 && lastSelectedSlot < 9) {
             ItemStack curSt = inv.getItem(lastSelectedSlot);
@@ -241,16 +291,13 @@ public final class WeaponArsenal {
         }
         if (reachDist <= 4.2 && !airborneOrHigh && !holdingPreloadedNow) {
             WeaponEntry bestMelee = null;
-            double bestMeleeScore = -1000.0;
+            double bestMeleeU = -1.0;
             for (WeaponEntry e : entries) {
-                if (e.kind == WeaponKind.SWORD || e.kind == WeaponKind.AXE || e.kind == WeaponKind.TRIDENT || e.kind == WeaponKind.MACE) {
-                    double s = scoreMelee(
-                        e, reachDist, false, safelyPillared,
-                        targetUndead, targetArthropod, targetAquatic, targetFireImmune,
-                        isCreeper, nearbyEnemyCount, nearbyAllyCount, bot.fallDistance
-                    );
-                    if (s > bestMeleeScore) {
-                        bestMeleeScore = s;
+                if (isMeleeKind(e.kind)) {
+                    double u = utilityMelee(e, reachDist, false, safelyPillared, targetUndead, targetArthropod,
+                        targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount, bot.fallDistance, shieldBias);
+                    if (u > bestMeleeU) {
+                        bestMeleeU = u;
                         bestMelee = e;
                     }
                 }
@@ -260,73 +307,62 @@ public final class WeaponArsenal {
                 lastSelectedSlot = hotbarSlot;
                 lastSelectedMode = WeaponMode.MELEE;
                 lastSwitchTick = bot.tickCount;
-                return new WeaponChoice(hotbarSlot, WeaponMode.MELEE, bestMelee, bestMeleeScore + 50.0, true);
+                return new WeaponChoice(hotbarSlot, WeaponMode.MELEE, bestMelee, Math.min(1.0, bestMeleeU + 0.15), true);
             }
         }
 
         WeaponEntry bestEntry = null;
         WeaponMode bestMode = WeaponMode.MELEE;
-        double bestScore = -1000.0;
-
+        double bestU = -1.0;
         WeaponEntry currentEntry = null;
-        double currentScore = -1000.0;
+        double currentU = -1.0;
 
         for (WeaponEntry e : entries) {
-            // 1. Evaluate MELEE capability (Sword, Axe, Trident melee, Mace)
-            if (e.kind == WeaponKind.SWORD || e.kind == WeaponKind.AXE || e.kind == WeaponKind.TRIDENT || e.kind == WeaponKind.MACE) {
-                double score = scoreMelee(
-                    e, reachDist, airborneOrHigh, safelyPillared,
-                    targetUndead, targetArthropod, targetAquatic, targetFireImmune,
-                    isCreeper, nearbyEnemyCount, nearbyAllyCount, bot.fallDistance
-                );
+            if (isMeleeKind(e.kind)) {
+                double u = utilityMelee(e, reachDist, airborneOrHigh, safelyPillared, targetUndead, targetArthropod,
+                    targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount, bot.fallDistance, shieldBias);
                 if (e.slot == lastSelectedSlot && lastSelectedMode == WeaponMode.MELEE) {
                     currentEntry = e;
-                    currentScore = score;
+                    currentU = u;
                 }
-                if (score > bestScore) {
-                    bestScore = score;
+                if (u > bestU) {
+                    bestU = u;
                     bestEntry = e;
                     bestMode = WeaponMode.MELEE;
                 }
             }
-
-            // 2. Evaluate LOYALTY TRIDENT THROW (strictly disabled if loyalty == 0 or return-locked)
             if (e.canThrowTrident() && !tridentReturnLocked && reachDist > 3.6) {
-                double score = scoreTridentThrow(e, reachDist, airborneOrHigh, targetAquatic, isThunder);
+                double u = utilityTridentThrow(e, reachDist, airborneOrHigh, targetAquatic, isThunder);
                 if (e.slot == lastSelectedSlot && lastSelectedMode == WeaponMode.THROW_TRIDENT) {
                     currentEntry = e;
-                    currentScore = score;
+                    currentU = u;
                 }
-                if (score > bestScore) {
-                    bestScore = score;
+                if (u > bestU) {
+                    bestU = u;
                     bestEntry = e;
                     bestMode = WeaponMode.THROW_TRIDENT;
                 }
             }
-
-            // 3. Evaluate BOW
-            if (e.kind == WeaponKind.BOW && arrows > 0 && (e.infinity > 0 || arrows >= 1)) {
-                double score = scoreBow(e, reachDist, airborneOrHigh, arrows, targetFireImmune);
+            if (e.kind == WeaponKind.BOW && arrows > 0) {
+                double u = utilityBow(e, reachDist, airborneOrHigh, arrows, targetFireImmune);
                 if (e.slot == lastSelectedSlot && lastSelectedMode == WeaponMode.SHOOT_BOW) {
                     currentEntry = e;
-                    currentScore = score;
+                    currentU = u;
                 }
-                if (score > bestScore) {
-                    bestScore = score;
+                if (u > bestU) {
+                    bestU = u;
                     bestEntry = e;
                     bestMode = WeaponMode.SHOOT_BOW;
                 }
             }
-
-            // 4. Evaluate CROSSBOW
             if (e.kind == WeaponKind.CROSSBOW && (e.charged || arrows > 0)) {
-                double score = scoreCrossbow(e, reachDist, airborneOrHigh, targetBlocking, nearbyEnemyCount, safelyPillared);
+                double u = utilityCrossbow(e, reachDist, airborneOrHigh, shieldBias, nearbyEnemyCount, safelyPillared);
                 if (e.slot == lastSelectedSlot && lastSelectedMode == WeaponMode.SHOOT_CROSSBOW) {
                     currentEntry = e;
-                    currentScore = score;
+                    currentU = u;
                 }
-                if (score > bestScore) {
-                    bestScore = score;
+                if (u > bestU) {
+                    bestU = u;
                     bestEntry = e;
                     bestMode = WeaponMode.SHOOT_CROSSBOW;
                 }
@@ -337,18 +373,16 @@ public final class WeaponArsenal {
             return new WeaponChoice(inv.selected, WeaponMode.MELEE, null, 0.0, false);
         }
 
-        // Hysteresis anti-flutter: keep current weapon unless new one is >= 15% better & 15 ticks elapsed
-        // (Bypass hysteresis when switching between unreachable melee and ranged for airborne/far targets)
         boolean emergencyModeFlip = (airborneOrHigh && lastSelectedMode == WeaponMode.MELEE && bestMode != WeaponMode.MELEE)
             || (reachDist <= 3.3 && lastSelectedMode != WeaponMode.MELEE && bestMode == WeaponMode.MELEE);
 
         if (!emergencyModeFlip && currentEntry != null
             && (bestEntry.slot != currentEntry.slot || bestMode != lastSelectedMode)) {
             int ticksSinceSwitch = bot.tickCount - lastSwitchTick;
-            if (ticksSinceSwitch < 15 || bestScore < currentScore * 1.15) {
+            if (ticksSinceSwitch < 15 || bestU < currentU + 0.08) {
                 bestEntry = currentEntry;
                 bestMode = lastSelectedMode;
-                bestScore = currentScore;
+                bestU = currentU;
             }
         }
 
@@ -359,167 +393,113 @@ public final class WeaponArsenal {
             lastSelectedMode = bestMode;
             lastSwitchTick = bot.tickCount;
         }
-        return new WeaponChoice(hotbarSlot, bestMode, bestEntry, bestScore, emergencyModeFlip);
+        return new WeaponChoice(hotbarSlot, bestMode, bestEntry, bestU, emergencyModeFlip);
     }
 
-    private double scoreMelee(
-        WeaponEntry e,
-        double dist,
-        boolean airborneOrHigh,
-        boolean safelyPillared,
-        boolean undead,
-        boolean arthropod,
-        boolean aquatic,
-        boolean fireImmune,
-        boolean isCreeper,
-        int nearbyEnemies,
-        int nearbyAllies,
-        float fallDistance
+    /** Evaluates best non-weapon tactical utility item (wind charge / ender pearl / snowball / cobweb / splash potion / gapple). */
+    @Nullable
+    public static UtilityPick selectBestUtilityItem(
+        AgentPlayer bot, double dist, double enemyShieldBias, boolean needEscape, boolean needHeal
     ) {
-        double dmg = e.baseDamage;
-        if (e.sharpness > 0) dmg += 0.5 * e.sharpness + 0.5;
-        if (undead && e.smite > 0) dmg += 2.5 * e.smite;
-        if (arthropod && e.bane > 0) dmg += 2.5 * e.bane;
-        if (aquatic && e.impaling > 0) dmg += 2.5 * e.impaling;
-        if (!fireImmune && e.fireAspect > 0) dmg += 2.5 * e.fireAspect;
+        Inventory inv = bot.getInventory();
+        double selfHpRatio = UtilityCurves.clamp01(bot.getHealth() / Math.max(1.0, bot.getMaxHealth()));
+        int bestSlot = -1;
+        Affordance bestAff = null;
+        double bestU = 0.62; // Minimum threshold so utility items only trigger when genuinely valuable
+        for (int i = 0; i < 9; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty() || bot.getCooldowns().isOnCooldown(st)) continue;
+            Affordance aff = Affordance.inspectUtilityItem(st);
+            if (aff == null) continue;
+            double u = Affordance.scoreUtility(aff, dist, selfHpRatio, enemyShieldBias, needEscape, needHeal);
+            if (u > bestU) {
+                bestU = u;
+                bestSlot = i;
+                bestAff = aff;
+            }
+        }
+        return bestSlot >= 0 ? new UtilityPick(bestSlot, bestAff, bestU) : null;
+    }
+
+    public record UtilityPick(int hotbarSlot, Affordance affordance, double utility) {}
+
+    private static boolean isMeleeKind(WeaponKind k) {
+        return k == WeaponKind.SWORD || k == WeaponKind.AXE || k == WeaponKind.TRIDENT || k == WeaponKind.MACE;
+    }
+
+    private double utilityMelee(
+        WeaponEntry e, double dist, boolean airborneOrHigh, boolean safelyPillared,
+        boolean undead, boolean arthropod, boolean aquatic, boolean fireImmune,
+        boolean isExplosive, int nearbyEnemies, int nearbyAllies, float fallDistance, double shieldBias
+    ) {
+        double dmg = e.baseDamage
+            + (e.sharpness > 0 ? 0.5 * e.sharpness + 0.5 : 0.0)
+            + (undead ? 2.5 * e.smite : 0.0)
+            + (arthropod ? 2.5 * e.bane : 0.0)
+            + (aquatic ? 2.5 * e.impaling : 0.0)
+            + (!fireImmune ? 2.5 * e.fireAspect : 0.0);
         if (e.kind == WeaponKind.MACE && fallDistance > 1.5f) {
             dmg += fallDistance * (3.5 + 0.5 * e.density);
         }
-
         double dps = dmg * Math.max(0.75, e.attackSpeed);
         if (e.kind == WeaponKind.SWORD && e.sweeping > 0 && nearbyEnemies >= 2) {
             dps *= (1.0 + 0.25 * e.sweeping * Math.min(nearbyEnemies - 1, 3));
         }
 
-        double score = dps * 2.2 + dmg * 0.8;
-
-        // Range band bonus/penalty
-        if (dist <= 3.6) score += 40.0;
-        else if (dist <= 7.5) score += airborneOrHigh ? -35.0 : 14.0;
-        else if (dist <= 18.0) score -= 32.0;
-        else score -= 60.0;
-
-        if (airborneOrHigh) score -= 30.0;
-
-        // Tactical modifiers
+        double dpsFactor = UtilityCurves.logistic(dps, 11.0, 0.22);
+        double rangeFactor = airborneOrHigh ? 0.12 : UtilityCurves.logistic(dist, 5.8, -0.55);
+        double tacticFactor = 0.72;
+        if (e.kind == WeaponKind.AXE && shieldBias > 0.25) tacticFactor += 0.26 * shieldBias;
         if (e.knockback > 0) {
-            if (isCreeper) score += 6.0 * e.knockback;
-            else if (safelyPillared) score -= 4.0 * e.knockback; // Don't knock Iron Golem out of reach
+            if (isExplosive) tacticFactor += 0.14 * Math.min(2, e.knockback);
+            else if (safelyPillared) tacticFactor -= 0.12 * Math.min(2, e.knockback);
         }
         if (e.kind == WeaponKind.SWORD && e.sweeping > 0 && nearbyAllies > 0) {
-            score -= 22.0; // Avoid accidental friendly-fire sweep!
+            tacticFactor -= 0.35;
         }
-
-        return score * e.durabilityMultiplier();
+        return UtilityCurves.combine(dpsFactor, rangeFactor, UtilityCurves.clamp01(tacticFactor), e.durabilityMultiplier());
     }
 
-    private double scoreTridentThrow(
-        WeaponEntry e,
-        double dist,
-        boolean airborneOrHigh,
-        boolean aquatic,
-        boolean isThunder
-    ) {
+    private double utilityTridentThrow(WeaponEntry e, double dist, boolean airborneOrHigh, boolean aquatic, boolean isThunder) {
         double dmg = 8.0 + (aquatic ? 2.5 * e.impaling : 0.0) + (isThunder && e.channeling > 0 ? 12.0 : 0.0);
-        double returnFactor = 0.72 + 0.08 * Math.min(3, e.loyalty);
-        double score = (dmg * 2.4) * returnFactor;
-
-        if (dist <= 3.6) score -= 12.0;
-        else if (dist <= 7.5) score += 26.0;
-        else if (dist <= 18.0) score += 36.0; // High-priority reusable ranged weapon!
-        else score += 24.0;
-
-        if (airborneOrHigh) score += 12.0;
-        return score * e.durabilityMultiplier();
+        double powerFactor = UtilityCurves.logistic(dmg, 10.0, 0.25) * (0.72 + 0.08 * Math.min(3, e.loyalty));
+        double rangeFactor = UtilityCurves.bell(dist, 13.0, 8.5);
+        if (dist <= 3.6) rangeFactor *= 0.25;
+        if (airborneOrHigh) rangeFactor = Math.max(rangeFactor, 0.85);
+        return UtilityCurves.combine(powerFactor, rangeFactor, e.durabilityMultiplier());
     }
 
-    private double scoreBow(
-        WeaponEntry e,
-        double dist,
-        boolean airborneOrHigh,
-        int arrows,
-        boolean fireImmune
-    ) {
+    private double utilityBow(WeaponEntry e, double dist, boolean airborneOrHigh, int arrows, boolean fireImmune) {
         double mult = e.power > 0 ? (1.0 + 0.25 * (e.power + 1)) : 1.0;
         double dmg = 9.0 * mult + (!fireImmune && e.flame > 0 ? 4.5 : 0.0);
-        double score = dmg * 1.9;
-
-        if (dist <= 3.6) score -= 22.0;
-        else if (dist <= 7.5) score += 22.0 + (e.flame > 0 ? 8.0 : 0.0);
-        else if (dist <= 18.0) score += 30.0;
-        else score += 34.0;
-
-        if (airborneOrHigh) score += 15.0;
-
-        // Infinity arrow-conservation value
-        if (e.infinity > 0) {
-            score += (arrows < 16) ? 28.0 : 6.0;
-        } else if (arrows <= 2) {
-            score -= 18.0; // Conserve last non-infinity arrows
-        }
-
-        // Punch kiting bonus when enemy is closing in
-        if (e.punch > 0 && dist < 8.5) {
-            score += 5.0 * e.punch;
-        }
-
-        return score * e.durabilityMultiplier();
+        double powerFactor = UtilityCurves.logistic(dmg, 11.0, 0.20);
+        double rangeFactor = UtilityCurves.logistic(dist, 6.2, 0.50);
+        if (airborneOrHigh) rangeFactor = Math.max(rangeFactor, 0.88);
+        double ammoFactor = e.infinity > 0 ? 1.0 : UtilityCurves.linear(arrows, 0.0, 8.0) * 0.65 + 0.35;
+        double kiteBonus = (e.punch > 0 && dist < 9.0) ? 0.12 : 0.0;
+        return UtilityCurves.combine(powerFactor, rangeFactor, ammoFactor, e.durabilityMultiplier(), UtilityCurves.clamp01(0.85 + kiteBonus));
     }
 
-    private double scoreCrossbow(
-        WeaponEntry e,
-        double dist,
-        boolean airborneOrHigh,
-        boolean targetBlocking,
-        int nearbyEnemies,
-        boolean safelyPillared
-    ) {
+    private double utilityCrossbow(WeaponEntry e, double dist, boolean airborneOrHigh, double shieldBias, int nearbyEnemies, boolean safelyPillared) {
         double loadSec = e.charged ? 0.0 : Math.max(0.25, 1.25 - 0.25 * e.quickCharge);
-        double effectiveDps = 9.0 / Math.max(0.6, loadSec + 0.35);
-        double score = effectiveDps * 2.2 + 12.0;
-
-        if (e.charged) {
-            score += 22.0; // Zero-windup instant opener!
-        }
-
-        // Range band
-        if (dist <= 3.6) score += e.charged ? 10.0 : -26.0;
-        else if (dist <= 7.5) score += 18.0;
-        else if (dist <= 18.0) score += 28.0;
-        else score += 36.0;
-
-        if (airborneOrHigh) score += 16.0;
-
-        // Multishot crowd & close-mid scatter value
-        if (e.multishot > 0) {
-            if (nearbyEnemies >= 2) score += 18.0 * Math.min(nearbyEnemies, 3);
-            else if (dist < 7.0) score += 6.0;
-        }
-
-        // Piercing shield-bypass & long-range sniper value
-        if (e.piercing > 0) {
-            if (targetBlocking) score += 30.0;
-            if (dist >= 10.0) score += 10.0 + 2.0 * e.piercing;
-            if (nearbyEnemies >= 2) score += 10.0;
-        }
-
-        // Slow-reload vulnerability penalty when uncharged at close range
-        if (!e.charged && dist < 6.5 && !safelyPillared) {
-            score -= 14.0 * loadSec;
-        }
-
-        return score * e.durabilityMultiplier();
+        double powerFactor = UtilityCurves.logistic(e.charged ? 18.0 : (11.0 / Math.max(0.6, loadSec + 0.45)), 11.0, 0.20);
+        double rangeFactor = e.charged
+            ? UtilityCurves.logistic(dist, 2.0, 0.45)
+            : UtilityCurves.logistic(dist, 6.5, 0.55);
+        if (airborneOrHigh) rangeFactor = Math.max(rangeFactor, 0.90);
+        double enchantFactor = 0.72;
+        if (e.multishot > 0 && nearbyEnemies >= 2) enchantFactor += 0.24;
+        if (e.piercing > 0) enchantFactor += 0.28 * shieldBias + (nearbyEnemies >= 2 ? 0.12 : 0.0);
+        if (!e.charged && dist < 6.0 && !safelyPillared) enchantFactor -= 0.25;
+        return UtilityCurves.combine(powerFactor, rangeFactor, UtilityCurves.clamp01(enchantFactor), e.durabilityMultiplier());
     }
 
     private void rebuild(Inventory inv) {
         entries.clear();
-        // Map specKey -> best representative WeaponEntry (isomorphic deduplication!)
         Map<String, WeaponEntry> dedup = new LinkedHashMap<>();
-
         for (int i = 0; i < 36; i++) {
             WeaponEntry candidate = inspectStack(i, inv.getItem(i));
             if (candidate == null) continue;
-
             WeaponEntry prev = dedup.get(candidate.specKey);
             if (prev == null || isBetterRepresentative(candidate, prev)) {
                 dedup.put(candidate.specKey, candidate);
@@ -529,15 +509,12 @@ public final class WeaponArsenal {
     }
 
     private boolean isBetterRepresentative(WeaponEntry a, WeaponEntry b) {
-        // 1. Prefer non-critical durability (> 12)
         boolean aSafe = a.unbreakable || a.remainingDurability < 0 || a.remainingDurability > 12;
         boolean bSafe = b.unbreakable || b.remainingDurability < 0 || b.remainingDurability > 12;
         if (aSafe != bSafe) return aSafe;
-        // 2. Prefer already in hotbar (0..8) to minimize inventory swaps
         boolean aHot = a.slot < 9;
         boolean bHot = b.slot < 9;
         if (aHot != bHot) return aHot;
-        // 3. Prefer higher remaining durability
         return a.remainingDurability > b.remainingDurability;
     }
 
@@ -554,15 +531,11 @@ public final class WeaponArsenal {
         else if (item instanceof CrossbowItem) kind = WeaponKind.CROSSBOW;
         else return null;
 
-        // Read real attack damage & speed from MC 1.21.4 item attribute modifiers
         final double[] dmg = {1.0};
         final double[] spd = {4.0};
         stack.forEachModifier(EquipmentSlot.MAINHAND, (attr, mod) -> {
-            if (attr.is(Attributes.ATTACK_DAMAGE)) {
-                dmg[0] += mod.amount();
-            } else if (attr.is(Attributes.ATTACK_SPEED)) {
-                spd[0] += mod.amount();
-            }
+            if (attr.is(Attributes.ATTACK_DAMAGE)) dmg[0] += mod.amount();
+            else if (attr.is(Attributes.ATTACK_SPEED)) spd[0] += mod.amount();
         });
 
         int sharpness = 0, smite = 0, bane = 0, impaling = 0, fireAspect = 0, sweeping = 0, knockback = 0;
@@ -593,7 +566,7 @@ public final class WeaponArsenal {
                 case "channeling" -> { channeling = lvl; combatEnchants.put(path, lvl); }
                 case "density" -> { density = lvl; combatEnchants.put(path, lvl); }
                 case "breach" -> { breach = lvl; combatEnchants.put(path, lvl); }
-                default -> {} // Ignore non-combat enchants (mending, unbreaking, etc.) for isomorphic collapse
+                default -> {}
             }
         }
 
@@ -606,14 +579,9 @@ public final class WeaponArsenal {
         boolean unbreakable = stack.has(DataComponents.UNBREAKABLE);
         int remDur = stack.isDamageableItem() ? (stack.getMaxDamage() - stack.getDamageValue()) : -1;
         String itemId = BuiltInRegistries.ITEM.getKey(item).getPath();
-
         StringBuilder key = new StringBuilder(itemId);
-        for (var e : combatEnchants.entrySet()) {
-            key.append('|').append(e.getKey()).append(':').append(e.getValue());
-        }
-        if (kind == WeaponKind.CROSSBOW) {
-            key.append(charged ? "|C" : "|U");
-        }
+        for (var e : combatEnchants.entrySet()) key.append('|').append(e.getKey()).append(':').append(e.getValue());
+        if (kind == WeaponKind.CROSSBOW) key.append(charged ? "|C" : "|U");
 
         return new WeaponEntry(
             slot, kind, key.toString(),
@@ -651,7 +619,6 @@ public final class WeaponArsenal {
 
     private int ensureInHotbar(Inventory inv, int slot, int preferredHotbar) {
         if (slot >= 0 && slot < 9) return slot;
-        // Pick preferredHotbar if it doesn't hold critical water bucket; otherwise fallback to slot 0/1/8
         int target = preferredHotbar;
         if (inv.getItem(target).is(Items.WATER_BUCKET)) {
             target = (preferredHotbar == 0) ? 1 : 0;
@@ -659,7 +626,7 @@ public final class WeaponArsenal {
         ItemStack tmp = inv.getItem(target).copy();
         inv.setItem(target, inv.getItem(slot).copy());
         inv.setItem(slot, tmp);
-        cachedFingerprint = Long.MIN_VALUE; // Force refresh on next tick so slot indices stay exact
+        cachedFingerprint = Long.MIN_VALUE;
         return target;
     }
 }

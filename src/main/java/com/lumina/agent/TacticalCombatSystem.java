@@ -3,13 +3,12 @@ package com.lumina.agent;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.player.Inventory;
-import net.minecraft.world.item.AxeItem;
 import net.minecraft.world.item.BowItem;
 import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.ItemStack;
@@ -22,15 +21,20 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Arrays;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.UUID;
 
 /**
- * Tactical Combat System (20Hz System 1):
- * 1. Offhand Manager: Auto-equips Totem of Undying on critical HP/fall, Shield otherwise.
- * 2. Reactive Shield Controller: Blocks arrows/creepers/melee-CD, lowers against Axes to prevent shield-break.
- * 3. Opponent Intent Classifier: Classifies enemy behavior into AGGRESSIVE_RUSH, RETREATING_HEAL, KITING_POKE, TERRAIN_EXPLOIT.
- * 4. Combat Stance FSM + EQS Tactical Positioning: Strafe, high-ground, LOS cover, cliff/corner avoidance.
- * 5. 9x9 Egocentric Spatial Grid: Shared compact terrain map for both Java EQS and LLM perception.
+ * Tactical Combat System (20Hz System 1) — upgraded with:
+ * 1. Path-Guided 12-Sector Context Steering (macro A* lookahead waypoint injected into interestRing,
+ *    longer 3-4 block hazard probes, continuous LLM anchor + coverBias + spacingBias modulation).
+ * 2. IAUS Utility-Curve Stance Evaluation with Inertia/Hysteresis (+0.12 + MinLockTicks)
+ *    and Top-K (K=3) Softmax temperature sampling driven by riskTolerance.
+ * 3. Perceptual Latency Queue consumption for reactive shield defense (no 0-tick command reading).
+ * 4. Symmetric health observation (reads EntityBelief.estimatedHpRatio(), NEVER target.getHealth()).
+ * 5. Spring-damped smoothLookAtAngles() overload for ballistic aiming (no instant snap-lock).
  */
 public final class TacticalCombatSystem {
 
@@ -53,14 +57,15 @@ public final class TacticalCombatSystem {
     @Nullable private UUID trackedOpponentUuid = null;
     private double prevTargetDist = -1.0;
     private double prevTargetY = 0.0;
-    private double emaRadialVel = 0.0;   // >0 approaching, <0 retreating
+    private double emaRadialVel = 0.0;
     private double emaVerticalGain = 0.0;
     private int rangedHoldTicks = 0;
     private int healUseTicks = 0;
     private OpponentIntent currentIntent = OpponentIntent.NEUTRAL;
     private CombatStance currentStance = CombatStance.DUEL_TRADE;
+    private int stanceLockTicks = 0;
 
-    // Reactive shield state
+    // Reactive shield & strafe rhythm
     private int shieldHoldTicks = 0;
     private int strafeDir = 1;
     private int strafeFlipCooldown = 0;
@@ -69,20 +74,20 @@ public final class TacticalCombatSystem {
     @Nullable private BlockPos cachedTacticalPos = null;
     private int eqsCooldown = 0;
 
-    // 12-Sector Polar Context Steering (Danger / Interest / HardVeto rings + Encirclement + Breakout)
+    // 12-Sector Polar Context Steering
     public static final int SECTORS = 12;
     private final double[] dangerRing = new double[SECTORS];
     private final double[] interestRing = new double[SECTORS];
-    private final boolean[] hardVetoRing = new boolean[SECTORS]; // ONLY lethal terrain (lava/cliff) or exploding creeper!
+    private final boolean[] hardVetoRing = new boolean[SECTORS];
     private double encirclementIndex = 0.0;
     private int weakestSector = 0;
     private int pvpPressureTicks = 0;
     private int feintSneakTicks = 0;
-    private int blindReactionDelayTicks = 0;
 
     // 2nd-order spring-damped aim velocities (degrees/tick)
     private float yawVel = 0.0f;
     private float pitchVel = 0.0f;
+    private int aimStableTicks = 0;
 
     public double getEncirclementIndex() {
         return encirclementIndex;
@@ -90,6 +95,10 @@ public final class TacticalCombatSystem {
 
     public int getWeakestSector() {
         return weakestSector;
+    }
+
+    public int getAimStableTicks() {
+        return aimStableTicks;
     }
 
     public String getWeakestDirectionName() {
@@ -109,25 +118,19 @@ public final class TacticalCombatSystem {
     }
 
     public boolean isPvpDesperationBurst() {
-        return pvpPressureTicks >= 120; // Pressured in PvP for >= 6s -> Attrition Penalty triggers burst!
+        return pvpPressureTicks >= 120;
     }
 
     /**
-     * Placeholder design hook (NOT placing blocks yet per user preference):
-     * Evaluates whether walking to natural cover costs more than creating a 1-block self-cover in open terrain.
-     * Kept as an analytical placeholder until terrain-mutation policy is explicitly enabled.
+     * Reserved hook for future PvP terrain-mutation policy (disabled by current requirements).
+     * TODO: Connect to Affordance.TerrainAction.PLACE_COVER when terrain destruction/placement is enabled in PvP.
      */
     @SuppressWarnings("unused")
-    public boolean evaluateOpenTerrainCoverPlaceholder(double distToNearestCover, boolean underRangedFire, boolean lowHp) {
-        // Placeholder: open-terrain cover cost > self-cover threshold (e.g., distToNearestCover > 9.0 && underRangedFire && lowHp)
-        return false;
+    public Affordance.TerrainAction evaluateTerrainActionPlaceholder(double distToNearestCover, boolean underRangedFire, boolean lowHp) {
+        return Affordance.TerrainAction.NONE;
     }
 
-    /**
-     * 12-Sector Polar Context Steering:
-     * Projects all known/phantom threats & terrain hazards onto Danger[12], writes tactical goal onto Interest[12],
-     * applies RiskTolerance mask + Hard Safety Veto, and outputs a decoupled world movement vector (vx, 0, vz).
-     */
+    /** Backwards-compatible overload without lookahead/blackboard intent. */
     public Vec3 computeContextSteeringVector(
         AgentPlayer bot,
         TacticalBlackboard tbb,
@@ -136,6 +139,27 @@ public final class TacticalCombatSystem {
         double desiredDist,
         double baseRiskTolerance,
         boolean preferCoverPeek
+    ) {
+        return computeContextSteeringVector(bot, tbb, primaryTarget, stance, desiredDist, baseRiskTolerance, preferCoverPeek, null, null);
+    }
+
+    /**
+     * Path-Guided 12-Sector Polar Context Steering:
+     * - Macro A* lookahead waypoint (3-4m ahead) injects primary navigation direction into interestRing.
+     * - Optional LLM spatial anchor (anchorDx, anchorDz, anchorWeight) & coverBias modulate interestRing.
+     * - Opponent habit bias (shieldRate -> flank; rangedRate -> erratic strafe flips & cover).
+     * - Terrain hazards probed up to 3.8 blocks so walls/cliffs/lava are avoided smoothly.
+     */
+    public Vec3 computeContextSteeringVector(
+        AgentPlayer bot,
+        TacticalBlackboard tbb,
+        @Nullable LivingEntity primaryTarget,
+        CombatStance stance,
+        double desiredDist,
+        double baseRiskTolerance,
+        boolean preferCoverPeek,
+        @Nullable Vec3 macroLookaheadDir,
+        @Nullable AgentBlackboard bb
     ) {
         ServerLevel level = bot.serverLevel();
         long now = System.currentTimeMillis();
@@ -147,8 +171,9 @@ public final class TacticalCombatSystem {
 
         int hostileMobCount = 0;
         int hostilePlayerCount = 0;
+        TacticalBlackboard.EntityBelief targetBelief = primaryTarget != null ? tbb.getBelief(primaryTarget.getUUID()) : null;
 
-        // 1. Project all hostile beliefs (visible + phantom) onto Danger[12] (capped per entity so 1v1 gear never fakes a lethal veto!)
+        // 1. Project hostile beliefs onto Danger[12]
         for (TacticalBlackboard.EntityBelief b : tbb.getAllBeliefs()) {
             if (!b.isHostile()) continue;
             if (b.isPlayer) hostilePlayerCount++;
@@ -161,7 +186,7 @@ public final class TacticalCombatSystem {
             if (dist > 24.0) continue;
 
             double angle = Math.atan2(dz, dx);
-            boolean lethalCreeper = "creeper".equals(b.archetype) && dist < 5.5;
+            boolean lethalBoom = b.profile.explosive() && dist < 5.5;
             double threatMag = Math.min(1.15, (b.powerRating() * (b.observedRanged ? 1.25 : 1.0)) / (2.0 + dist * 0.25));
 
             for (int s = 0; s < SECTORS; s++) {
@@ -169,32 +194,36 @@ public final class TacticalCombatSystem {
                 double align = Math.cos(sAng - angle);
                 if (align > 0.1) {
                     dangerRing[s] += threatMag * align * align;
-                    if (lethalCreeper && align > 0.45) {
+                    if (lethalBoom && align > 0.45) {
                         hardVetoRing[s] = true;
                     }
                 }
             }
         }
 
-        // 2. Project local terrain hazards (cliffs, lava, berry bushes, walls) onto HardVeto / Danger[12]
+        // 2. Project local terrain hazards (extended probe distances: 1.4, 2.6, 3.8 blocks)
         for (int s = 0; s < SECTORS; s++) {
             double sAng = s * (Math.PI * 2.0 / SECTORS);
             double sx = Math.cos(sAng);
             double sz = Math.sin(sAng);
             BlockPos step1 = BlockPos.containing(bot.getX() + sx * 1.4, bot.getY(), bot.getZ() + sz * 1.4);
             BlockPos step2 = BlockPos.containing(bot.getX() + sx * 2.6, bot.getY(), bot.getZ() + sz * 2.6);
+            BlockPos step3 = BlockPos.containing(bot.getX() + sx * 3.8, bot.getY(), bot.getZ() + sz * 3.8);
             if (Pathfinder.isHazard(level, step1) || Pathfinder.isHazard(level, step1.below()) || isNearCliffOrLava(level, step1)) {
                 hardVetoRing[s] = true;
                 dangerRing[s] += 2.5;
             } else if (!Pathfinder.isPassable(level, step1) && !Pathfinder.isStandable(level, step1.above(), false)) {
-                dangerRing[s] += 1.0; // Solid wall
+                dangerRing[s] += 1.0;
             }
-            if (Pathfinder.isHazard(level, step2)) {
-                dangerRing[s] += 0.8;
+            if (Pathfinder.isHazard(level, step2) || isNearCliffOrLava(level, step2)) {
+                dangerRing[s] += 0.9;
+            }
+            if (Pathfinder.isHazard(level, step3)) {
+                dangerRing[s] += 0.45;
             }
         }
 
-        // 3. Compute EncirclementIndex & Weakest Breakout Sector
+        // 3. EncirclementIndex & Weakest Breakout Sector
         int highDangerSectors = 0;
         int nonAdjacentHigh = 0;
         double minDanger = Double.MAX_VALUE;
@@ -214,32 +243,68 @@ public final class TacticalCombatSystem {
         weakestSector = bestWeak;
         encirclementIndex = Math.min(1.0, (nonAdjacentHigh >= 2 ? 0.65 : 0.0) + highDangerSectors * 0.08);
 
-        // 4. PvP Attrition Penalty (Desperation Burst) vs PvE Swarm Saturation (Retreat)
-        if (hostilePlayerCount > 0 && (bot.getHealth() < 12.0f || encirclementIndex > 0.5)) {
+        // 4. PvP Pressure Burst vs PvE Swarm Saturation (smooth curves instead of sharp cliffs)
+        double lowHpPressure = UtilityCurves.logistic(bot.getHealth(), 12.0, -0.55);
+        if (hostilePlayerCount > 0 && (lowHpPressure > 0.45 || encirclementIndex > 0.48)) {
             pvpPressureTicks = Math.min(200, pvpPressureTicks + 2);
         } else {
             pvpPressureTicks = Math.max(0, pvpPressureTicks - 3);
         }
-        boolean pveSwarm = (hostileMobCount >= 5 && hostilePlayerCount == 0);
+        double swarmFactor = (hostilePlayerCount == 0) ? UtilityCurves.linear(hostileMobCount, 3.0, 6.0) : 0.0;
         double effectiveRisk = baseRiskTolerance;
         if (isPvpDesperationBurst()) {
-            effectiveRisk = 0.95; // Fuse minor threats & commit to high-burst kill!
-        } else if (pveSwarm) {
-            effectiveRisk = 0.25; // Swarm saturation -> full breakout/retreat!
+            effectiveRisk = 0.95;
+        } else if (swarmFactor > 0.6) {
+            effectiveRisk = Math.min(effectiveRisk, 0.25 + (1.0 - swarmFactor) * 0.4);
         }
 
-        // Corner Sneak Feint (FEINT_REDIRECT): when LOS just broke in PvP while kiting/disengaging
+        // Corner Sneak Feint when LOS just broke
         if (feintSneakTicks > 0) feintSneakTicks--;
         if (hostilePlayerCount > 0 && tbb.didJustBreakLos()
             && (stance == CombatStance.KITE_POKE || stance == CombatStance.DISENGAGE_COVER)) {
-            feintSneakTicks = 22; // ~1.1s Shift sneak to hide footsteps + nametag & shift angle
+            feintSneakTicks = 22;
         }
 
-        // 5. Write tactical Interest[12] (approach/kite/strafe/cover/breakout)
+        // 5. Strafe rhythm modulated by perceived ranged aim & opponent habits
+        boolean perceivedRanged = primaryTarget != null && tbb.perceptionQueue.isPerceivedAimingRanged(primaryTarget.getUUID(), now);
+        double oppRangedRate = targetBelief != null ? targetBelief.habits.rangedRate : 0.0;
+        double oppShieldRate = targetBelief != null ? targetBelief.habits.shieldRate : 0.0;
+        double oppStrafeLeft = targetBelief != null ? targetBelief.habits.strafeLeftBias : 0.5;
         if (--strafeFlipCooldown <= 0) {
-            boolean enemyAiming = isEnemyAimingRanged(primaryTarget);
-            strafeDir = bot.getRandom().nextBoolean() ? 1 : -1;
-            strafeFlipCooldown = enemyAiming ? (8 + bot.getRandom().nextInt(14)) : (24 + bot.getRandom().nextInt(24));
+            if (oppShieldRate > 0.35 && bot.getRandom().nextDouble() < 0.7) {
+                // Flank opposite to frequent shielder's preferred strafe direction
+                strafeDir = oppStrafeLeft >= 0.5 ? -1 : 1;
+            } else {
+                strafeDir = bot.getRandom().nextBoolean() ? 1 : -1;
+            }
+            boolean erratic = perceivedRanged || oppRangedRate > 0.4;
+            strafeFlipCooldown = erratic ? (7 + bot.getRandom().nextInt(13)) : (18 + bot.getRandom().nextInt(26));
+        }
+
+        double coverWeight = preferCoverPeek ? 0.95 : 0.0;
+        if (bb != null) {
+            coverWeight = Math.max(coverWeight, bb.effectiveCoverBias() * 1.15);
+            desiredDist = Math.max(1.6, desiredDist + bb.effectiveSpacingBias());
+        }
+
+        // 6. Write Interest[12]: macro A* lookahead + radial/strafe + LLM spatial anchor + cover peek
+        if (macroLookaheadDir != null && macroLookaheadDir.horizontalDistanceSqr() > 0.01) {
+            double lookAng = Math.atan2(macroLookaheadDir.z, macroLookaheadDir.x);
+            for (int s = 0; s < SECTORS; s++) {
+                double sAng = s * (Math.PI * 2.0 / SECTORS);
+                interestRing[s] += Math.cos(sAng - lookAng) * 0.95;
+            }
+        }
+
+        if (bb != null) {
+            double aW = bb.effectiveAnchorWeight();
+            if (aW > 0.05 && (Math.abs(bb.llmAnchorDx) > 0.1 || Math.abs(bb.llmAnchorDz) > 0.1)) {
+                double anchorAng = Math.atan2(bb.llmAnchorDz, bb.llmAnchorDx);
+                for (int s = 0; s < SECTORS; s++) {
+                    double sAng = s * (Math.PI * 2.0 / SECTORS);
+                    interestRing[s] += Math.cos(sAng - anchorAng) * aW;
+                }
+            }
         }
 
         if (primaryTarget != null) {
@@ -248,33 +313,35 @@ public final class TacticalCombatSystem {
             double dist = Math.max(0.2, Math.hypot(dx, dz));
             double toEnemyAng = Math.atan2(dz, dx);
             double strafeAng = toEnemyAng + strafeDir * (Math.PI * 0.5);
+            double flankBonus = oppShieldRate * 0.45;
+            double strafeWeight = (feintSneakTicks > 0 ? 0.95 : 0.48) + flankBonus;
 
             for (int s = 0; s < SECTORS; s++) {
                 double sAng = s * (Math.PI * 2.0 / SECTORS);
-                if (pveSwarm || encirclementIndex >= 0.72 || stance == CombatStance.DISENGAGE_COVER) {
-                    // Breakout toward weakest sector!
+                if (swarmFactor > 0.65 || encirclementIndex >= 0.72 || stance == CombatStance.DISENGAGE_COVER) {
                     double weakAng = weakestSector * (Math.PI * 2.0 / SECTORS);
                     interestRing[s] += Math.max(0.0, Math.cos(sAng - weakAng)) * 1.4;
                 } else {
-                    // Desired distance radial pull + strafe component
                     double radialWant = Math.max(-1.0, Math.min(1.0, (dist - desiredDist) * 0.45));
                     interestRing[s] += Math.cos(sAng - toEnemyAng) * radialWant;
-                    interestRing[s] += Math.cos(sAng - strafeAng) * (feintSneakTicks > 0 ? 0.95 : 0.45);
+                    interestRing[s] += Math.cos(sAng - strafeAng) * strafeWeight;
                 }
-                if (preferCoverPeek || stance == CombatStance.DISENGAGE_COVER) {
+                if (coverWeight > 0.1 || stance == CombatStance.DISENGAGE_COVER || oppRangedRate > 0.45) {
+                    double cBonus = Math.max(coverWeight, oppRangedRate * 0.75);
+                    if (stance == CombatStance.DISENGAGE_COVER) cBonus = Math.max(cBonus, 0.9);
                     BlockPos probe = BlockPos.containing(bot.getX() + Math.cos(sAng) * 2.2, bot.getY(), bot.getZ() + Math.sin(sAng) * 2.2);
                     BlockHitResult clip = level.clip(new ClipContext(
                         Vec3.atBottomCenterOf(probe).add(0, 0.75, 0), primaryTarget.getEyePosition(),
                         ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot
                     ));
                     if (clip.getType() != HitResult.Type.MISS) {
-                        interestRing[s] += 0.9;
+                        interestRing[s] += cBonus;
                     }
                 }
             }
         }
 
-        // 6. Combine with RiskTolerance Mask + Hard Safety Veto (ONLY lava/cliff/creeper hard-vetoed; never veto 1v1 offense!)
+        // 7. Combine Interest with RiskTolerance Mask + Hard Safety Veto
         double dangerCutoff = 0.75 + effectiveRisk * 1.8;
         boolean in1v1Offense = (hostilePlayerCount + hostileMobCount <= 1) && stance != CombatStance.DISENGAGE_COVER;
         double sumX = 0.0, sumZ = 0.0;
@@ -288,7 +355,6 @@ public final class TacticalCombatSystem {
             sumZ += Math.sin(sAng) * weight;
         }
 
-        // Fallback to weakest sector if all sectors were masked
         if (sumX * sumX + sumZ * sumZ < 0.01) {
             double weakAng = weakestSector * (Math.PI * 2.0 / SECTORS);
             return new Vec3(Math.cos(weakAng), 0.0, Math.sin(weakAng));
@@ -296,11 +362,7 @@ public final class TacticalCombatSystem {
         return new Vec3(sumX, 0.0, sumZ).normalize();
     }
 
-    /**
-     * Unified TransitToll + KillExposure cost for target selection (solves frontliner vs backliner coupling):
-     * - Melee pays transit toll for hostile frontliners along the path.
-     * - Ready ranged/loaded crossbow/loyalty trident with LOS pays 0 transit toll -> automatic backline sniping!
-     */
+    /** Unified TransitToll using TacticalBlackboard beliefs (no world peeks). */
     public static double computeTransitToll(
         AgentPlayer bot,
         LivingEntity candidate,
@@ -308,7 +370,7 @@ public final class TacticalCombatSystem {
         boolean hasRangedLos,
         double gambleTollDiscount
     ) {
-        if (hasRangedLos) return 0.0; // Direct ranged fire skips frontline transit toll!
+        if (hasRangedLos) return 0.0;
         Vec3 start = bot.position();
         Vec3 toCand = candidate.position().subtract(start);
         double candDist = toCand.length();
@@ -330,34 +392,46 @@ public final class TacticalCombatSystem {
         return toll * Math.max(0.3, Math.min(1.0, gambleTollDiscount));
     }
 
-    /**
-     * 2nd-order spring-damped aiming: snappy on steady targets, smooth natural micro-inertia on sudden reversals.
-     */
+    /** 2nd-order spring-damped aiming toward a world position. */
     public void smoothLookAt(AgentPlayer bot, Vec3 targetPos) {
         Vec3 eye = bot.getEyePosition();
         double dx = targetPos.x - eye.x;
         double dy = targetPos.y - eye.y;
         double dz = targetPos.z - eye.z;
         double horiz = Math.sqrt(dx * dx + dz * dz);
-        float goalYaw = (float) (net.minecraft.util.Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
-        float goalPitch = (float) (-(net.minecraft.util.Mth.atan2(dy, horiz) * (180.0 / Math.PI)));
+        float goalYaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
+        float goalPitch = (float) (-(Mth.atan2(dy, horiz) * (180.0 / Math.PI)));
+        smoothLookAtAngles(bot, goalYaw, goalPitch);
+    }
 
-        float yawErr = net.minecraft.util.Mth.wrapDegrees(goalYaw - bot.getYRot());
-        float pitchErr = goalPitch - bot.getXRot();
+    /**
+     * 2nd-order spring-damped aiming toward target yaw/pitch angles.
+     * Returns angular error in degrees so ballistic fire checks can wait until stabilized (< 1.5° for >= 2 ticks).
+     */
+    public float smoothLookAtAngles(AgentPlayer bot, float goalYaw, float goalPitch) {
+        float yawErr = Mth.wrapDegrees(goalYaw - bot.getYRot());
+        float pitchErr = Mth.clamp(goalPitch, -89.0f, 89.0f) - bot.getXRot();
 
-        // High-stiffness critically-damped spring (fast 10-40ms feel, natural slight inertia on >60 deg flicks)
         yawVel = yawVel * 0.35f + yawErr * 0.65f;
         pitchVel = pitchVel * 0.35f + pitchErr * 0.65f;
 
-        float stepYaw = net.minecraft.util.Mth.clamp(yawVel, -55.0f, 55.0f);
-        float stepPitch = net.minecraft.util.Mth.clamp(pitchVel, -40.0f, 40.0f);
+        float stepYaw = Mth.clamp(yawVel, -55.0f, 55.0f);
+        float stepPitch = Mth.clamp(pitchVel, -40.0f, 40.0f);
 
         float nextYaw = bot.getYRot() + stepYaw;
-        float nextPitch = net.minecraft.util.Mth.clamp(bot.getXRot() + stepPitch, -89.0f, 89.0f);
+        float nextPitch = Mth.clamp(bot.getXRot() + stepPitch, -89.0f, 89.0f);
         bot.setYRot(nextYaw);
         bot.setYHeadRot(nextYaw);
         bot.yBodyRot = nextYaw;
         bot.setXRot(nextPitch);
+
+        float remErr = (float) Math.hypot(Mth.wrapDegrees(goalYaw - nextYaw), goalPitch - nextPitch);
+        if (remErr <= 1.8f) {
+            aimStableTicks++;
+        } else {
+            aimStableTicks = 0;
+        }
+        return remErr;
     }
 
     public OpponentIntent getCurrentIntent() {
@@ -368,11 +442,6 @@ public final class TacticalCombatSystem {
         return currentStance;
     }
 
-    /**
-     * Auto-manages Offhand slot:
-     * - Tier 1: Critical HP (<= 8) or high fall without water bucket -> Totem of Undying
-     * - Tier 2: Combat / Default -> Shield (durability > 5 and not on cooldown)
-     */
     public static void manageOffhand(AgentPlayer bot) {
         Inventory inv = bot.getInventory();
         ItemStack offhand = bot.getOffhandItem();
@@ -391,7 +460,6 @@ public final class TacticalCombatSystem {
             }
         }
 
-        // Default / Combat: keep a usable Shield in offhand
         boolean hasUsableShieldOffhand = offhand.getItem() instanceof ShieldItem
             && (offhand.getMaxDamage() - offhand.getDamageValue()) > 5;
         if (!hasUsableShieldOffhand && !offhand.is(Items.TOTEM_OF_UNDYING)) {
@@ -400,7 +468,6 @@ public final class TacticalCombatSystem {
                 swapWithOffhand(bot, inv, shieldSlot);
             }
         } else if (!criticalDanger && offhand.is(Items.TOTEM_OF_UNDYING)) {
-            // Once healthy again (HP >= 15), swap back to Shield for active blocking if available
             if (bot.getHealth() >= 15.0f) {
                 int shieldSlot = findBestShieldSlot(inv);
                 if (shieldSlot >= 0) {
@@ -426,7 +493,7 @@ public final class TacticalCombatSystem {
             rangedHoldTicks = 0;
             healUseTicks = 0;
         } else {
-            double radial = prevTargetDist - dist; // positive = closing in
+            double radial = prevTargetDist - dist;
             double dy = target.getY() - prevTargetY;
             emaRadialVel = emaRadialVel * 0.8 + radial * 0.2;
             emaVerticalGain = emaVerticalGain * 0.85 + Math.max(0.0, dy) * 0.15;
@@ -457,30 +524,128 @@ public final class TacticalCombatSystem {
         }
     }
 
+    /** Backwards-compatible overload. */
     public CombatStance evaluateStance(AgentPlayer bot, LivingEntity target, WeaponArsenal.WeaponMode mode, double reachDist) {
-        if (bot.getHealth() <= 7.5f) {
-            currentStance = CombatStance.DISENGAGE_COVER;
-        } else if (currentIntent == OpponentIntent.RETREATING_HEAL || (bot.getHealth() > 14.0f && target.getHealth() < 8.0f)) {
-            currentStance = CombatStance.PRESSURE;
-        } else if (mode != WeaponArsenal.WeaponMode.MELEE && mode != WeaponArsenal.WeaponMode.SHIELD_BREAK) {
-            currentStance = CombatStance.KITE_POKE;
-        } else if (currentIntent == OpponentIntent.KITING_POKE || currentIntent == OpponentIntent.TERRAIN_EXPLOIT) {
-            currentStance = (reachDist > 5.0) ? CombatStance.KITE_POKE : CombatStance.PRESSURE;
-        } else {
-            currentStance = CombatStance.DUEL_TRADE;
+        return evaluateStance(bot, target, mode, reachDist, null, null);
+    }
+
+    /**
+     * IAUS Normalized Response-Curve Stance Evaluation with:
+     * - Symmetric HP estimation via TacticalBlackboard.EntityBelief (NEVER target.getHealth()).
+     * - Continuous LLM tactical modulation (posture bias, aggression, riskTolerance).
+     * - Inertia/Hysteresis (+0.12 bonus to current stance + MinLockTicks).
+     * - Top-K (K=3) Softmax temperature sampling driven by riskTolerance (breaks deterministic predictability!).
+     */
+    public CombatStance evaluateStance(
+        AgentPlayer bot,
+        LivingEntity target,
+        WeaponArsenal.WeaponMode mode,
+        double reachDist,
+        @Nullable TacticalBlackboard tbb,
+        @Nullable AgentBlackboard bb
+    ) {
+        if (stanceLockTicks > 0) {
+            stanceLockTicks--;
+            return currentStance;
+        }
+
+        double selfHp = bot.getHealth();
+        double selfHpRatio = UtilityCurves.clamp01(selfHp / Math.max(1.0, bot.getMaxHealth()));
+        TacticalBlackboard.EntityBelief belief = tbb != null ? tbb.getBelief(target.getUUID()) : null;
+        double estEnemyHpRatio = belief != null ? belief.estimatedHpRatio() : 0.7;
+        double aggression = bb != null ? bb.effectiveAggression() : 0.5;
+        double risk = bb != null ? bb.effectiveRiskTolerance() : 0.55;
+        String posture = bb != null ? bb.effectivePosture() : "AUTO";
+
+        boolean isRangedMode = mode != WeaponArsenal.WeaponMode.MELEE && mode != WeaponArsenal.WeaponMode.SHIELD_BREAK;
+        double lowSelfHp = UtilityCurves.logistic(selfHp, 7.8, -0.75);
+        double highSelfHp = UtilityCurves.logistic(selfHp, 12.5, 0.45);
+        double lowEnemyHp = UtilityCurves.logistic(estEnemyHpRatio, 0.42, -5.5);
+        double distClose = UtilityCurves.logistic(reachDist, 4.8, -0.65);
+        double distFar = UtilityCurves.logistic(reachDist, 5.2, 0.65);
+        double encirl = encirclementIndex;
+
+        EnumMap<CombatStance, Double> scores = new EnumMap<>(CombatStance.class);
+        scores.put(CombatStance.DISENGAGE_COVER,
+            UtilityCurves.clamp01(lowSelfHp * 0.85 + encirl * 0.35 + (1.0 - risk) * 0.18 + (bb != null ? bb.effectiveCoverBias() * 0.25 : 0.0)));
+        scores.put(CombatStance.PRESSURE,
+            UtilityCurves.clamp01(0.28 + highSelfHp * lowEnemyHp * 0.55
+                + (currentIntent == OpponentIntent.RETREATING_HEAL ? 0.42 : 0.0)
+                + (aggression - 0.5) * 0.45 + distClose * 0.15 - lowSelfHp * 0.40));
+        scores.put(CombatStance.KITE_POKE,
+            UtilityCurves.clamp01(0.22 + (isRangedMode ? 0.52 : 0.0)
+                + (currentIntent == OpponentIntent.KITING_POKE || currentIntent == OpponentIntent.TERRAIN_EXPLOIT ? distFar * 0.32 : 0.0)
+                + (belief != null ? belief.habits.rangedRate * 0.20 : 0.0)
+                - (mode == WeaponArsenal.WeaponMode.SHIELD_BREAK ? 0.25 : 0.0)));
+        scores.put(CombatStance.DUEL_TRADE,
+            UtilityCurves.clamp01(0.42 + (1.0 - Math.abs(selfHpRatio - 0.65)) * 0.25
+                + (isRangedMode ? -0.18 : 0.18) - lowSelfHp * 0.35));
+
+        // Connect LLM posture bias (+0.25 soft bias; safety disengage at critical HP still dominates!)
+        switch (posture) {
+            case "PRESS" -> scores.put(CombatStance.PRESSURE, scores.get(CombatStance.PRESSURE) + 0.25);
+            case "KITE" -> scores.put(CombatStance.KITE_POKE, scores.get(CombatStance.KITE_POKE) + 0.25);
+            case "BREAKOUT" -> scores.put(CombatStance.DISENGAGE_COVER, scores.get(CombatStance.DISENGAGE_COVER) + 0.28);
+            case "FEINT" -> {
+                scores.put(CombatStance.KITE_POKE, scores.get(CombatStance.KITE_POKE) + 0.18);
+                scores.put(CombatStance.DUEL_TRADE, scores.get(CombatStance.DUEL_TRADE) + 0.15);
+            }
+            case "HOLD" -> scores.put(CombatStance.DUEL_TRADE, scores.get(CombatStance.DUEL_TRADE) + 0.25);
+            default -> {}
+        }
+
+        // Inertia / hysteresis bonus for staying in current stance
+        scores.put(currentStance, scores.get(currentStance) + 0.12);
+
+        // Hard emergency override if critically low HP (safety veto over LLM posture)
+        if (selfHp <= 5.5f && scores.get(CombatStance.DISENGAGE_COVER) >= 0.55) {
+            if (currentStance != CombatStance.DISENGAGE_COVER) {
+                currentStance = CombatStance.DISENGAGE_COVER;
+                stanceLockTicks = 12;
+            }
+            return currentStance;
+        }
+
+        // Top-K (K=3) Softmax sampling with temperature linked to riskTolerance (0.06..0.22)
+        CombatStance[] ordered = CombatStance.values().clone();
+        Arrays.sort(ordered, (a, b) -> Double.compare(scores.get(b), scores.get(a)));
+        int k = Math.min(3, ordered.length);
+        double temperature = Math.max(0.06, Math.min(0.22, 0.07 + risk * 0.14));
+        double maxS = scores.get(ordered[0]);
+        double[] weights = new double[k];
+        double sumW = 0.0;
+        for (int i = 0; i < k; i++) {
+            double w = Math.exp((scores.get(ordered[i]) - maxS) / temperature);
+            weights[i] = w;
+            sumW += w;
+        }
+        double roll = bot.getRandom().nextDouble() * sumW;
+        CombatStance picked = ordered[0];
+        double acc = 0.0;
+        for (int i = 0; i < k; i++) {
+            acc += weights[i];
+            if (roll <= acc) {
+                picked = ordered[i];
+                break;
+            }
+        }
+        if (picked != currentStance) {
+            currentStance = picked;
+            stanceLockTicks = 10; // MinLockTicks = 0.5s prevents flicker
         }
         return currentStance;
     }
 
     /**
-     * Reactive Shield Logic: returns true if shield is currently raised (suppressing main-hand attack this tick).
+     * Reactive Shield Logic driven strictly by PerceptionQueue delayed events (120-180ms frontal / 250-380ms blind).
      */
     public boolean updateReactiveShield(
         AgentPlayer bot,
         @Nullable LivingEntity target,
         @Nullable LivingEntity swellingCreeper,
         double reachDist,
-        boolean mainHandDrawing
+        boolean mainHandDrawing,
+        @Nullable TacticalBlackboard tbb
     ) {
         ItemStack offhand = bot.getOffhandItem();
         boolean hasShield = offhand.getItem() instanceof ShieldItem
@@ -492,7 +657,7 @@ public final class TacticalCombatSystem {
             return false;
         }
 
-        // 1. Imminent Creeper explosion within 5.5m -> face Creeper & raise shield for 0 blast damage!
+        // 1. Imminent Creeper/explosive blast -> immediate survival block
         if (swellingCreeper != null && bot.distanceTo(swellingCreeper) <= 5.8) {
             shieldHoldTicks = 12;
             startBlocking(bot);
@@ -505,42 +670,34 @@ public final class TacticalCombatSystem {
             return bot.isBlocking();
         }
 
-        // Anti-Shield-Break: NEVER hold shield when opponent holds an Axe in melee range!
-        boolean enemyHoldingAxe = target.getMainHandItem().getItem() instanceof AxeItem && reachDist <= 4.3;
+        long now = System.currentTimeMillis();
+        boolean enemyHoldingAxe = tbb != null
+            ? (tbb.perceptionQueue.isPerceivedHoldingAxe(target.getUUID(), now) && reachDist <= 4.3)
+            : (target.getMainHandItem().getItem() instanceof net.minecraft.world.item.AxeItem && reachDist <= 4.3);
+
         if (enemyHoldingAxe || currentIntent == OpponentIntent.RETREATING_HEAL) {
             shieldHoldTicks = 0;
             stopBlocking(bot);
             return false;
         }
 
-        // 2. Enemy aiming a bow or charged crossbow at us -> reactive arrow block!
-        ItemStack enemyMain = target.getMainHandItem();
-        boolean enemyAimingRanged = false;
-        if (enemyMain.getItem() instanceof BowItem && target.isUsingItem()) {
-            enemyAimingRanged = true;
-        } else if (enemyMain.getItem() instanceof CrossbowItem) {
-            ChargedProjectiles cp = enemyMain.get(DataComponents.CHARGED_PROJECTILES);
-            if (cp != null && !cp.isEmpty()) enemyAimingRanged = true;
-        }
-        if (enemyAimingRanged && reachDist <= 22.0 && bot.hasLineOfSight(target)) {
-            // 10-40ms humanized reaction delay: 0 ticks when watching frontally, 1 tick (50ms) max on blind-side!
-            Vec3 toEnemy = target.getEyePosition().subtract(bot.getEyePosition()).normalize();
-            boolean frontal = bot.getLookAngle().dot(toEnemy) > 0.35;
-            if (!frontal && blindReactionDelayTicks < 1) {
-                blindReactionDelayTicks++;
-                return false;
-            }
-            blindReactionDelayTicks = 0;
+        // 2. Perceived ranged aim (already passed through 120-380ms latency queue!)
+        boolean perceivedAimRanged = tbb != null
+            ? tbb.perceptionQueue.isPerceivedAimingRanged(target.getUUID(), now)
+            : isEnemyAimingRanged(target);
+
+        if (perceivedAimRanged && reachDist <= 22.0 && bot.hasLineOfSight(target)) {
             shieldHoldTicks = Math.max(shieldHoldTicks, 14);
             startBlocking(bot);
             return true;
         }
-        blindReactionDelayTicks = 0;
 
-        // 3. Melee attack-cooldown shield trade: ONLY block during defensive low-HP trades (HP < 13),
-        // NOT after every single sword swing in a healthy offensive duel (which cripples movement speed to 20%)!
+        // 3. Melee cooldown defensive shield trade (uses perceived swing event)
+        boolean perceivedSwing = tbb != null
+            ? tbb.perceptionQueue.didPerceiveSwingRecently(target.getUUID(), now, 450L)
+            : target.swinging;
         if (reachDist <= 3.8 && bot.getHealth() < 13.0f && bot.getAttackStrengthScale(0.0f) < 0.65f
-            && (currentIntent == OpponentIntent.AGGRESSIVE_RUSH || target.swinging)) {
+            && (currentIntent == OpponentIntent.AGGRESSIVE_RUSH || perceivedSwing)) {
             shieldHoldTicks = 5;
             startBlocking(bot);
             return true;
@@ -554,6 +711,16 @@ public final class TacticalCombatSystem {
 
         stopBlocking(bot);
         return false;
+    }
+
+    public boolean updateReactiveShield(
+        AgentPlayer bot,
+        @Nullable LivingEntity target,
+        @Nullable LivingEntity swellingCreeper,
+        double reachDist,
+        boolean mainHandDrawing
+    ) {
+        return updateReactiveShield(bot, target, swellingCreeper, reachDist, mainHandDrawing, null);
     }
 
     public void stopBlocking(AgentPlayer bot) {
@@ -580,36 +747,30 @@ public final class TacticalCombatSystem {
         return false;
     }
 
-    /**
-     * Randomized anti-predictive-aim jump-juke when an enemy is aiming a bow/crossbow at us.
-     */
     public void maybeAntiAimJumpJuke(AgentPlayer bot, LivingEntity target, double reachDist, boolean safelyElevated) {
         if (safelyElevated || !bot.onGround() || bot.isBlocking() || reachDist < 4.5 || reachDist > 24.0) return;
         if (!isEnemyAimingRanged(target)) return;
         if (bot.getRandom().nextInt(16) == 0 && Pathfinder.isPassable(bot.serverLevel(), bot.blockPosition().above())) {
             bot.jumpFromGround();
-            strafeDir = -strafeDir; // Combine jump with sudden strafe reversal!
+            strafeDir = -strafeDir;
         }
     }
 
-    /**
-     * EQS Tactical Position Scorer: evaluates nearby standable cells for strafing, high ground,
-     * LOS cover peek-in/out, and cliff/lava/corner avoidance.
-     */
+    /** EQS Tactical Position Scorer (now actively wired into combat positioning). */
     @Nullable
     public BlockPos pickTacticalMovePos(AgentPlayer bot, LivingEntity target, CombatStance stance, double desiredDist) {
-        return pickTacticalMovePos(bot, target, stance, desiredDist, false);
+        return pickTacticalMovePos(bot, target, stance, desiredDist, false, null);
     }
 
     @Nullable
     public BlockPos pickTacticalMovePos(AgentPlayer bot, LivingEntity target, CombatStance stance, double desiredDist, boolean preferCoverPeek) {
+        return pickTacticalMovePos(bot, target, stance, desiredDist, preferCoverPeek, null);
+    }
+
+    @Nullable
+    public BlockPos pickTacticalMovePos(AgentPlayer bot, LivingEntity target, CombatStance stance, double desiredDist, boolean preferCoverPeek, @Nullable AgentBlackboard bb) {
         boolean enemyAiming = isEnemyAimingRanged(target);
-        if (--strafeFlipCooldown <= 0) {
-            strafeDir = bot.getRandom().nextBoolean() ? 1 : -1;
-            // Tighter randomized strafe reversals (8..21 ticks) when dodging enemy ranged aim!
-            strafeFlipCooldown = enemyAiming ? (8 + bot.getRandom().nextInt(14)) : (25 + bot.getRandom().nextInt(25));
-        }
-        if (eqsCooldown > 0) {
+        if (eqsCooldown > 0 && cachedTacticalPos != null) {
             eqsCooldown--;
             return cachedTacticalPos;
         }
@@ -621,6 +782,13 @@ public final class TacticalCombatSystem {
         Vec3 toBot = bot.position().subtract(enemyPos);
         if (toBot.horizontalDistanceSqr() < 0.01) toBot = new Vec3(1, 0, 0);
         Vec3 perp = new Vec3(-toBot.z, 0, toBot.x).normalize().scale(strafeDir);
+
+        double anchorW = bb != null ? bb.effectiveAnchorWeight() : 0.0;
+        Vec3 anchorTarget = (bb != null && anchorW > 0.05)
+            ? bot.position().add(bb.llmAnchorDx, 0.0, bb.llmAnchorDz)
+            : null;
+        double effDesired = bb != null ? Math.max(1.6, desiredDist + bb.effectiveSpacingBias()) : desiredDist;
+        double coverBoost = bb != null ? bb.effectiveCoverBias() * 22.0 : 0.0;
 
         BlockPos best = null;
         double bestScore = -Double.MAX_VALUE;
@@ -640,41 +808,34 @@ public final class TacticalCombatSystem {
                 }
                 Vec3 cPos = Vec3.atBottomCenterOf(cand);
                 double dEnemy = cPos.distanceTo(enemyPos);
-                double score = -Math.abs(dEnemy - desiredDist) * 4.0;
+                double score = -Math.abs(dEnemy - effDesired) * 4.0;
 
-                // Strafe direction preference (keeps circling instead of standing still)
                 Vec3 stepVec = cPos.subtract(bot.position());
                 if (stepVec.horizontalDistanceSqr() > 0.1) {
                     score += stepVec.normalize().dot(perp) * 8.0;
                 }
-
-                // High ground advantage (+1..+2 blocks above enemy)
+                if (anchorTarget != null) {
+                    score -= cPos.distanceTo(anchorTarget) * 2.5 * anchorW;
+                }
                 double heightDiff = cand.getY() - target.getY();
                 if (heightDiff >= 0.8 && heightDiff <= 2.5) {
                     score += 15.0;
                 }
-
-                // Cliff / lava edge penalty (prevent getting knocked off ledges!)
                 if (isNearCliffOrLava(level, cand)) {
                     score -= 40.0;
                 }
-
-                // Corner trap penalty (3+ adjacent solid walls)
                 if (countAdjacentWalls(level, cand) >= 3) {
                     score -= 20.0;
                 }
-
-                // LOS Cover bonus when disengaging/healing OR ducking behind cover between shots against a ranged enemy!
-                if (stance == CombatStance.DISENGAGE_COVER || preferCoverPeek) {
+                if (stance == CombatStance.DISENGAGE_COVER || preferCoverPeek || coverBoost > 2.0) {
                     BlockHitResult clip = level.clip(new ClipContext(
                         cPos.add(0, 0.75, 0), target.getEyePosition(),
                         ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot
                     ));
                     if (clip.getType() != HitResult.Type.MISS) {
-                        score += (stance == CombatStance.DISENGAGE_COVER) ? 28.0 : 22.0;
+                        score += (stance == CombatStance.DISENGAGE_COVER ? 28.0 : 20.0) + coverBoost;
                     }
                 }
-
                 if (score > bestScore) {
                     bestScore = score;
                     best = cand;
@@ -686,29 +847,20 @@ public final class TacticalCombatSystem {
         return best;
     }
 
-    /**
-     * Numen-style 11x11 (r=5) Egocentric Spatial Grid, fixed world orientation (North=-Z UP, East=+X RIGHT).
-     * - 7-block vertical column (y0-4 .. y0+2) priority tree: ! (lava) > ~ (water) > ^ (step+1) > # (wall) > . (flat) > v (safe drop 1-3) / V (cliff >=4)
-     * - Pass 2: 8-neighbor dilation around '!' -> 'x' (lava buffer)
-     * - Single-space separated characters to prevent LLM BPE token merging, with -5 / 0 / +5 coordinate ruler.
-     */
     public static String buildEgocentricGrid(AgentPlayer bot, @Nullable Entity primaryEnemy) {
         final int r = 5;
-        final int size = r * 2 + 1; // 11x11
+        final int size = r * 2 + 1;
         ServerLevel level = bot.serverLevel();
         BlockPos c = bot.blockPosition();
         BlockPos enemyBp = (primaryEnemy != null && primaryEnemy.level() == level) ? primaryEnemy.blockPosition() : null;
 
         char[][] grid = new char[size][size];
-
-        // Pass 1: 7-block vertical column classification
         for (int dz = -r; dz <= r; dz++) {
             for (int dx = -r; dx <= r; dx++) {
                 grid[dz + r][dx + r] = classifyCell(level, c.getX() + dx, c.getY(), c.getZ() + dz);
             }
         }
 
-        // Pass 2: Lava buffer dilation ('x' on 8-neighbors of '!' that are walkable '.' / '^' / 'v')
         char[][] dilated = new char[size][size];
         for (int z = 0; z < size; z++) {
             System.arraycopy(grid[z], 0, dilated[z], 0, size);
@@ -731,7 +883,6 @@ public final class TacticalCombatSystem {
             }
         }
 
-        // Overlay primary enemy ('E') and self ('@')
         if (enemyBp != null) {
             int edx = enemyBp.getX() - c.getX();
             int edz = enemyBp.getZ() - c.getZ();
@@ -768,26 +919,21 @@ public final class TacticalCombatSystem {
 
     private static char classifyCell(ServerLevel level, int x, int y0, int z) {
         BlockPos at = new BlockPos(x, y0, z);
-        // 1. Lava / Fire / Magma priority (!)
         if (Pathfinder.isHazard(level, at.below()) || Pathfinder.isHazard(level, at) || Pathfinder.isHazard(level, at.above())) {
             return '!';
         }
-        // 2. Water (~) unless standing on a solid bridge at y0-1 with dry air at y0
         if (Pathfinder.isWater(level, at) || (Pathfinder.isWater(level, at.below()) && Pathfinder.isPassable(level, at))) {
             return '~';
         }
-        // 3. Step up +1 (^) vs Wall (#)
         if (!Pathfinder.isPassable(level, at)) {
             if (Pathfinder.isStandable(level, at.above(), false) && Pathfinder.isPassable(level, at.above(2))) {
                 return '^';
             }
             return '#';
         }
-        // 4. Flat walkable (.)
         if (Pathfinder.isStandable(level, at, false)) {
             return '.';
         }
-        // 5. Drop / Cliff probe (v = safe drop 1..3, V = fall-damage cliff >= 4)
         for (int drop = 1; drop <= 3; drop++) {
             BlockPos below = at.below(drop);
             if (Pathfinder.isHazard(level, below)) return '!';
