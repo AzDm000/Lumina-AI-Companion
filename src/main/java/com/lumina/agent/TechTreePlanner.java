@@ -58,7 +58,10 @@ public final class TechTreePlanner {
         GATHER_WOOD,
         EXPLORE_CAVE_MINE,
         SHEAR_SHEEP,
-        GATHER_STRING_OR_FLINT,
+        GATHER_STRING,
+        GATHER_FLINT,
+        GATHER_FEATHER,
+        GATHER_LEATHER,
         UNREACHABLE
     }
 
@@ -66,7 +69,9 @@ public final class TechTreePlanner {
         COBBLESTONE,
         COAL,
         IRON,
-        SAND
+        SAND,
+        GRAVEL,
+        COBWEB
     }
 
     public record IngredientSlot(Ingredient ingredient, int count, List<Item> acceptedItems) {}
@@ -432,11 +437,23 @@ public final class TechTreePlanner {
         if (target == Items.SAND || target == Items.RED_SAND) {
             return new PlanStep(StepKind.EXPLORE_CAVE_MINE, null, null, target, needed, MineResource.SAND, 3.2);
         }
+        if (target == Items.GRAVEL) {
+            return new PlanStep(StepKind.EXPLORE_CAVE_MINE, null, null, target, needed, MineResource.GRAVEL, 3.0);
+        }
         if (probe.is(ItemTags.WOOL)) {
             return new PlanStep(StepKind.SHEAR_SHEEP, null, null, target, needed, null, 3.5);
         }
-        if (target == Items.STRING || target == Items.FLINT) {
-            return new PlanStep(StepKind.GATHER_STRING_OR_FLINT, null, null, target, needed, null, 6.5);
+        if (target == Items.STRING) {
+            return new PlanStep(StepKind.GATHER_STRING, null, null, target, needed, null, 5.2);
+        }
+        if (target == Items.FLINT) {
+            return new PlanStep(StepKind.GATHER_FLINT, null, null, target, needed, null, 4.2);
+        }
+        if (target == Items.FEATHER) {
+            return new PlanStep(StepKind.GATHER_FEATHER, null, null, target, needed, null, 4.5);
+        }
+        if (target == Items.LEATHER) {
+            return new PlanStep(StepKind.GATHER_LEATHER, null, null, target, needed, null, 4.8);
         }
         return new PlanStep(StepKind.UNREACHABLE, null, null, target, needed, null, 99.0);
     }
@@ -472,6 +489,64 @@ public final class TechTreePlanner {
     // =========================================================================
     // Deterministic Craft Execution & Quick Helpers
     // =========================================================================
+
+    /**
+     * Tool-First Prerequisite Selector (Highest Craftable Tier First):
+     * Evaluates candidate tool tiers from highest -> lowest (e.g. Diamond -> Iron -> Stone -> Wood),
+     * verifies the tier's head material is actually present in carried + L3 stock (preventing wasted
+     * stick crafts for an unattainable tier), and returns the FIRST tier whose next DAG step is
+     * immediately actionable without recursing back into a forbidden raw gather loop.
+     */
+    @Nullable
+    public static PlanStep planHighestImmediateTool(
+        ServerLevel level, AgentPlayer bot, Item[] tiersHighToLow, double minTier, @Nullable StepKind forbiddenLeaf
+    ) {
+        ensureIndexed(level);
+        Inventory inv = bot.getInventory();
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        for (Item toolItem : tiersHighToLow) {
+            if (HomesteadManager.toolTierScore(new ItemStack(toolItem)) < minTier) continue;
+            if (!hasHeadMaterialForTool(inv, hm, toolItem)) continue;
+            PlanStep step = planForItem(level, bot, toolItem, 1, true);
+            if (step.kind() == StepKind.ALREADY_HAVE) return null;
+            if (step.kind() == StepKind.UNREACHABLE) continue;
+            if (step.kind() == forbiddenLeaf) continue;
+            if (step.kind() == StepKind.CRAFT_2X2
+                || step.kind() == StepKind.USE_CRAFTING_TABLE
+                || step.kind() == StepKind.WITHDRAW_L3_CHEST
+                || step.kind() == StepKind.SMELT_IN_FURNACE) {
+                return step;
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasHeadMaterialForTool(Inventory inv, HomesteadManager hm, Item toolItem) {
+        String id = BuiltInRegistries.ITEM.getKey(toolItem).getPath();
+        int headNeed = id.endsWith("_shovel") ? 1 : (id.endsWith("_sword") || id.endsWith("_hoe") ? 2 : 3);
+        if (id.startsWith("diamond_")) {
+            return countCarried(inv, Items.DIAMOND) + hm.getBelievedItemCount(Items.DIAMOND) >= headNeed;
+        }
+        if (id.startsWith("iron_")) {
+            int ironAvail = countCarried(inv, Items.IRON_INGOT) + countCarried(inv, Items.RAW_IRON)
+                + countCarried(inv, Items.IRON_ORE) + countCarried(inv, Items.DEEPSLATE_IRON_ORE)
+                + hm.getBelievedItemCount(Items.IRON_INGOT) + hm.getBelievedItemCount(Items.RAW_IRON);
+            return ironAvail >= headNeed;
+        }
+        if (id.startsWith("stone_")) {
+            int stoneAvail = countCarried(inv, Items.COBBLESTONE) + countCarried(inv, Items.COBBLED_DEEPSLATE)
+                + countCarried(inv, Items.BLACKSTONE)
+                + hm.getBelievedItemCount(Items.COBBLESTONE) + hm.getBelievedItemCount(Items.COBBLED_DEEPSLATE);
+            return stoneAvail >= headNeed;
+        }
+        if (id.startsWith("wooden_")) {
+            int woodEquiv = countCarriedTag(inv, ItemTags.PLANKS) + countCarriedTag(inv, ItemTags.LOGS) * 4;
+            int sticks = countCarried(inv, Items.STICK);
+            int needPlanks = headNeed + (sticks >= 2 ? 0 : 2);
+            return woodEquiv >= needPlanks;
+        }
+        return true;
+    }
 
     public static boolean executeCraftRule(ServerLevel level, AgentPlayer bot, CraftRule rule) {
         Inventory inv = bot.getInventory();

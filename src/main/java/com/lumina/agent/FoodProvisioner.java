@@ -561,7 +561,7 @@ public final class FoodProvisioner {
         return false;
     }
 
-    private static boolean isLikelyFencedLivestock(ServerLevel level, AgentPlayer bot, BlockPos pos) {
+    static boolean isLikelyFencedLivestock(ServerLevel level, AgentPlayer bot, BlockPos pos) {
         if (bot.getController().getWorldView().sampleAnthropicPotential(level, pos) >= 0.48) {
             return true;
         }

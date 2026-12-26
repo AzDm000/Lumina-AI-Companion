@@ -1300,6 +1300,12 @@ public final class HomesteadManager {
                     if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(clearPos)) > 4.2) {
                         moveExec.tickNavigate(bot, clearPos, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
                     } else {
+                        // Tool-first prerequisite: craft highest immediately available Axe/Pickaxe/Shovel before bare-hand grading!
+                        if (bot.getController().getAutonomyEngine().tryBootstrapToolForBlock(
+                            level, bot, cur, moveExec, fallMit, gaze, arbiter)) {
+                            lastBuildStepMadeRealProgress = true;
+                            return true;
+                        }
                         moveExec.tickProgressiveMineBlock(bot, level, gaze, clearPos, arbiter, "homestead_site_grade", true, true);
                         lastBuildStepMadeRealProgress = true;
                     }
