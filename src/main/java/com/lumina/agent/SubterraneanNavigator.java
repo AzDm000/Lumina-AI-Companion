@@ -272,22 +272,29 @@ public final class SubterraneanNavigator {
     }
 
     public static boolean isHorizontallyEnclosed(ServerLevel level, BlockPos feet) {
-        int blockedDirs = 0;
+        int blockedTightPit = 0;
+        int blockedCave = 0;
         for (Direction d : Direction.Plane.HORIZONTAL) {
-            boolean wallFound = false;
+            // A >= 2-block-high wall within 2 blocks on all 4 sides exceeds vanilla 1.25-block jump height -> trapped in a pit!
+            boolean tightWall = false;
+            boolean tallWall = false;
             for (int dist = 1; dist <= 5; dist++) {
                 BlockPos check = feet.relative(d, dist);
                 boolean solidLower = !level.getBlockState(check).getCollisionShape(level, check).isEmpty();
                 boolean solidUpper = !level.getBlockState(check.above()).getCollisionShape(level, check.above()).isEmpty();
                 boolean solidHigh = !level.getBlockState(check.above(2)).getCollisionShape(level, check.above(2)).isEmpty();
+                if (dist <= 2 && solidLower && solidUpper) {
+                    tightWall = true;
+                }
                 if (solidLower && solidUpper && solidHigh) {
-                    wallFound = true;
+                    tallWall = true;
                     break;
                 }
             }
-            if (wallFound) blockedDirs++;
+            if (tightWall) blockedTightPit++;
+            if (tallWall) blockedCave++;
         }
-        return blockedDirs >= 4;
+        return blockedTightPit >= 4 || blockedCave >= 4;
     }
 
     /** Observable lava hazard check (no X-ray peeking above opaque solid ceilings). */

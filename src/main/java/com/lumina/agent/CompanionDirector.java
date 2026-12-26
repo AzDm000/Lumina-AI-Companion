@@ -252,11 +252,9 @@ public final class CompanionDirector {
         return le.getLookAngle().dot(toBot.scale(1.0 / len)) > 0.72;
     }
 
-    /** Should Deepseek mirror sneaking right now? */
+    /** Should Deepseek sneak right now? Strictly driven by explicit stealth posture (no mechanical mimicry). */
     public boolean shouldSneakWithPartner(@Nullable Entity partner) {
-        if (postureMode == PostureMode.SNEAK_STEALTH) return true;
-        if (postureMode == PostureMode.MIRROR_PLAYER && partner != null && partner.isCrouching()) return true;
-        return false;
+        return postureMode == PostureMode.SNEAK_STEALTH;
     }
 
     /**
@@ -340,33 +338,41 @@ public final class CompanionDirector {
 
         if (!raining && !night) return null;
 
+        SubjectiveWorldView wv = bot.getController().getWorldView();
         BlockPos best = null;
         double bestScore = -1e9;
         for (int dx = -10; dx <= 10; dx += 2) {
             for (int dz = -10; dz <= 10; dz += 2) {
                 for (int dy = -2; dy <= 2; dy++) {
                     BlockPos p = origin.offset(dx, dy, dz);
+                    if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
+                        && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
+                        continue;
+                    }
                     if (!Pathfinder.isStandable(level, p, false) || Pathfinder.isHazard(level, p) || Pathfinder.isWater(level, p)) {
                         continue;
                     }
-                    double score = -Math.sqrt(p.distSqr(origin)) * 0.4;
+                    double distNorm = UtilityCurves.linear(Math.sqrt(p.distSqr(origin)), 12.0, 0.0);
+                    double score = distNorm * 0.4;
                     boolean sheltered = !level.canSeeSky(p.above());
                     if (raining && sheltered) {
-                        score += 12.0;
+                        score += 0.65;
                     }
                     if (night) {
                         for (int cx = -2; cx <= 2; cx++) {
                             for (int cz = -2; cz <= 2; cz++) {
-                                var st = level.getBlockState(p.offset(cx, 0, cz));
+                                BlockPos lp = p.offset(cx, 0, cz);
+                                if (!wv.isKnownOrOpenSky(level, lp.getX(), lp.getY(), lp.getZ())) continue;
+                                var st = level.getBlockState(lp);
                                 if (st.getBlock() instanceof CampfireBlock && st.getValue(CampfireBlock.LIT)) {
-                                    score += 15.0;
+                                    score += 0.75;
                                 } else if (st.is(Blocks.LANTERN) || st.is(Blocks.TORCH)) {
-                                    score += 4.0;
+                                    score += 0.20;
                                 }
                             }
                         }
                     }
-                    if (score > bestScore && score > 5.0) {
+                    if (score > bestScore && score > 0.55) {
                         bestScore = score;
                         best = p.immutable();
                     }

@@ -220,6 +220,16 @@ public final class EphemeralBlockTracker {
                 continue;
             }
 
+            // Never break a temporary block directly underneath our own feet if it would drop us into a deep pit!
+            if (p.equals(bot.blockPosition().below())) {
+                BlockPos belowTwo = p.below();
+                boolean enclosedBelow = SubterraneanNavigator.isHorizontallyEnclosed(level, p)
+                    || level.getBlockState(belowTwo).isAir();
+                if (enclosedBelow) {
+                    continue;
+                }
+            }
+
             // Never break a temporary block if a player subsequently built a non-ephemeral block on top of it!
             BlockPos above = p.above();
             BlockState aboveState = level.getBlockState(above);

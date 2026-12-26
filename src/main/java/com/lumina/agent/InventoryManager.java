@@ -191,11 +191,8 @@ public final class InventoryManager {
     }
 
     /**
-     * Embodied Anti-Intent Spatial Toss:
-     * Evicts a single low-value L2 slot by turning opposite Deepseek's intended travel direction (-d_next)
-     * and throwing the item behind her shoulder via vanilla drop physics!
-     * - Does NOT hack vanilla passive collision pickup: if she accidentally steps back over it and sucks it
-     *   back up, repeatCount >= 2 naturally triggers an impatient wider-angle, slightly higher-arc toss.
+     * Player-symmetric L2 item eviction: drops the slot using pure vanilla drop physics at the bot's
+     * real current orientation (zero 1-tick instant yaw/pitch snap-and-restore, zero drop velocity scaling!).
      */
     public static boolean dropSlotAsEvictedTrash(AgentPlayer bot, int slot) {
         if (slot < 0 || slot >= 36) return false;
@@ -210,58 +207,15 @@ public final class InventoryManager {
         int repeatCount = (prev != null && now - prev[1] < 45_000L) ? (int) prev[0] + 1 : 1;
         RECENT_EVICT_ITEM_STATE.put(itemPath, new long[]{repeatCount, now});
 
-        // Compute intended forward direction -> toss strictly opposite (-forward) so she doesn't walk straight onto it!
-        Vec3 forward = Vec3.ZERO;
-        BlockPos goal = bot.getController().getMovementExecutor().getActiveGoal();
-        if (goal != null) {
-            Vec3 toGoal = Vec3.atCenterOf(goal).subtract(bot.position());
-            Vec3 horiz = new Vec3(toGoal.x, 0.0, toGoal.z);
-            if (horiz.lengthSqr() > 0.25) forward = horiz.normalize();
-        }
-        if (forward.lengthSqr() < 0.01) {
-            Vec3 vel = bot.getDeltaMovement();
-            Vec3 horizVel = new Vec3(vel.x, 0.0, vel.z);
-            if (horizVel.lengthSqr() > 0.0025) forward = horizVel.normalize();
-        }
-        if (forward.lengthSqr() < 0.01) {
-            Vec3 look = bot.getLookAngle();
-            Vec3 horizLook = new Vec3(look.x, 0.0, look.z);
-            forward = horizLook.lengthSqr() > 0.01 ? horizLook.normalize() : new Vec3(1.0, 0.0, 0.0);
-        }
-
-        Vec3 awayDir = forward.scale(-1.0);
-        float tossYaw = (float) (Mth.atan2(awayDir.z, awayDir.x) * (180.0 / Math.PI)) - 90.0f;
-        float tossPitch = -14.0f;
-        if (repeatCount >= 2) {
-            // Mild human impatience on accidental re-pickup: swing wider to the side-back & flick slightly higher!
-            tossYaw += (repeatCount % 2 == 0 ? 36.0f : -36.0f);
-            tossPitch = -26.0f;
-        }
-
-        float prevYaw = bot.getYRot();
-        float prevHeadYaw = bot.getYHeadRot();
-        float prevPitch = bot.getXRot();
-        bot.setYRot(tossYaw);
-        bot.setYHeadRot(tossYaw);
-        bot.setXRot(tossPitch);
-
         inv.setItem(slot, ItemStack.EMPTY);
         ItemEntity dropped = bot.drop(stack.copy(), false, true);
         if (dropped != null) {
-            dropped.setPickUpDelay(45); // Standard vanilla-fair 2.25s drop delay (no passive-pickup cheat!)
-            if (repeatCount >= 2) {
-                dropped.setDeltaMovement(dropped.getDeltaMovement().scale(1.30));
-            }
+            dropped.setPickUpDelay(45);
             RECENTLY_DROPPED_BY_SELF.put(dropped.getUUID(), now + 90_000L);
         }
 
-        // Restore gaze orientation cleanly (natural head flick)
-        bot.setYRot(prevYaw);
-        bot.setYHeadRot(prevHeadYaw);
-        bot.setXRot(prevPitch);
-
         AgentTelemetryProbe.record("AUTONOMY", "L2_EVICT_SLOT", 0L,
-            "slot=" + slot + " item=" + itemPath + "x" + count + " repeat=" + repeatCount + " awayYaw=" + Math.round(tossYaw));
+            "slot=" + slot + " item=" + itemPath + "x" + count + " repeat=" + repeatCount);
         return true;
     }
 

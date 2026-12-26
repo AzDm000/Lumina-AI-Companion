@@ -497,27 +497,35 @@ public final class TechTreePlanner {
     public static boolean tryQuickCraftChestOrPlanks(ServerLevel level, AgentPlayer bot) {
         ensureIndexed(level);
         Inventory inv = bot.getInventory();
-        if (countCarriedTag(inv, ItemTags.PLANKS) < 8 && countCarriedTag(inv, ItemTags.LOGS) >= 2) {
-            for (int k = 0; k < 2; k++) {
-                List<CraftRule> plankRules = CRAFT_BY_OUTPUT.getOrDefault(Items.OAK_PLANKS, List.of());
-                boolean craftedAny = false;
-                for (Item plankItem : List.of(Items.OAK_PLANKS, Items.BIRCH_PLANKS, Items.SPRUCE_PLANKS, Items.DARK_OAK_PLANKS, Items.CHERRY_PLANKS, Items.ACACIA_PLANKS, Items.JUNGLE_PLANKS)) {
-                    for (CraftRule r : CRAFT_BY_OUTPUT.getOrDefault(plankItem, List.of())) {
+        boolean craftedAny = false;
+        // Craft planks up to 36 (not capped at 8!) so homestead wall/roof building always accumulates enough blocks!
+        if (countCarriedTag(inv, ItemTags.PLANKS) < 36 && countCarriedTag(inv, ItemTags.LOGS) >= 1) {
+            for (int k = 0; k < 4 && countCarriedTag(inv, ItemTags.PLANKS) < 36; k++) {
+                boolean stepDone = false;
+                for (var entry : CRAFT_BY_OUTPUT.entrySet()) {
+                    Item outItem = entry.getKey();
+                    if (!outItem.getDefaultInstance().is(ItemTags.PLANKS)) continue;
+                    for (CraftRule r : entry.getValue()) {
                         if (!r.requires3x3Table() && executeCraftRule(level, bot, r)) {
+                            stepDone = true;
                             craftedAny = true;
                             break;
                         }
                     }
-                    if (craftedAny) break;
+                    if (stepDone) break;
                 }
+                if (!stepDone) break;
             }
         }
-        if (countCarriedTag(inv, ItemTags.PLANKS) >= 8 && hasCraftingTableAvailableOrCarried(level, bot)) {
+        // Only craft a Chest if we genuinely do NOT own a homestead chest AND do NOT already carry a chest/barrel!
+        boolean alreadyHasChest = HomesteadManager.getOwnedChestPos() != null
+            || HomesteadManager.findItemInInventory(inv, s -> s.is(Items.CHEST) || s.is(Items.BARREL)) >= 0;
+        if (!alreadyHasChest && countCarriedTag(inv, ItemTags.PLANKS) >= 8 && hasCraftingTableAvailableOrCarried(level, bot)) {
             for (CraftRule r : CRAFT_BY_OUTPUT.getOrDefault(Items.CHEST, List.of())) {
                 if (executeCraftRule(level, bot, r)) return true;
             }
         }
-        return false;
+        return craftedAny;
     }
 
     /**

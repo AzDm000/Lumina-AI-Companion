@@ -681,7 +681,7 @@ public final class AgentController {
                         "pos=" + surprise.pos().toShortString() + " goal=" + activeBehavior.name());
                     if (surprise.kind() == SubjectiveWorldView.SurpriseKind.SURPRISE_BLOCKED) {
                         BridgeServer.emitActionEvent(bot, "surprise_blocked",
-                            "走到 " + surprise.pos().toShortString() + " 才发现记忆里原本通畅的路已被方块堵上了，正在现场改道");
+                            "路径节点 " + surprise.pos().toShortString() + " 变为实心阻挡，正在重新规划路径。");
                     }
                 } else {
                     AgentTelemetryProbe.record("SURPRISE", "SILENT_RECONCILE", 2_000L,
@@ -1576,10 +1576,34 @@ public final class AgentController {
         }
         if (currentSearchWaypoint != null) {
             movementExecutor.tickNavigate(bot, currentSearchWaypoint, 1.8, false, false, false, 0.85, true, fallMitigation, arbiter);
-            float sweep = (float) Math.sin(bot.tickCount * 0.14) * 35.0f;
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 48, 0, "search_sweep",
-                () -> gaze.trackAngles(bot, bot.getYRot() + sweep, 0.0f, 0.65f, false, 8.0f));
+            // Information-entropy driven search gaze: inspect the highest-staleness unobserved sector (zero sinusoidal wag!)
+            float entropyYaw = pickHighestEntropyLookYaw(10.0);
+            arbiter.submit(ChannelArbiter.Channel.LOOK, 48, 0, "search_entropy_scan",
+                () -> gaze.trackAngles(bot, entropyYaw, 2.0f, 0.65f, false, 10.0f));
         }
+    }
+
+    /** Selects the horizontal viewing azimuth whose 8x8x8 sector in SubjectiveWorldView has the highest staleness/entropy. */
+    private float pickHighestEntropyLookYaw(double sampleDist) {
+        long now = System.currentTimeMillis();
+        float bestYaw = bot.getYRot();
+        double bestEntropy = -1.0;
+        for (int i = 0; i < 8; i++) {
+            float yaw = i * 45.0f;
+            double rad = Math.toRadians(yaw);
+            int sx = (int) Math.floor(bot.getX() - Math.sin(rad) * sampleDist);
+            int sy = (int) Math.floor(bot.getY() + 1.0);
+            int sz = (int) Math.floor(bot.getZ() + Math.cos(rad) * sampleDist);
+            double staleness = worldView.sectorStaleness(sx, sy, sz, now);
+            // Slight continuity penalty for huge 180-deg whips so gaze glides across fresh sectors naturally
+            double turnPenalty = Math.abs(Mth.wrapDegrees(yaw - bot.getYRot())) / 720.0;
+            double score = staleness - turnPenalty;
+            if (score > bestEntropy) {
+                bestEntropy = score;
+                bestYaw = yaw;
+            }
+        }
+        return bestYaw;
     }
 
     private void tickIdle(@Nullable Entity partner, ChannelArbiter arbiter) {
@@ -1666,12 +1690,12 @@ public final class AgentController {
             idleTargetPitch = bot.getXRot();
         } else {
             if (--idleLookCooldown <= 0) {
-                idleLookCooldown = 55 + bot.getRandom().nextInt(60);
-                idleTargetYaw = bot.getYRot() + (bot.getRandom().nextFloat() - 0.5f) * 75.0f;
-                idleTargetPitch = (bot.getRandom().nextFloat() - 0.5f) * 18.0f;
+                idleLookCooldown = 70;
+                idleTargetYaw = pickHighestEntropyLookYaw(12.0);
+                idleTargetPitch = 0.0f;
             }
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 20, 0, "idle_scenery",
-                () -> gaze.trackAngles(bot, idleTargetYaw, idleTargetPitch, 0.35f, false, 6.0f));
+            arbiter.submit(ChannelArbiter.Channel.LOOK, 20, 0, "idle_entropy_gaze",
+                () -> gaze.trackAngles(bot, idleTargetYaw, idleTargetPitch, 0.35f, false, 8.0f));
         }
 
         // 5. Passive displacement check

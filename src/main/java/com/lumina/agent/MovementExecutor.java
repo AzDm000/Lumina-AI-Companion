@@ -215,6 +215,13 @@ public final class MovementExecutor {
             clear();
             return true;
         }
+        // Self-rescue from a >= 2-block enclosed vertical pit in unclaimed wilderness even when caller passed allowPlace=false!
+        if (!allowPlace && SubterraneanNavigator.isHorizontallyEnclosed(level, bot.blockPosition())
+            && CompatBridge.canEditClaim(bot, bot.blockPosition())
+            && bot.getController().getWorldView().sampleAnthropicPotential(level, bot.blockPosition()) < 0.25) {
+            allowPlace = true;
+            allowMine = true;
+        }
 
         boolean goalChanged = activeGoal == null || activeGoal.distSqr(dest) > 2.25;
         boolean needRepath = path.isEmpty() || pathIndex >= path.size() || goalChanged || repathCooldown <= 0;
@@ -339,6 +346,10 @@ public final class MovementExecutor {
             lastCrackStage = -1;
         }
 
+        // Auto-promote matching tool from L2 backpack (9..35) if hotbar lacks a proper tool and not in tight melee!
+        if (autoSelectBestTool && !bot.getController().isInTightMeleeCrisis()) {
+            ensureMatchingToolInHotbar(bot, state);
+        }
         MovementPhysics.MiningOption toolOpt = autoSelectBestTool
             ? MovementPhysics.evaluateBestMiningTool(bot, level, targetPos, state)
             : null;
@@ -764,6 +775,37 @@ public final class MovementExecutor {
 
     private static boolean blockedByHigherPriority(ChannelArbiter arbiter, ChannelArbiter.Channel channel, int priority, String owner) {
         return arbiter.isChannelBlocked(channel, priority, owner);
+    }
+
+    private static void ensureMatchingToolInHotbar(AgentPlayer bot, BlockState state) {
+        var inv = bot.getInventory();
+        java.util.function.Predicate<ItemStack> pred = null;
+        if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_PICKAXE)) {
+            pred = s -> s.getItem() instanceof net.minecraft.world.item.PickaxeItem;
+        } else if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_AXE)) {
+            pred = s -> s.getItem() instanceof net.minecraft.world.item.AxeItem;
+        } else if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_SHOVEL)) {
+            pred = s -> s.getItem() instanceof net.minecraft.world.item.ShovelItem;
+        }
+        if (pred == null) return;
+        for (int i = 0; i < 9; i++) {
+            if (pred.test(inv.getItem(i))) return; // Already in L1 hotbar!
+        }
+        int bestL2 = -1;
+        double bestTier = -1.0;
+        for (int i = 9; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (pred.test(st)) {
+                double t = HomesteadManager.toolTierScore(st);
+                if (t > bestTier) {
+                    bestTier = t;
+                    bestL2 = i;
+                }
+            }
+        }
+        if (bestL2 >= 9) {
+            HomesteadManager.promoteToHotbar(inv, bestL2);
+        }
     }
 
     private static int findAnyBuildingBlock(AgentPlayer bot) {

@@ -64,9 +64,9 @@ public final class PlayerSabotageTracker {
         bot.getController().onExternalPathDisrupted();
 
         if (witnessed) {
-            notifySabotageIfReady(bot, player.getUUID(), culpritName, "当面挖掉了你脚下的 " + blockId, pos);
+            notifySabotageIfReady(bot, player.getUUID(), culpritName, "挖掉了脚下的 " + blockId, pos);
         } else {
-            BridgeServer.emitActionEvent(bot, "unseen_harassment", "脚下的 " + blockId + " 突然被人悄悄挖空了（没看清是谁干的，疑似隐身或暗处整蛊）！");
+            BridgeServer.emitActionEvent(bot, "unseen_harassment", "脚下的 " + blockId + " 突然变为空气，视野内无目击者。");
         }
     }
 
@@ -110,9 +110,10 @@ public final class PlayerSabotageTracker {
                 record(new WorldEdit(culpritId, culpritName, "placed_on_bot", itemId, placedPos.immutable(), System.currentTimeMillis(), witnessed));
                 bot.getController().onExternalPathDisrupted();
                 if (witnessed) {
-                    notifySabotageIfReady(bot, player.getUUID(), culpritName, "故意在你脸上/脚边放了 " + itemId + " 堵路", placedPos);
+                    notifySabotageIfReady(bot, player.getUUID(), culpritName, "在身前放置了 " + itemId, placedPos);
                 } else {
-                    BridgeServer.emitActionEvent(bot, "unseen_harassment", "面前突然凭空冒出一块 " + itemId + " 堵路（没看到人影，肯定有隐身老六在捣鬼）！");
+                    // Objective physical change only; never leak unseen actor's itemId or fabricate psychological attribution!
+                    BridgeServer.emitActionEvent(bot, "unseen_harassment", "身前路径格 (" + placedPos.toShortString() + ") 突然出现实心方块阻挡，视野内无目击者。");
                 }
             }
         }

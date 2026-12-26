@@ -109,9 +109,9 @@ public final class EpisodicJourneySketch {
     }
 
     /**
-     * 20Hz Co-Ride & Vehicle Lifecycle Evaluator (solves Rollercoaster Scenario A & B generically!).
-     *
-     * @return non-null RideEvent if the bot should automatically dismount & report (wrong vehicle OR arrived!).
+     * Objective Vehicle & Journey Telemetry Observer (System 1 only):
+     * Reports purely physical kinematics (distance, halt state, biome/altitude/fluid transitions, partner distance trend).
+     * Never hardcodes rollercoaster scripts or overrides System 2 dismount/dialogue decisions.
      */
     @Nullable
     public RideEvent tickRideLifecycle(AgentPlayer bot, @Nullable Entity companionPartner) {
@@ -136,7 +136,7 @@ public final class EpisodicJourneySketch {
             partnerRecedingWhileWaitingTicks = 0;
             prevPartnerDist = companionPartner != null ? bot.distanceTo(companionPartner) : -1.0;
             resetJourney(bot);
-            appendCrumb("起点(" + bot.blockPosition().toShortString() + ")");
+            appendCrumb("origin=" + bot.blockPosition().toShortString());
             return null;
         }
 
@@ -144,34 +144,29 @@ public final class EpisodicJourneySketch {
         prevRidePos = vPos;
         rideTravelDist += deltaMove;
 
-        // Transition BOARDED_WAITING -> CRUISING once vehicle genuinely departs (> 7.5m traveled)
         if (ridePhase == RidePhase.BOARDED_WAITING) {
             if (rideTravelDist >= 7.5) {
                 ridePhase = RidePhase.CRUISING;
                 haltedTicks = 0;
             } else if (companionPartner != null && companionPartner.level() == bot.level()) {
-                // Scenario A: Expectation Disconfirmation!
-                // We sat down to ride together, our vehicle hasn't moved (<2m), partner isn't riding nearby, and is walking away!
                 double pDist = bot.distanceTo(companionPartner);
                 boolean partnerMovingAway = prevPartnerDist > 0 && pDist > prevPartnerDist + 0.04 && pDist > 7.5;
                 prevPartnerDist = pDist;
-                boolean partnerLeftUs = !companionPartner.isPassenger() && pDist > 9.5 && (now - boardingTimeMs) > 3_500L;
-                if ((partnerMovingAway || partnerLeftUs) && rideTravelDist < 2.2) {
+                boolean partnerLeft = !companionPartner.isPassenger() && pDist > 9.5 && (now - boardingTimeMs) > 3_500L;
+                if ((partnerMovingAway || partnerLeft) && rideTravelDist < 2.2) {
                     partnerRecedingWhileWaitingTicks++;
                 } else {
                     partnerRecedingWhileWaitingTicks = Math.max(0, partnerRecedingWhileWaitingTicks - 1);
                 }
-                if (partnerRecedingWhileWaitingTicks >= 35) { // ~1.75s confirmation
-                    bot.stopRiding();
-                    ridePhase = RidePhase.NOT_RIDING;
+                if (partnerRecedingWhileWaitingTicks == 40) {
                     return new RideEvent("co_ride_mismatch",
-                        "坐上载具后车没动，而同伴 " + companionPartner.getName().getString() + " 正在继续往远处走（可能坐错了路边的干扰矿车/船），已自动下车重新跟上！");
+                        String.format("vehicle_stationary dist_moved=%.1fm partner=%s partner_dist=%.1fm partner_riding=%s",
+                            rideTravelDist, companionPartner.getName().getString(), pDist, companionPartner.isPassenger()));
                 }
             }
             return null;
         }
 
-        // In CRUISING or HALTED phase: check arrival conditions (Scenario B!)
         boolean nearlyStopped = deltaMove < 0.015 && vehicle.getDeltaMovement().lengthSqr() < 0.0006;
         if (nearlyStopped) {
             haltedTicks++;
@@ -181,22 +176,11 @@ public final class EpisodicJourneySketch {
             ridePhase = RidePhase.CRUISING;
         }
 
-        // Social Co-Dismount: if our companion partner was riding too and just dismounted near a stop!
-        boolean partnerDismountedAtStop = companionPartner != null
-            && !companionPartner.isPassenger()
-            && rideTravelDist >= 12.0
-            && nearlyStopped
-            && haltedTicks >= 12
-            && bot.distanceTo(companionPartner) <= 14.0;
-
         boolean backNearOrigin = boardingPos.distanceTo(vPos) <= 6.5 && rideTravelDist >= 24.0;
         boolean atRailTerminal = (vehicle instanceof AbstractMinecart) && isRailEndpointOrUnpoweredStop(bot.serverLevel(), vehicle.blockPosition());
 
-        if (partnerDismountedAtStop || (haltedTicks >= 45 && (backNearOrigin || atRailTerminal || haltedTicks >= 75))) {
-            String summary = formatJourneySummary(bot, backNearOrigin);
-            bot.stopRiding();
-            ridePhase = RidePhase.NOT_RIDING;
-            return new RideEvent("journey_completed", summary);
+        if (haltedTicks == 50 && (backNearOrigin || atRailTerminal || rideTravelDist >= 16.0)) {
+            return new RideEvent("journey_completed", formatJourneySummary(bot, backNearOrigin));
         }
         return null;
     }
@@ -227,13 +211,12 @@ public final class EpisodicJourneySketch {
         tickSample(bot);
         long sec = Math.max(1L, (System.currentTimeMillis() - journeyStartMs) / 1000L);
         long dist = Math.round(Math.max(totalDistanceTraveled, rideTravelDist));
-        String loopTag = loopedBack ? "环形回到起点站" : ("抵达终点 " + bot.blockPosition().toShortString());
-        String route = breadcrumbs.isEmpty() ? "短途行程" : String.join(" -> ", breadcrumbs);
-        return String.format("【行程路书(耗时%ds, 里程%dm, %s)】%s", sec, dist, loopTag, route);
+        String endTag = loopedBack ? "returned_near_origin" : ("halted_at=" + bot.blockPosition().toShortString());
+        String route = breadcrumbs.isEmpty() ? "none" : String.join(" -> ", breadcrumbs);
+        return String.format("vehicle_halted duration=%ds distance=%dm %s samples=[%s]", sec, dist, endTag, route);
     }
 
     private static String detectSalientFeature(AgentPlayer bot, ServerLevel level, BlockPos bp) {
-        // Underwater dry tunnel (surrounded by water overhead/sides while bot itself is NOT submerged!)
         if (!bot.isInWater()) {
             int waterAround = 0;
             if (level.getFluidState(bp.above(2)).is(FluidTags.WATER)) waterAround++;
@@ -241,21 +224,21 @@ public final class EpisodicJourneySketch {
             if (level.getFluidState(bp.south(2)).is(FluidTags.WATER)) waterAround++;
             if (level.getFluidState(bp.east(2)).is(FluidTags.WATER)) waterAround++;
             if (level.getFluidState(bp.west(2)).is(FluidTags.WATER)) waterAround++;
-            if (waterAround >= 2) return "穿过水下透明隧道(Y=" + bp.getY() + ")";
+            if (waterAround >= 2) return "underwater_enclosed(Y=" + bp.getY() + ")";
         }
         if (bp.getY() >= 122 && level.canSeeSky(bp.above())) {
-            return "冲上高空视野点(Y=" + bp.getY() + ")";
+            return "high_altitude(Y=" + bp.getY() + ")";
         }
         for (int dy = -1; dy >= -5; dy--) {
             if (level.getFluidState(bp.offset(0, dy, 0)).is(FluidTags.LAVA)) {
-                return "掠过岩浆区上方";
+                return "over_lava(Y=" + bp.getY() + ")";
             }
         }
         if (!level.canSeeSky(bp.above()) && bp.getY() < 48) {
-            return "深入地下隧道(Y=" + bp.getY() + ")";
+            return "underground(Y=" + bp.getY() + ")";
         }
         if (bot.getController().getWorldView().sampleAnthropicPotential(level, bp) >= 0.80) {
-            return "穿过建筑聚落区";
+            return "built_area(Y=" + bp.getY() + ")";
         }
         return "";
     }

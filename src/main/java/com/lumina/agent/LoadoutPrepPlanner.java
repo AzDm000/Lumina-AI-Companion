@@ -468,7 +468,7 @@ public final class LoadoutPrepPlanner {
         if (bestTrident >= 0) scores[bestTrident] = switch (regime) { case COMBAT -> 84.0; case WORK -> 60.0; case LEISURE -> 72.0; };
         if (bestMobility >= 0) scores[bestMobility] = switch (regime) { case COMBAT -> 82.0; case WORK -> 52.0; case LEISURE -> 64.0; };
         if (bestTotem >= 0) scores[bestTotem] = switch (regime) { case COMBAT -> 86.0; case WORK -> 50.0; case LEISURE -> 54.0; };
-        if (bestPick >= 0) scores[bestPick] = switch (regime) { case COMBAT -> 32.0; case WORK -> 93.0; case LEISURE -> 55.0; };
+        if (bestPick >= 0) scores[bestPick] = switch (regime) { case COMBAT -> 66.0; case WORK -> 93.0; case LEISURE -> 68.0; };
         if (bestTorch >= 0) scores[bestTorch] = underground ? 88.0 : switch (regime) { case COMBAT -> 28.0; case WORK -> 82.0; case LEISURE -> 52.0; };
         if (bestRod >= 0) {
             boolean fishing = bot.getController().getAutonomyEngine().describeActiveProject().contains("fishing");
