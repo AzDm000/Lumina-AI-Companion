@@ -70,6 +70,8 @@ public final class FoodProvisioner {
 
     @Nullable private BlockPos ownedFurnacePos = null;
     private long furnaceWatchUntilMs = 0L;
+    // Local perceptual ledger of furnaces we physically opened and found occupied by another player (zero wallhack!)
+    private final java.util.Map<BlockPos, Long> knownOccupiedFurnaces = new java.util.HashMap<>();
 
     @Nullable private BlockPos forageBerryPos = null;
     private int forageBerryTimeout = 0;
@@ -295,11 +297,12 @@ public final class FoodProvisioner {
             }
         }
 
-        // Tier 2: Empty or Self-Owned Smoker / Furnace (never steals from players!)
+        // Tier 2: Visually known Smoker / Furnace (only inspect slots after walking up and opening it!)
         BlockPos furnacePos = ownedFurnacePos != null ? ownedFurnacePos : findUsableFurnace(level, bot, 20);
         if (furnacePos != null && level.getBlockEntity(furnacePos) instanceof AbstractFurnaceBlockEntity fbe) {
             boolean isLit = level.getBlockState(furnacePos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
-            if (isLit || !fbe.getItem(2).isEmpty() || !fbe.getItem(1).isEmpty() || hasSafeFurnaceFuel(bot.getInventory())) {
+            boolean canFuelOrCheck = isLit || furnacePos.equals(ownedFurnacePos) || hasSafeFurnaceFuel(bot.getInventory());
+            if (canFuelOrCheck) {
                 if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(furnacePos)) <= 3.5) {
                     arbiter.submit(ChannelArbiter.Channel.LOOK, 58, 1, "cook_furnace_look",
                         () -> gaze.trackPoint(bot, Vec3.atCenterOf(furnacePos), 0.85f, false));
@@ -308,7 +311,13 @@ public final class FoodProvisioner {
                         bot.xxa = 0.0f;
                         bot.setSprinting(false);
                     });
-                    if (placeClickCooldown == 0) {
+                    if (placeClickCooldown == 0 && GazeController.isLookAligned(bot, Vec3.atCenterOf(furnacePos), 30.0f)) {
+                        // Now that we are physically standing at & opening the furnace, verify it isn't occupied by a player
+                        if (!furnacePos.equals(ownedFurnacePos) && (!fbe.getItem(0).isEmpty() || !fbe.getItem(2).isEmpty())) {
+                            knownOccupiedFurnaces.put(furnacePos.immutable(), System.currentTimeMillis() + 180_000L);
+                            placeClickCooldown = 8;
+                            return false;
+                        }
                         interactWithOwnedFurnace(level, bot, furnacePos, fbe, profile);
                         placeClickCooldown = 12;
                     }
@@ -573,21 +582,24 @@ public final class FoodProvisioner {
 
     @Nullable
     private BlockPos findUsableFurnace(ServerLevel level, AgentPlayer bot, int radius) {
+        long now = System.currentTimeMillis();
+        knownOccupiedFurnaces.entrySet().removeIf(e -> e.getValue() <= now);
         BlockPos origin = bot.blockPosition();
         BlockPos best = null;
         double bestScore = Double.MAX_VALUE;
         for (BlockPos p : BlockPos.betweenClosed(origin.offset(-radius, -4, -radius), origin.offset(radius, 4, radius))) {
             BlockState st = level.getBlockState(p);
             if (!(st.getBlock() instanceof AbstractFurnaceBlock)) continue;
-            BlockEntity be = level.getBlockEntity(p);
-            if (!(be instanceof AbstractFurnaceBlockEntity fbe) || be instanceof BlastFurnaceBlockEntity) continue;
+            if (st.getBlock() instanceof net.minecraft.world.level.block.BlastFurnaceBlock) continue;
             if (!CompatBridge.canOpenContainerInClaim(bot, p)) continue;
             if (!bot.getController().getWorldView().isSectorKnown(p.getX(), p.getY(), p.getZ())
                 && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) continue;
 
             boolean isOwned = p.equals(ownedFurnacePos);
-            boolean isEmpty = fbe.getItem(0).isEmpty() && fbe.getItem(2).isEmpty();
-            if (!isOwned && !isEmpty) continue; // Respect player furnaces that contain player items!
+            if (!isOwned && knownOccupiedFurnaces.containsKey(p)) continue;
+            // Visible exterior cue only: skip lit furnaces belonging to others without peeking inside slots!
+            boolean litExterior = st.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
+            if (!isOwned && litExterior) continue;
 
             // Prefer Smokers (2x faster food cooking) and owned sessions
             String id = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();

@@ -97,6 +97,10 @@ public final class SubterraneanNavigator {
     private int stepsTaken = 0;
     private int phaseTicks = 0;
     private int totalModeTicks = 0;
+    private int downwardPivotsThisSession = 0;
+    private boolean realProgressMadeSincePoll = false;
+    private int consecutiveStairResetsSameSpot = 0;
+    @Nullable private BlockPos lastExcavateOrigin = null;
 
     // Escalation tracking
     private int repositionAttempts = 0;
@@ -113,6 +117,38 @@ public final class SubterraneanNavigator {
     private long escapeExhaustedUntilMs = 0L;
     private boolean distressSentThisEpisode = false;
     private int exhaustionRecheckTicks = 0;
+    @Nullable private BlockPos exhaustedStartPos = null;
+
+    public boolean consumeRealProgress() {
+        boolean v = realProgressMadeSincePoll;
+        realProgressMadeSincePoll = false;
+        return v;
+    }
+
+    public void onMiningIntrusionAt(AgentPlayer bot, BlockPos breachedPos) {
+        if (mode == Mode.IDLE) return;
+        blockedHeadings.add(activeHeading);
+        int dx = breachedPos.getX() - bot.blockPosition().getX();
+        int dz = breachedPos.getZ() - bot.blockPosition().getZ();
+        if (Math.abs(dx) >= Math.abs(dz) && dx != 0) {
+            blockedHeadings.add(dx > 0 ? Direction.EAST : Direction.WEST);
+        } else if (dz != 0) {
+            blockedHeadings.add(dz > 0 ? Direction.SOUTH : Direction.NORTH);
+        }
+        if (mode == Mode.STAIR_DOWN_EXCAVATE) {
+            reset();
+        } else if (mode == Mode.ESCAPE_TO_SURFACE) {
+            if (escapePhase == EscapePhase.UNDERPASS_DOWN || escapePhase == EscapePhase.UNDERPASS_HORIZ
+                || escapePhase == EscapePhase.STAIR_UP_PIPELINE) {
+                pipelineOrigin = bot.blockPosition().immutable();
+                pipelineStepIndex = 1;
+                phaseTicks = 0;
+                if (pickBestPipelineDirection(bot.serverLevel(), bot, bot.blockPosition(), escapePhase == EscapePhase.UNDERPASS_DOWN) == null) {
+                    escalateToExhausted(bot.serverLevel(), bot, "intrusion_blocked_all_headings");
+                }
+            }
+        }
+    }
 
     public Mode getMode() {
         return mode;
@@ -179,38 +215,34 @@ public final class SubterraneanNavigator {
     }
 
     /**
-     * Rigorous "True Open Surface" Criterion:
-     * Distinguishes genuinely exiting onto open ground (even beneath forest tree canopies!) from standing
-     * at the bottom of a narrow skylight vertical pit shaft:
-     * 1. At or near the local leaf-ignoring surface heightmap (or direct sky access);
-     * 2. At least 5 of 8 surrounding rim columns (radius=3) have surface height <= pos.y + 3;
-     * 3. Not horizontally boxed in on all 4 cardinal directions within 5 blocks.
+     * Player-symmetric "True Open Surface" Criterion (ZERO underground Heightmap X-ray!):
+     * Relies purely on observable sky exposure, sky brightness, and local horizontal openness.
      */
     public static boolean isOnTrueOpenSurface(ServerLevel level, BlockPos pos) {
-        int localSurfaceY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, pos.getX(), pos.getZ());
-        boolean atSurfaceOrSky = level.canSeeSky(pos) || pos.getY() >= localSurfaceY - 2;
-        if (!atSurfaceOrSky) return false;
-        if (localSurfaceY - pos.getY() >= 5) return false;
+        boolean skyOpen = level.canSeeSky(pos) || level.canSeeSky(pos.above());
+        int skyLight = level.getBrightness(LightLayer.SKY, pos);
+        if (!skyOpen && skyLight < 13) return false;
+        if (isHorizontallyEnclosed(level, pos)) return false;
 
-        int openRimCols = 0;
-        for (int dx = -3; dx <= 3; dx += 3) {
-            for (int dz = -3; dz <= 3; dz += 3) {
-                if (dx == 0 && dz == 0) continue;
-                int rimY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, pos.getX() + dx, pos.getZ() + dz);
-                if (rimY <= pos.getY() + 3) {
-                    openRimCols++;
-                }
+        // Ensure surrounding 4-cardinal short rays (2..3 blocks out) aren't boxed into a narrow skylight chimney
+        int openSides = 0;
+        for (Direction d : Direction.Plane.HORIZONTAL) {
+            BlockPos out1 = pos.relative(d, 2);
+            BlockPos out2 = pos.relative(d, 3);
+            if ((level.canSeeSky(out1.above()) || level.getBrightness(LightLayer.SKY, out1.above()) >= 12)
+                && (level.getBlockState(out1.above()).getCollisionShape(level, out1.above()).isEmpty()
+                    || level.getBlockState(out2.above(2)).getCollisionShape(level, out2.above(2)).isEmpty())) {
+                openSides++;
             }
         }
-        return openRimCols >= 5 && !isHorizontallyEnclosed(level, pos);
+        return openSides >= 2;
     }
 
     public static boolean isUndergroundOrDeepPit(ServerLevel level, AgentPlayer bot) {
         BlockPos feet = bot.blockPosition();
         if (isOnTrueOpenSurface(level, feet)) return false;
         if (!level.canSeeSky(feet) && level.getBrightness(LightLayer.SKY, feet) <= 8) return true;
-        int rimY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, feet.getX(), feet.getZ());
-        return rimY - feet.getY() >= 6 || isHorizontallyEnclosed(level, feet);
+        return isHorizontallyEnclosed(level, feet);
     }
 
     public static boolean isHorizontallyEnclosed(ServerLevel level, BlockPos feet) {
@@ -232,10 +264,30 @@ public final class SubterraneanNavigator {
         return blockedDirs >= 4;
     }
 
+    /** Observable lava hazard check (no X-ray peeking above opaque solid ceilings). */
     public static boolean hasVanillaCeilingLavaDrip(ServerLevel level, BlockPos ceilingBlock) {
         BlockState st = level.getBlockState(ceilingBlock);
         if (st.getFluidState().is(FluidTags.LAVA)) return true;
-        return level.getFluidState(ceilingBlock.above()).is(FluidTags.LAVA);
+        // Only treat lava above as known if the ceiling block itself is non-occluding / already exposed
+        if (!st.canOcclude()) {
+            return level.getFluidState(ceilingBlock.above()).is(FluidTags.LAVA);
+        }
+        return false;
+    }
+
+    /**
+     * Physical stability check for FallingBlock (sand/gravel/concrete powder) & shoreline water columns.
+     * Prevents digging downward shafts into unstable beach/ocean sand where overhead gravity blocks collapse!
+     */
+    public static boolean isUnstableGravityOrFluidColumn(ServerLevel level, BlockPos foot, BlockPos head, BlockPos top) {
+        BlockPos[] cells = {foot, head, top, top.above()};
+        for (BlockPos p : cells) {
+            BlockState st = level.getBlockState(p);
+            if (st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock) return true;
+            var fs = st.getFluidState();
+            if (fs.is(FluidTags.WATER) || fs.is(FluidTags.LAVA)) return true;
+        }
+        return hasExposedFluidAdjacent(level, head, true, true) || hasExposedFluidAdjacent(level, top, true, true);
     }
 
     public static boolean hasExposedFluidAdjacent(ServerLevel level, BlockPos openPos, boolean checkLava, boolean checkWater) {
@@ -259,19 +311,34 @@ public final class SubterraneanNavigator {
             return false;
         }
         if (bot.isInWater() || bot.isInLava()) return false;
+        // Never start digging a downward mine shaft on sand/gravel beaches or shoreline!
+        if (level.getBlockState(feet.below()).getBlock() instanceof net.minecraft.world.level.block.FallingBlock
+            || isUnstableGravityOrFluidColumn(level, feet.below(), feet, feet.above())) {
+            return false;
+        }
+        if (lastExcavateOrigin != null && lastExcavateOrigin.distSqr(feet) <= 4.0) {
+            if (++consecutiveStairResetsSameSpot >= 2) {
+                return false; // Refuse to spin in the same hole after zero-progress resets!
+            }
+        } else {
+            consecutiveStairResetsSameSpot = 0;
+        }
+        lastExcavateOrigin = feet.immutable();
 
+        blockedHeadings.clear();
         Direction chosen = pickBestPipelineDirection(level, bot, feet, true);
         if (chosen == null) return false;
 
         mode = Mode.STAIR_DOWN_EXCAVATE;
         activeHeading = chosen;
-        blockedHeadings.clear();
         pipelineOrigin = feet.immutable();
         pipelineStepIndex = 1;
         excavateTarget = wanted;
         stepsTaken = 0;
         phaseTicks = 0;
         totalModeTicks = 0;
+        downwardPivotsThisSession = 0;
+        realProgressMadeSincePoll = false;
         AgentTelemetryProbe.record("AUTONOMY", "GEOLOGICAL_STAIR_DOWN_START", 0L,
             "target=" + wanted.name() + " dir=" + chosen.getName() + " origin=" + feet.toShortString());
         return true;
@@ -282,7 +349,7 @@ public final class SubterraneanNavigator {
         GazeController gaze, ChannelArbiter arbiter
     ) {
         if (mode != Mode.STAIR_DOWN_EXCAVATE || excavateTarget == null || pipelineOrigin == null) return false;
-        if (++totalModeTicks > 560 || ++phaseTicks > 180) {
+        if (++totalModeTicks > 420 || ++phaseTicks > 140) {
             reset();
             return false;
         }
@@ -313,7 +380,9 @@ public final class SubterraneanNavigator {
 
         if (!isWildernessEditable(level, bot, curFoot)
             || !isWildernessEditable(level, bot, curHead)
-            || !isWildernessEditable(level, bot, curTop)) {
+            || !isWildernessEditable(level, bot, curTop)
+            || isUnstableGravityOrFluidColumn(level, curFoot, curHead, curTop)) {
+            blockedHeadings.add(activeHeading);
             if (!pivotDownwardPipeline(level, bot)) {
                 reset();
                 return false;
@@ -339,7 +408,8 @@ public final class SubterraneanNavigator {
                 : (!isPassable(level, curFoot) ? curFoot : null));
         if (toBreak != null) {
             BlockState st = level.getBlockState(toBreak);
-            if (st.getDestroySpeed(level, toBreak) < 0.0f) {
+            if (st.getDestroySpeed(level, toBreak) < 0.0f
+                || st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock) {
                 blockedHeadings.add(activeHeading);
                 if (!pivotDownwardPipeline(level, bot)) {
                     reset();
@@ -351,6 +421,7 @@ public final class SubterraneanNavigator {
             moveExec.tickProgressiveMineBlock(bot, level, gaze, toBreak, arbiter, "geological_stair_down", true, true);
             if (level.getBlockState(toBreak).isAir()) {
                 phaseTicks = 0;
+                realProgressMadeSincePoll = true;
                 if (hasExposedFluidAdjacent(level, toBreak, true, false)) {
                     reactivelyPlugLavaBreach(level, bot, toBreak);
                     blockedHeadings.add(activeHeading);
@@ -402,6 +473,8 @@ public final class SubterraneanNavigator {
             pipelineStepIndex++;
             stepsTaken++;
             phaseTicks = 0;
+            realProgressMadeSincePoll = true;
+            consecutiveStairResetsSameSpot = 0;
         } else {
             steerSmoothlyToward(bot, gaze, Vec3.atBottomCenterOf(curFoot), arbiter, "stair_down_step");
         }
@@ -469,7 +542,10 @@ public final class SubterraneanNavigator {
             }
             if (++exhaustionRecheckTicks >= 40) {
                 exhaustionRecheckTicks = 0;
-                if (findHighestVisibleCaveLedge(level, bot) != null) {
+                // Only count as rescued when actually displaced upward/outward or open surface reached (never repeated unreachable ledge sight!)
+                boolean movedUp = exhaustedStartPos != null
+                    && (feet.getY() >= exhaustedStartPos.getY() + 2 || feet.distSqr(exhaustedStartPos) >= 12.0);
+                if (movedUp || isOnTrueOpenSurface(level, feet)) {
                     AgentTelemetryProbe.record("AUTONOMY", "SUBTERRANEAN_RESCUE_DETECTED", 0L,
                         "pos=" + feet.toShortString());
                     reset();
@@ -1159,6 +1235,7 @@ public final class SubterraneanNavigator {
         escapeExhaustedUntilMs = System.currentTimeMillis() + 90_000L;
         exhaustionRecheckTicks = 0;
         BlockPos p = bot.blockPosition();
+        exhaustedStartPos = p.immutable();
         AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_L4_TRAPPED_DISTRESS", 0L,
             "pos=" + p.toShortString() + " reason=" + reason);
         if (!distressSentThisEpisode) {
@@ -1174,6 +1251,7 @@ public final class SubterraneanNavigator {
     // =========================================================================
 
     private boolean pivotDownwardPipeline(ServerLevel level, AgentPlayer bot) {
+        if (++downwardPivotsThisSession > 3) return false;
         BlockPos feet = bot.blockPosition();
         Direction next = pickBestPipelineDirection(level, bot, feet, true);
         if (next == null) return false;
@@ -1191,15 +1269,24 @@ public final class SubterraneanNavigator {
         SubjectiveWorldView wv = bot.getController().getWorldView();
         for (Direction d : Direction.Plane.HORIZONTAL) {
             if (blockedHeadings.contains(d)) continue;
-            BlockPos probe = downward ? origin.relative(d).below() : origin.relative(d).above();
-            if (!isWildernessEditable(level, bot, probe)) continue;
-            if (level.getFluidState(probe).is(FluidTags.LAVA) || level.getFluidState(origin.relative(d)).is(FluidTags.LAVA)) {
+            BlockPos foot = downward ? origin.relative(d).below() : origin.relative(d).above();
+            BlockPos head = foot.above(1);
+            BlockPos top = foot.above(2);
+            if (!isWildernessEditable(level, bot, foot)
+                || !isWildernessEditable(level, bot, head)
+                || (downward && !isWildernessEditable(level, bot, top))) {
                 continue;
             }
-            if (!downward && hasVanillaCeilingLavaDrip(level, probe.above())) continue;
+            if (downward && isUnstableGravityOrFluidColumn(level, foot, head, top)) {
+                continue;
+            }
+            if (level.getFluidState(foot).is(FluidTags.LAVA) || level.getFluidState(head).is(FluidTags.LAVA)) {
+                continue;
+            }
+            if (!downward && hasVanillaCeilingLavaDrip(level, top)) continue;
             double anthro = wv.sampleAnthropicPotential(level, origin.relative(d, 3));
             double score = 10.0 - anthro * 30.0 + (d == activeHeading ? 2.0 : 0.0);
-            if (!downward && level.getBrightness(LightLayer.SKY, probe) > 0) score += 6.0;
+            if (!downward && level.getBrightness(LightLayer.SKY, foot) > 0) score += 6.0;
             if (score > bestScore) {
                 bestScore = score;
                 best = d;

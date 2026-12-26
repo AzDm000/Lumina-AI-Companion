@@ -1,6 +1,7 @@
 package com.lumina.agent;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
@@ -88,6 +89,8 @@ public final class SubjectiveWorldView {
     private final Map<Long, Long> harvestedSectorMs = new ConcurrentHashMap<>();
     private static final long HARVEST_DEPLETION_TAU_MS = 12 * 60 * 1000L;
     private String activeDimension = "";
+    @Nullable private BlockPos lastIntrusionAlertPos = null;
+    private long lastIntrusionAlertMs = 0L;
 
     public void recordSustainableHarvest(BlockPos pos) {
         if (pos == null) return;
@@ -252,10 +255,17 @@ public final class SubjectiveWorldView {
             Vec3 dir = Vec3.directionFromRotation(basePitch + pitchOffsets[i], baseYaw + yawOffsets[i]);
             Vec3 end = eye.add(dir.scale(24.0));
             BlockHitResult hit = level.clip(new ClipContext(eye, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot));
-            double maxDist = hit.getType() == HitResult.Type.MISS ? 24.0 : eye.distanceTo(hit.getLocation()) + 0.6;
+            // Stop strictly BEFORE punching through walls (never +0.6 behind an opaque wall!)
+            double maxDist = hit.getType() == HitResult.Type.MISS
+                ? 24.0
+                : Math.max(0.0, eye.distanceTo(hit.getLocation()) - 0.15);
             for (double d = 3.0; d <= maxDist; d += 4.5) {
                 Vec3 sample = eye.add(dir.scale(d));
                 markSectorSeen((int) Math.floor(sample.x), (int) Math.floor(sample.y), (int) Math.floor(sample.z), now);
+            }
+            if (hit.getType() == HitResult.Type.BLOCK) {
+                BlockPos hp = hit.getBlockPos();
+                markSectorSeen(hp.getX(), hp.getY(), hp.getZ(), now);
             }
         }
 
@@ -303,43 +313,92 @@ public final class SubjectiveWorldView {
     }
 
     /**
-     * Checks right after mining a block in natural underground terrain whether breaking it suddenly
-     * exposed an unseen man-made interior (containers/beds/doors OR >=3 coherent crafted building blocks).
-     * Strictly ignores Deepseek's OWN placed torches/pillars/homestead blocks and bare stray torches!
+     * Player-symmetric mining intrusion check (ZERO 5x4x5 solid-box X-ray!):
+     * Only inspects blocks genuinely exposed on the surface of a newly opened air cavity
+     * directly contiguous with {@code brokenPos} (BFS through open/passable air <= 4 blocks, max 16 cells).
+     * Never falsely triggers through solid earth walls or on natural bee nests / dungeons / mineshafts!
      */
     public boolean checkMiningIntrusion(ServerLevel level, BlockPos brokenPos) {
-        int craftedCount = 0;
-        BlockPos foundAnchor = null;
-        for (int dx = -2; dx <= 2; dx++) {
-            for (int dy = -1; dy <= 2; dy++) {
-                for (int dz = -2; dz <= 2; dz++) {
-                    BlockPos p = brokenPos.offset(dx, dy, dz);
-                    if (p.equals(brokenPos)) continue;
-                    // CRITICAL: Never mistake Deepseek's own cave torches, step blocks, or homestead for someone's hidden room!
-                    if (EphemeralBlockTracker.isSelfPlaced(level, p) || HomesteadManager.isOwnedBlockPos(p)) continue;
-                    BlockState st = level.getBlockState(p);
-                    if (st.isAir()) continue;
-                    if (isStrictIndoorFixture(st)) {
-                        markSectorSeen(p.getX(), p.getY(), p.getZ(), System.currentTimeMillis());
-                        invalidateAnthropicAround(brokenPos);
-                        return true;
+        java.util.ArrayDeque<BlockPos> airQueue = new java.util.ArrayDeque<>();
+        java.util.Set<BlockPos> visitedAir = new java.util.HashSet<>();
+        java.util.Set<BlockPos> exposedSolids = new java.util.HashSet<>();
+
+        // Only expand into contiguous air pockets newly exposed through brokenPos (not solid walls!)
+        visitedAir.add(brokenPos.immutable());
+        for (Direction d : Direction.values()) {
+            BlockPos nb = brokenPos.relative(d);
+            BlockState nbState = level.getBlockState(nb);
+            if (nbState.isAir() || nbState.getCollisionShape(level, nb).isEmpty()) {
+                // Skip open sky air above surface; intrusion only applies to enclosed/semi-enclosed interiors
+                if (!level.canSeeSky(nb)) {
+                    visitedAir.add(nb.immutable());
+                    airQueue.addLast(nb.immutable());
+                }
+            } else {
+                exposedSolids.add(nb.immutable());
+            }
+        }
+
+        int airExpanded = 0;
+        while (!airQueue.isEmpty() && airExpanded < 16) {
+            BlockPos cur = airQueue.pollFirst();
+            airExpanded++;
+            for (Direction d : Direction.values()) {
+                BlockPos next = cur.relative(d);
+                if (next.distManhattan(brokenPos) > 4) continue;
+                BlockState st = level.getBlockState(next);
+                if (st.isAir() || st.getCollisionShape(level, next).isEmpty()) {
+                    if (!level.canSeeSky(next) && visitedAir.add(next.immutable())) {
+                        airQueue.addLast(next.immutable());
                     }
-                    if (craftednessPrior(st) >= 0.85 && !(st.getBlock() instanceof TorchBlock)) {
-                        craftedCount++;
-                        foundAnchor = p;
-                    }
+                } else {
+                    exposedSolids.add(next.immutable());
                 }
             }
         }
-        if (craftedCount >= 3 && foundAnchor != null) {
-            markSectorSeen(foundAnchor.getX(), foundAnchor.getY(), foundAnchor.getZ(), System.currentTimeMillis());
+
+        int craftedCount = 0;
+        BlockPos foundAnchor = null;
+        long now = System.currentTimeMillis();
+        for (BlockPos p : exposedSolids) {
+            if (p.equals(brokenPos)) continue;
+            if (EphemeralBlockTracker.isSelfPlaced(level, p) || HomesteadManager.isOwnedBlockPos(p)) continue;
+            BlockState st = level.getBlockState(p);
+            if (st.isAir()) continue;
+            if (isStrictIndoorFixture(st)) {
+                markSectorSeen(p.getX(), p.getY(), p.getZ(), now);
+                invalidateAnthropicAround(brokenPos);
+                return true;
+            }
+            if (craftednessPrior(st) >= 0.85
+                && !(st.getBlock() instanceof TorchBlock)
+                && !st.is(BlockTags.RAILS)
+                && !st.is(BlockTags.FENCES)) {
+                craftedCount++;
+                foundAnchor = p;
+            }
+        }
+        if (craftedCount >= 4 && foundAnchor != null && airExpanded >= 2) {
+            markSectorSeen(foundAnchor.getX(), foundAnchor.getY(), foundAnchor.getZ(), now);
             invalidateAnthropicAround(brokenPos);
             return true;
         }
         return false;
     }
 
-    /** True ONLY for unambiguous indoor player furniture/containers/doors (never bare cave torches or natural dungeon/sculk blocks). */
+    /** Spatial + temporal cooldown (90s within 10 blocks) preventing repetitive intrusion alerts. */
+    public boolean shouldEmitIntrusionAlert(BlockPos pos, long nowMs) {
+        if (lastIntrusionAlertPos != null
+            && lastIntrusionAlertPos.distSqr(pos) <= 100.0
+            && (nowMs - lastIntrusionAlertMs) < 90_000L) {
+            return false;
+        }
+        lastIntrusionAlertPos = pos.immutable();
+        lastIntrusionAlertMs = nowMs;
+        return true;
+    }
+
+    /** True ONLY for unambiguous indoor player furniture/containers/doors (never natural worldgen structures). */
     private static boolean isStrictIndoorFixture(BlockState state) {
         Block b = state.getBlock();
         if (b instanceof DoorBlock || b instanceof BedBlock || b instanceof CraftingTableBlock
@@ -349,8 +408,9 @@ public final class SubjectiveWorldView {
         }
         if (state.hasBlockEntity()) {
             String path = BuiltInRegistries.BLOCK.getKey(b).getPath();
-            // Exclude natural worldgen block entities (mob spawners, trial spawners, sculk, suspicious sand/gravel)
-            if (path.contains("spawner") || path.contains("sculk") || path.contains("suspicious") || path.contains("vault")) {
+            if (path.contains("spawner") || path.contains("sculk") || path.contains("suspicious")
+                || path.contains("vault") || path.contains("bee_nest") || path.contains("decorated_pot")
+                || path.contains("trial") || path.contains("end_portal") || path.contains("conduit")) {
                 return false;
             }
             return true;

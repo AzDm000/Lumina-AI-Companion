@@ -972,9 +972,61 @@ public final class HomesteadManager {
         return st.isAir() || st.canBeReplaced();
     }
 
+    /** Finds the primary Overworld anchor home (e.g. Christmas tree /fish home) distinct from our own homestead. */
+    @Nullable
+    public static AgentConfig.HomeNode findPrimaryOverworldHome() {
+        List<AgentConfig.HomeNode> homes = HomeGravityField.list(HomeGravityField.OVERWORLD_DIM);
+        AgentConfig.HomeNode best = null;
+        for (AgentConfig.HomeNode h : homes) {
+            if (h == null || h.name == null) continue;
+            if ("homestead".equalsIgnoreCase(h.name) || HomeGravityField.SESSION_FALLBACK_NAME.equalsIgnoreCase(h.name)) {
+                continue;
+            }
+            if (best == null || h.weight > best.weight) {
+                best = h;
+            }
+        }
+        return best;
+    }
+
     /**
-     * Scouts a valid 7x7 Overworld building pad with low anthropic potential, zero claim conflict,
-     * flat topography (<=1 block height delta), no water/lava, and >= 24m away from any rejected old site.
+     * Decouples Exploration Freedom from Homestead Anchoring:
+     * When the bot is roaming far beyond the primary Home's suburban ring (32..110m),
+     * returns a navigable waypoint on the suburban ring (~56m from Home) to return to before building.
+     * Returns null if already inside the suburban ring or if no Overworld Home is configured.
+     */
+    @Nullable
+    public static BlockPos computeSuburbanReturnWaypoint(AgentPlayer bot) {
+        ServerLevel level = bot.serverLevel();
+        if (!HomeGravityField.OVERWORLD_DIM.equals(level.dimension().location().toString())) return null;
+        AgentConfig.HomeNode home = findPrimaryOverworldHome();
+        if (home == null) return null;
+
+        double minRing = Math.max(home.radius + 10.0, 32.0);
+        double idealRing = Math.max(minRing + 22.0, 56.0);
+        double maxRing = Math.max(idealRing + 54.0, 110.0);
+
+        double dx = bot.getX() - (home.x + 0.5);
+        double dz = bot.getZ() - (home.z + 0.5);
+        double dist = Math.hypot(dx, dz);
+        if (dist <= maxRing) return null;
+
+        double ux = dx / Math.max(1.0, dist);
+        double uz = dz / Math.max(1.0, dist);
+        int tx = (int) Math.round((home.x + 0.5) + ux * idealRing);
+        int tz = (int) Math.round((home.z + 0.5) + uz * idealRing);
+        int ty = home.y;
+        if (level.hasChunkAt(new BlockPos(tx, home.y, tz))) {
+            double sy = Pathfinder.findBestSurfaceInColumn(level, tx, tz, home.y - 16, home.y + 20, home.y);
+            if (!Double.isNaN(sy)) ty = (int) Math.floor(sy + 0.01);
+        }
+        return new BlockPos(tx, ty, tz);
+    }
+
+    /**
+     * Scouts a valid Overworld homestead pad within the primary Home's suburban ring (32..110m when configured),
+     * preferring naturally flat clearings while also permitting wooded/gently-sloped wild plots that can be
+     * autonomously cleared (chopping trees) & graded (cutting/filling natural dirt/stone) during site prep!
      */
     @Nullable
     public static SiteSnapshot scoutHomesteadSite(
@@ -983,6 +1035,11 @@ public final class HomesteadManager {
         ServerLevel level = bot.serverLevel();
         if (!HomeGravityField.OVERWORLD_DIM.equals(level.dimension().location().toString())) return null;
 
+        AgentConfig.HomeNode primaryHome = findPrimaryOverworldHome();
+        double minRing = primaryHome != null ? Math.max(primaryHome.radius + 10.0, 32.0) : 0.0;
+        double idealRing = primaryHome != null ? Math.max(minRing + 22.0, 56.0) : 0.0;
+        double maxRing = primaryHome != null ? Math.max(idealRing + 54.0, 110.0) : Double.MAX_VALUE;
+
         BlockPos searchOrigin = centerHint != null ? centerHint : bot.blockPosition();
         SubjectiveWorldView wv = bot.getController().getWorldView();
 
@@ -990,8 +1047,8 @@ public final class HomesteadManager {
         Direction bestOut = Direction.SOUTH;
         double bestScore = -1e9;
 
-        int minR = centerHint != null ? 0 : 8;
-        int maxR = centerHint != null ? 18 : 44;
+        int minR = centerHint != null ? 0 : 6;
+        int maxR = centerHint != null ? 24 : 44;
 
         for (int r = minR; r <= maxR; r += 4) {
             int samples = r == 0 ? 1 : 12;
@@ -1005,19 +1062,26 @@ public final class HomesteadManager {
                     continue;
                 }
 
+                double distToHome = primaryHome != null
+                    ? Math.hypot((cx + 0.5) - (primaryHome.x + 0.5), (cz + 0.5) - (primaryHome.z + 0.5))
+                    : 0.0;
+                if (primaryHome != null && (distToHome < minRing || distToHome > maxRing + 12.0)) {
+                    continue; // Strictly respect Home suburban ring (avoid core town & avoid 300m wilderness exile!)
+                }
+
                 double surf = Pathfinder.findBestSurfaceInColumn(level, cx, cz, searchOrigin.getY() - 10, searchOrigin.getY() + 10, searchOrigin.getY());
                 if (Double.isNaN(surf)) continue;
                 int baseY = (int) Math.floor(surf + 0.01);
                 BlockPos cand = new BlockPos(cx, baseY, cz);
 
-                if (!level.canSeeSky(cand.above())) continue;
                 if (!CompatBridge.canEditClaim(bot, cand)) continue;
                 double anthro = wv.sampleAnthropicPotential(level, cand);
-                if (anthro >= 0.20) continue;
+                if (anthro >= 0.22) continue;
 
-                // Check 5x6 footprint flatness & absence of fluids/trees/claims
+                // Evaluate 5x6 footprint: reject water/lava/claims/artificial blocks, and score natural site-prep cost
+                // (filling holes, cutting natural mounds, clearing wild trees/leaves) instead of rejecting wooded plots!
                 boolean validPad = true;
-                int unevenCount = 0;
+                int prepCost = 0;
                 for (int dx = -2; dx <= 2 && validPad; dx++) {
                     for (int dz = -3; dz <= 2; dz++) {
                         BlockPos ground = cand.offset(dx, -1, dz);
@@ -1032,24 +1096,47 @@ public final class HomesteadManager {
                         BlockState gs = level.getBlockState(ground);
                         BlockState a0 = level.getBlockState(air0);
                         BlockState a1 = level.getBlockState(air1);
-                        if (gs.isAir() || (!a0.isAir() && !a0.canBeReplaced()) || (!a1.isAir() && !a1.canBeReplaced())) {
-                            unevenCount++;
-                            if (unevenCount > 3 || a0.is(BlockTags.LOGS) || a1.is(BlockTags.LOGS)
-                                || SubjectiveWorldView.isFunctionalAnchorBlock(a0)) {
+                        if (gs.getBlock() instanceof net.minecraft.world.level.block.FallingBlock
+                            && level.getBlockState(ground.below()).isAir()) {
+                            validPad = false;
+                            break;
+                        }
+                        if (SubjectiveWorldView.isFunctionalAnchorBlock(a0) || SubjectiveWorldView.isFunctionalAnchorBlock(a1)
+                            || SubjectiveWorldView.craftednessPrior(a0) >= 0.85 || SubjectiveWorldView.craftednessPrior(a1) >= 0.85) {
+                            validPad = false;
+                            break;
+                        }
+                        if (gs.isAir() || gs.canBeReplaced()) prepCost += 1;
+                        if (!a0.isAir() && !a0.canBeReplaced()) {
+                            if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, air0, a0)) {
                                 validPad = false;
                                 break;
                             }
+                            prepCost += a0.is(BlockTags.LOGS) ? 2 : 1;
+                        }
+                        if (!a1.isAir() && !a1.canBeReplaced()) {
+                            if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, air1, a1)) {
+                                validPad = false;
+                                break;
+                            }
+                            prepCost += a1.is(BlockTags.LOGS) ? 2 : 1;
+                        }
+                        if (prepCost > 26) {
+                            validPad = false;
+                            break;
                         }
                     }
                 }
                 if (!validPad) continue;
 
+                double homeRingBonus = primaryHome != null
+                    ? UtilityCurves.bell(distToHome, idealRing, 28.0) * 14.0
+                    : 0.0;
                 double distPenalty = Math.sqrt(cand.distSqr(searchOrigin)) * 0.04;
-                double score = 10.0 - unevenCount * 1.2 - anthro * 15.0 - distPenalty;
+                double score = 14.0 + homeRingBonus - prepCost * 0.35 - anthro * 15.0 - distPenalty;
                 if (score > bestScore) {
                     bestScore = score;
                     bestPos = cand;
-                    // Face door toward searchOrigin or south
                     Direction dir = Direction.fromYRot(
                         (float) (Math.toDegrees(Math.atan2(cand.getZ() - bot.getZ(), cand.getX() - bot.getX())) + 90.0)
                     );
@@ -1088,13 +1175,42 @@ public final class HomesteadManager {
         }
         if (actionCooldownTicks > 0) return true;
 
-        // 1. Ensure sturdy floor under core 5x5 + front threshold (0,-1,-3)
+        // 0. Autonomous Site Clearing & Grading (chop obstructing wild trees/leaves and level natural mounds!)
+        GazeController gaze = bot.getController().getGaze();
+        for (int dy = 0; dy <= 3; dy++) {
+            for (int u = -2; u <= 2; u++) {
+                for (int v = -3; v <= 2; v++) {
+                    if (v == -3 && u != 0) continue; // Only clear front porch doorway approach
+                    BlockPos clearPos = localToWorld(center, out, u, dy, v);
+                    if (isOwnedBlockPos(clearPos)) continue;
+                    BlockState cur = level.getBlockState(clearPos);
+                    if (cur.isAir() || cur.canBeReplaced()) continue;
+                    if (cur.getBlock() instanceof DoorBlock || cur.getBlock() instanceof BedBlock
+                        || SubjectiveWorldView.isFunctionalAnchorBlock(cur)
+                        || SubjectiveWorldView.craftednessPrior(cur) >= 0.85) {
+                        continue;
+                    }
+                    if (!CompatBridge.canEditClaim(bot, clearPos)
+                        || SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, clearPos, cur)) {
+                        continue;
+                    }
+                    if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(clearPos)) > 4.2) {
+                        moveExec.tickNavigate(bot, clearPos, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
+                    } else {
+                        moveExec.tickProgressiveMineBlock(bot, level, gaze, clearPos, arbiter, "homestead_site_grade", true, true);
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // 1. Ensure sturdy floor under core 5x5 + front threshold (0,-1,-3) — fill natural holes with dirt/cobble/planks!
         for (int u = -2; u <= 2; u++) {
             for (int v = -2; v <= 2; v++) {
                 BlockPos floorPos = localToWorld(center, out, u, -1, v);
                 BlockState st = level.getBlockState(floorPos);
                 if (st.isAir() || st.canBeReplaced() || !st.isFaceSturdy(level, floorPos, Direction.UP)) {
-                    int slot = findShellBlockSlot(bot.getInventory());
+                    int slot = findFoundationFillSlot(bot.getInventory());
                     if (slot >= 0 && placeSiteBlock(bot, site, floorPos, slot, "FLOOR", moveExec, fallMit, arbiter)) {
                         return true;
                     }
@@ -1103,7 +1219,7 @@ public final class HomesteadManager {
         }
         BlockPos porchFloor = localToWorld(center, out, 0, -1, -3);
         if (!level.getBlockState(porchFloor).isFaceSturdy(level, porchFloor, Direction.UP)) {
-            int slot = findShellBlockSlot(bot.getInventory());
+            int slot = findFoundationFillSlot(bot.getInventory());
             if (slot >= 0 && placeSiteBlock(bot, site, porchFloor, slot, "FLOOR", moveExec, fallMit, arbiter)) {
                 return true;
             }
@@ -1613,6 +1729,14 @@ public final class HomesteadManager {
         return true;
     }
 
+    private static int findFoundationFillSlot(Inventory inv) {
+        // Prefer natural earth/stone for grading holes before spending planks/shell blocks
+        int dirtOrRock = findItemInInventory(inv, st ->
+            st.is(Items.DIRT) || st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)
+                || st.is(Items.STONE) || st.is(Items.ANDESITE) || st.is(Items.GRANITE) || st.is(Items.DIORITE));
+        return dirtOrRock >= 0 ? dirtOrRock : findShellBlockSlot(inv);
+    }
+
     private static boolean placeSiteBlock(
         AgentPlayer bot, SiteSnapshot site, BlockPos pos, int invSlot, String role,
         MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
@@ -1621,24 +1745,47 @@ public final class HomesteadManager {
         ServerLevel level = bot.serverLevel();
         if (!CompatBridge.canEditClaim(bot, pos)) return false;
 
-        int hot = promoteToHotbar(bot.getInventory(), invSlot);
-        bot.getInventory().selected = hot;
-        ItemStack stack = bot.getInventory().getItem(hot);
-        if (!(stack.getItem() instanceof BlockItem bi)) return false;
+        Vec3 aimCenter = Vec3.atCenterOf(pos);
+        GazeController gaze = bot.getController().getGaze();
+        arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "homestead_place_look",
+            () -> gaze.trackPoint(bot, aimCenter, 0.95f, false));
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 62, 1, "homestead_place", true, () -> {
+            if (!GazeController.isLookAligned(bot, aimCenter, 32.0f)) return;
+            int hot = promoteToHotbar(bot.getInventory(), invSlot);
+            bot.getInventory().selected = hot;
+            ItemStack stack = bot.getInventory().getItem(hot);
+            if (!(stack.getItem() instanceof BlockItem bi)) return;
+            Block block = bi.getBlock();
 
-        Block block = bi.getBlock();
-        BlockState state = block instanceof TorchBlock && !(block instanceof WallTorchBlock)
-            ? Blocks.TORCH.defaultBlockState()
-            : block.defaultBlockState();
-        if (block instanceof CampfireBlock) {
-            state = state.setValue(CampfireBlock.LIT, true);
-        }
-
-        level.setBlock(pos, state, 3);
-        stack.shrink(1);
-        bot.swing(InteractionHand.MAIN_HAND, true);
-        recordSitePlacement(site, pos, block, role);
-        actionCooldownTicks = 5;
+            // Prefer vanilla useItemOn against an adjacent solid support face!
+            boolean placed = false;
+            for (Direction d : Direction.values()) {
+                BlockPos anchor = pos.relative(d);
+                if (!level.getBlockState(anchor).getCollisionShape(level, anchor).isEmpty()) {
+                    Vec3 hitVec = Vec3.atCenterOf(anchor).add(Vec3.atLowerCornerOf(d.getOpposite().getUnitVec3i()).scale(0.5));
+                    BlockHitResult hit = new BlockHitResult(hitVec, d.getOpposite(), anchor, false);
+                    var res = bot.gameMode.useItemOn(bot, level, stack, InteractionHand.MAIN_HAND, hit);
+                    if (res.consumesAction() && !level.getBlockState(pos).isAir()) {
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            if (!placed && level.getBlockState(pos).canBeReplaced()) {
+                BlockState state = block instanceof TorchBlock && !(block instanceof WallTorchBlock)
+                    ? Blocks.TORCH.defaultBlockState()
+                    : block.defaultBlockState();
+                if (block instanceof CampfireBlock) state = state.setValue(CampfireBlock.LIT, true);
+                level.setBlock(pos, state, 3);
+                stack.shrink(1);
+                placed = true;
+            }
+            if (placed) {
+                bot.swing(InteractionHand.MAIN_HAND, true);
+                recordSitePlacement(site, pos, block, role);
+                actionCooldownTicks = 5;
+            }
+        });
         return true;
     }
 
@@ -1777,11 +1924,12 @@ public final class HomesteadManager {
     }
 
     private static void pickupNearbyDropsImmediate(ServerLevel level, AgentPlayer bot, BlockPos pos) {
+        // Player-symmetric pickup: only touch nearby items within vanilla pickup reach whose pickupDelay elapsed
         var drops = level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class,
-            new net.minecraft.world.phys.AABB(pos).inflate(2.5));
+            new net.minecraft.world.phys.AABB(pos).inflate(2.2));
         for (var ie : drops) {
-            if (ie.isAlive() && bot.getInventory().add(ie.getItem().copy())) {
-                ie.discard();
+            if (ie.isAlive() && !ie.hasPickUpDelay() && bot.distanceTo(ie) <= 2.2) {
+                ie.playerTouch(bot);
             }
         }
     }

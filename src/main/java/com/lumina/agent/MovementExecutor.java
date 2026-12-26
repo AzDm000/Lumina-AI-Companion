@@ -388,7 +388,10 @@ public final class MovementExecutor {
 
     private void tryImmediateIntrusionPatch(AgentPlayer bot, ServerLevel level, BlockPos breachedPos, Block originalBlock) {
         clear();
-        blacklistWaypoint(breachedPos, level.getGameTime() + 2400L);
+        blacklistWaypoint(breachedPos, level.getGameTime() + 3600L);
+        // CRITICAL: Notify AutonomyEngine & SubterraneanNavigator immediately so they block this heading and NEVER re-dig it!
+        bot.getController().getAutonomyEngine().onMiningIntrusionDetected(bot, breachedPos);
+
         int patchSlot = -1;
         var inv = bot.getInventory();
         for (int i = 0; i < 9; i++) {
@@ -401,25 +404,30 @@ public final class MovementExecutor {
         if (patchSlot < 0) {
             patchSlot = MovementPhysics.selectBestBridgeBlockSlot(level, bot, breachedPos, 0.0);
         }
+        boolean patched = false;
         if (patchSlot >= 0 && CompatBridge.canPlaceInClaim(bot, breachedPos)) {
             for (Direction dir : Direction.values()) {
                 BlockPos anchor = breachedPos.relative(dir);
                 if (!level.getBlockState(anchor).getCollisionShape(level, anchor).isEmpty()) {
                     inv.selected = patchSlot;
                     Vec3 hitVec = Vec3.atCenterOf(anchor).add(Vec3.atLowerCornerOf(dir.getOpposite().getUnitVec3i()).scale(0.5));
-                    if (!GazeController.isLookAligned(bot, hitVec, 35.0f)) {
-                        break; // Do not blindly patch behind our back without looking
+                    if (!GazeController.isLookAligned(bot, hitVec, 40.0f)) {
+                        break;
                     }
                     BlockHitResult hit = new BlockHitResult(hitVec, dir.getOpposite(), anchor, false);
-                    bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
+                    var res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
                     bot.swing(InteractionHand.MAIN_HAND, true);
+                    patched = res.consumesAction();
                     break;
                 }
             }
         }
-        String blockName = BuiltInRegistries.BLOCK.getKey(originalBlock).getPath();
-        BridgeServer.emitActionEvent(bot, "surprise_intrusion",
-            "刚才挖矿不小心敲穿了隐藏建筑的一块 " + blockName + " (" + breachedPos.toShortString() + ")，已立刻停手补回原位，请诚恳简短道个歉！");
+        if (bot.getController().getWorldView().shouldEmitIntrusionAlert(breachedPos, System.currentTimeMillis())) {
+            String blockName = BuiltInRegistries.BLOCK.getKey(originalBlock).getPath();
+            BridgeServer.emitActionEvent(bot, "surprise_intrusion",
+                "挖掘 " + blockName + " (" + breachedPos.toShortString() + ") 时暴露出非己方室内空间，已停止向该方向挖掘"
+                    + (patched ? "并将原位补回" : "") + "。");
+        }
     }
 
     private void tickMineThroughStep(
