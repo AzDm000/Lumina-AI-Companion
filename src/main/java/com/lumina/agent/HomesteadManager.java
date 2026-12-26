@@ -13,6 +13,7 @@ import net.minecraft.tags.ItemTags;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.AxeItem;
 import net.minecraft.world.item.BedItem;
@@ -24,9 +25,12 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.PickaxeItem;
+import net.minecraft.world.item.Rarity;
 import net.minecraft.world.item.ShieldItem;
 import net.minecraft.world.item.SwordItem;
 import net.minecraft.world.item.TridentItem;
+import net.minecraft.world.item.component.ItemAttributeModifiers;
+import net.minecraft.world.item.component.Tool;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.BarrelBlock;
@@ -137,6 +141,12 @@ public final class HomesteadManager {
         public String dimension = HomeGravityField.OVERWORLD_DIM;
         public int anchorX, anchorY, anchorZ; // Interior center floor air (u=0, dy=0, v=0)
         public String facing = "SOUTH";       // Outward direction of front door (-v)
+        // Adaptive constraint-based shelter envelope (defaults preserve 100% compatibility with legacy homestead.json!)
+        public int halfWidthU = 2;
+        public int frontDepthV = 2;
+        public int backDepthV = 2;
+        public int roofDy = 3;
+        public boolean reuseNaturalWalls = true;
         @Nullable public PosDto chestPos;
         @Nullable public PosDto craftingTablePos;
         @Nullable public PosDto furnacePos;
@@ -145,6 +155,11 @@ public final class HomesteadManager {
         @Nullable public PosDto campfirePos;
         @Nullable public PosDto doorPos;
         public List<PlacedBlockRecord> placedBlocks = new ArrayList<>();
+
+        public int hw() { return halfWidthU >= 2 && halfWidthU <= 3 ? halfWidthU : 2; }
+        public int fd() { return frontDepthV >= 2 && frontDepthV <= 3 ? frontDepthV : 2; }
+        public int bd() { return backDepthV >= 2 && backDepthV <= 3 ? backDepthV : 2; }
+        public int rd() { return roofDy >= 3 && roofDy <= 4 ? roofDy : 3; }
 
         public BlockPos anchorPos() { return new BlockPos(anchorX, anchorY, anchorZ); }
         public Direction outwardDir() {
@@ -311,39 +326,40 @@ public final class HomesteadManager {
         return (hasHomestead() && DATA.activeSite.doorPos != null) ? DATA.activeSite.doorPos.toPos() : null;
     }
 
-    /** Counts missing perimeter wall (dy=0..2), roof (dy=3), and floor (dy=-1) blocks of the active homestead. */
+    /** Counts missing perimeter wall, roof, and floor blocks across the site's adaptive shelter envelope. */
     public synchronized int countMissingEnclosureBlocks(ServerLevel level) {
         if (!hasHomestead()) return 0;
         SiteSnapshot site = DATA.activeSite;
         if (!site.dimension.equals(level.dimension().location().toString())) return 0;
         BlockPos center = site.anchorPos();
         Direction out = site.outwardDir();
+        int hw = site.hw(), fd = site.fd(), bd = site.bd(), rd = site.rd();
         int missing = 0;
         // Floor
-        for (int u = -2; u <= 2; u++) {
-            for (int v = -2; v <= 2; v++) {
+        for (int u = -hw; u <= hw; u++) {
+            for (int v = -fd; v <= bd; v++) {
                 BlockPos fp = localToWorld(center, out, u, -1, v);
                 BlockState st = level.getBlockState(fp);
                 if (st.isAir() || st.canBeReplaced() || !st.isFaceSturdy(level, fp, Direction.UP)) missing++;
             }
         }
-        // Perimeter walls dy=0..2 (excluding doorway and 3 window cutouts)
-        for (int dy = 0; dy <= 2; dy++) {
-            for (int u = -2; u <= 2; u++) {
-                for (int v = -2; v <= 2; v++) {
-                    if (Math.abs(u) < 2 && Math.abs(v) < 2) continue;
-                    if (u == 0 && v == -2 && dy <= 1) continue;
-                    boolean isWindow = dy == 1 && ((Math.abs(u) == 2 && v == 0) || (u == 0 && v == 2));
+        // Perimeter walls dy=0..rd-1 (natural cliff/hillside solid walls count as already closed!)
+        for (int dy = 0; dy < rd; dy++) {
+            for (int u = -hw; u <= hw; u++) {
+                for (int v = -fd; v <= bd; v++) {
+                    if (Math.abs(u) < hw && v > -fd && v < bd) continue;
+                    if (u == 0 && v == -fd && dy <= 1) continue;
+                    boolean isWindow = dy == 1 && ((Math.abs(u) == hw && v == 0) || (u == 0 && v == bd));
                     if (isWindow) continue;
                     BlockState cur = level.getBlockState(localToWorld(center, out, u, dy, v));
                     if (cur.isAir() || cur.canBeReplaced()) missing++;
                 }
             }
         }
-        // Roof dy=3
-        for (int u = -2; u <= 2; u++) {
-            for (int v = -2; v <= 2; v++) {
-                BlockState cur = level.getBlockState(localToWorld(center, out, u, 3, v));
+        // Roof dy=rd
+        for (int u = -hw; u <= hw; u++) {
+            for (int v = -fd; v <= bd; v++) {
+                BlockState cur = level.getBlockState(localToWorld(center, out, u, rd, v));
                 if (cur.isAir() || cur.canBeReplaced()) missing++;
             }
         }
@@ -438,21 +454,46 @@ public final class HomesteadManager {
     // L1 / L2 / L3 Valuation & Deposit / Withdraw Economics
     // =========================================================================
 
+    /**
+     * Data-driven item rarity/value estimator using Minecraft 1.21.4 DataComponents
+     * (RARITY, ENCHANTMENTS, TOOL, EQUIPPABLE, ATTRIBUTE_MODIFIERS, FOOD, maxDamage) — zero string-prefix hacks!
+     */
     public static double itemRarityValue(ItemStack stack) {
         if (stack.isEmpty()) return 0.0;
-        String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
-        if (stack.is(Items.ENCHANTED_GOLDEN_APPLE) || id.contains("netherite")) return 22.0;
-        if (stack.is(Items.DIAMOND)) return 12.0;
-        if (id.startsWith("diamond_")) return 16.0;
-        if (stack.is(Items.GOLDEN_APPLE) || stack.is(Items.TOTEM_OF_UNDYING)) return 9.0;
-        if (stack.is(Items.EMERALD) || stack.is(Items.ENDER_PEARL)) return 5.0;
-        if (id.startsWith("iron_") && !stack.is(Items.IRON_NUGGET)) {
-            return stack.is(Items.IRON_INGOT) ? 2.6 : 6.5;
+        double val = 0.15;
+
+        // 1. Official Rarity component (EPIC/RARE/UNCOMMON) + Enchantment glow
+        Rarity rarity = stack.getRarity();
+        if (rarity == Rarity.EPIC) val = Math.max(val, 22.0);
+        else if (rarity == Rarity.RARE) val = Math.max(val, 14.0);
+        else if (rarity == Rarity.UNCOMMON) val = Math.max(val, 8.5);
+        if (stack.isEnchanted()) val += 4.5;
+
+        // 2. Equipable armor & weapons/tools derived directly from physical attributes & durability
+        int armorTier = TechTreePlanner.armorTierScore(stack);
+        if (armorTier >= 6) val = Math.max(val, 22.0);
+        else if (armorTier >= 5) val = Math.max(val, 16.0);
+        else if (armorTier >= 4) val = Math.max(val, 6.5);
+        else if (armorTier >= 2) val = Math.max(val, 3.0);
+
+        if (stack.has(DataComponents.TOOL) || stack.getItem() instanceof SwordItem || stack.getItem() instanceof TridentItem) {
+            double tt = toolTierScore(stack);
+            if (tt >= 5.0) val = Math.max(val, 22.0);
+            else if (tt >= 4.0) val = Math.max(val, 16.0);
+            else if (tt >= 3.0) val = Math.max(val, 6.5);
+            else if (tt >= 2.0) val = Math.max(val, 1.8);
         }
-        if (stack.is(Items.RAW_IRON) || stack.is(Items.GOLD_INGOT) || stack.is(Items.RAW_GOLD)) return 2.2;
-        if (stack.has(DataComponents.FOOD)) return 0.85;
-        if (stack.is(Items.COAL) || stack.is(Items.CHARCOAL) || stack.is(Items.ARROW)) return 0.55;
-        return 0.15;
+
+        // 3. Key survival & progression resources via ItemTags / DataComponents
+        if (stack.is(Items.NETHERITE_INGOT) || stack.is(Items.NETHERITE_SCRAP) || stack.is(Items.ANCIENT_DEBRIS)) val = Math.max(val, 22.0);
+        else if (stack.is(Items.DIAMOND)) val = Math.max(val, 12.0);
+        else if (stack.is(Items.TOTEM_OF_UNDYING) || stack.is(Items.GOLDEN_APPLE)) val = Math.max(val, 9.0);
+        else if (stack.is(Items.EMERALD) || stack.is(Items.ENDER_PEARL)) val = Math.max(val, 5.0);
+        else if (stack.is(Items.IRON_INGOT)) val = Math.max(val, 2.6);
+        else if (stack.is(Items.RAW_IRON) || stack.is(Items.GOLD_INGOT) || stack.is(Items.RAW_GOLD)) val = Math.max(val, 2.2);
+        else if (stack.has(DataComponents.FOOD)) val = Math.max(val, 0.85);
+        else if (stack.is(ItemTags.COALS) || stack.is(ItemTags.ARROWS)) val = Math.max(val, 0.55);
+        return val;
     }
 
     /**
@@ -679,13 +720,55 @@ public final class HomesteadManager {
             || (st.is(Items.SWEET_BERRIES) && st.getCount() <= 48);
     }
 
+    /**
+     * Data-driven tool/weapon tier estimator in [0.5, 5.0] derived purely from Minecraft 1.21.4
+     * DataComponents (TOOL mining speed rules, ATTRIBUTE_MODIFIERS attack damage, maxDamage,
+     * and fire-resistance / harvest capability) — zero item-ID string-prefix matching!
+     */
     public static double toolTierScore(ItemStack st) {
-        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
-        if (id.startsWith("netherite_")) return 5.0;
-        if (id.startsWith("diamond_")) return 4.0;
-        if (id.startsWith("iron_")) return 3.0;
-        if (id.startsWith("stone_")) return 2.0;
-        if (id.startsWith("wooden_") || id.startsWith("golden_")) return 1.0;
+        if (st.isEmpty()) return 0.5;
+        int maxDmg = st.getMaxDamage();
+
+        // 1. Mining tool capability via DataComponents.TOOL (speed + obsidian/diamond/iron harvest legality + durability)
+        Tool tool = st.get(DataComponents.TOOL);
+        if (tool != null) {
+            boolean canHarvestDiamond = st.isCorrectToolForDrops(Blocks.DIAMOND_ORE.defaultBlockState());
+            boolean canHarvestObsidian = st.isCorrectToolForDrops(Blocks.OBSIDIAN.defaultBlockState());
+            boolean canHarvestIron = st.isCorrectToolForDrops(Blocks.IRON_ORE.defaultBlockState());
+            if (canHarvestObsidian || maxDmg >= 1800) {
+                return maxDmg >= 1800 ? 5.0 : 4.0;
+            }
+            if (canHarvestDiamond || maxDmg >= 1200) return maxDmg >= 1200 ? 4.0 : 3.0;
+            if (canHarvestIron || (maxDmg >= 200 && maxDmg < 1200)) return 3.0;
+
+            float maxRuleSpeed = tool.defaultMiningSpeed();
+            for (Tool.Rule r : tool.rules()) {
+                if (r.speed().isPresent()) maxRuleSpeed = Math.max(maxRuleSpeed, r.speed().get());
+            }
+            if (maxDmg >= 1800) return 5.0;
+            if (maxDmg >= 1200) return 4.0;
+            if (maxDmg >= 200) return 3.0;
+            if (maxDmg >= 100 && maxRuleSpeed >= 3.5f) return 2.0;
+            if (maxDmg >= 25) return 1.0;
+        }
+
+        // 2. Melee weapons (Swords / Axes / Tridents) via DataComponents.ATTRIBUTE_MODIFIERS + durability
+        ItemAttributeModifiers mods = st.get(DataComponents.ATTRIBUTE_MODIFIERS);
+        if (mods != null) {
+            double atkBonus = 0.0;
+            for (var entry : mods.modifiers()) {
+                if (entry.attribute().equals(Attributes.ATTACK_DAMAGE)) {
+                    atkBonus += entry.modifier().amount();
+                }
+            }
+            if (atkBonus >= 2.0) {
+                if (maxDmg >= 1800) return 5.0;
+                if (maxDmg >= 1200 || atkBonus >= 7.5) return 4.0;
+                if (maxDmg >= 200 || atkBonus >= 5.5) return 3.0;
+                if (maxDmg >= 100 || atkBonus >= 4.5) return 2.0;
+                return 1.0;
+            }
+        }
         return 0.5;
     }
 
@@ -1012,13 +1095,75 @@ public final class HomesteadManager {
         Set<BlockPos> set = new HashSet<>();
         BlockPos c = site.anchorPos();
         Direction out = site.outwardDir();
-        for (int v = -3; v <= 1; v++) {
+        int fd = site.fd();
+        int bd = site.bd();
+        for (int v = -(fd + 1); v <= bd - 1; v++) {
             for (int dy = 0; dy <= 2; dy++) {
-                if (v == -2 && dy == 2) continue; // lintel above 2-block door
+                if (v == -fd && dy == 2) continue; // lintel above 2-block door
                 set.add(localToWorld(c, out, 0, dy, v));
             }
         }
         return set;
+    }
+
+    /** True for sturdy natural rock/earth blocks that can be reused directly as free hillside/cliff shelter walls! */
+    private static boolean isReusableNaturalWall(ServerLevel level, BlockPos pos, BlockState st) {
+        if (st.isAir() || st.canBeReplaced()) return false;
+        if (st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock) return false;
+        if (st.is(BlockTags.LOGS) || st.is(BlockTags.LEAVES) || st.is(BlockTags.ICE)) return false;
+        if (SubjectiveWorldView.isFunctionalAnchorBlock(st) || SubjectiveWorldView.craftednessPrior(st) >= 0.5) return false;
+        return st.isFaceSturdy(level, pos, Direction.UP);
+    }
+
+    private static boolean isOccupiedByOtherStation(SiteSnapshot site, BlockPos pos) {
+        if (site.chestPos != null && site.chestPos.toPos().equals(pos)) return true;
+        if (site.craftingTablePos != null && site.craftingTablePos.toPos().equals(pos)) return true;
+        if (site.furnacePos != null && site.furnacePos.toPos().equals(pos)) return true;
+        if (site.bedFootPos != null && site.bedFootPos.toPos().equals(pos)) return true;
+        if (site.bedHeadPos != null && site.bedHeadPos.toPos().equals(pos)) return true;
+        return site.doorPos != null && site.doorPos.toPos().equals(pos);
+    }
+
+    /**
+     * Constraint-Based Station Placement Solver:
+     * Searches all interior cells of {@code site} (never restricted to fixed hardcoded coordinates!)
+     * satisfying: not on reserved walkway, no station overlap, passes {@link #verifyFunctionalSlotAccessible},
+     * and maximizes wall-hugging compactness + proximity to interior center!
+     */
+    @Nullable
+    private static BlockPos solveAccessibleStationSlot(
+        ServerLevel level, SiteSnapshot site, String functionalKind, @Nullable Direction bedFacing,
+        int preferredU, int preferredV
+    ) {
+        BlockPos center = site.anchorPos();
+        Direction out = site.outwardDir();
+        int hw = site.hw(), fd = site.fd(), bd = site.bd();
+        BlockPos best = null;
+        double bestScore = -1e9;
+
+        for (int u = -(hw - 1); u <= (hw - 1); u++) {
+            for (int v = -(fd - 1); v <= (bd - 1); v++) {
+                BlockPos cand = localToWorld(center, out, u, 0, v);
+                if (isOccupiedByOtherStation(site, cand)) continue;
+                if (!isClearOrReplaceable(level, cand)) continue;
+                if (!level.getBlockState(cand.below()).isFaceSturdy(level, cand.below(), Direction.UP)) continue;
+                if ("BED".equals(functionalKind) && bedFacing != null) {
+                    BlockPos head = cand.relative(bedFacing);
+                    if (isOccupiedByOtherStation(site, head)) continue;
+                }
+                if (!verifyFunctionalSlotAccessible(level, site, cand, functionalKind, bedFacing)) continue;
+
+                // Prefer wall-hugging interior tiles so central living area remains open; soft preference near ergonomic cluster
+                boolean hugsWall = Math.abs(u) == (hw - 1) || v == (bd - 1) || v == -(fd - 1);
+                double prefDist = Math.hypot(u - preferredU, v - preferredV);
+                double score = (hugsWall ? 4.0 : 0.0) - prefDist * 0.8;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = cand.immutable();
+                }
+            }
+        }
+        return best;
     }
 
     /**
@@ -1178,69 +1323,79 @@ public final class HomesteadManager {
                 double anthro = wv.sampleAnthropicPotential(level, cand);
                 if (anthro >= 0.22) continue;
 
-                // Evaluate 5x6 footprint: reject water/lava/claims/artificial blocks, and score natural site-prep cost
-                // (filling holes, cutting natural mounds, clearing wild trees/leaves) instead of rejecting wooded plots!
-                boolean validPad = true;
-                int prepCost = 0;
-                for (int dx = -2; dx <= 2 && validPad; dx++) {
-                    for (int dz = -3; dz <= 2; dz++) {
-                        BlockPos ground = cand.offset(dx, -1, dz);
-                        BlockPos air0 = cand.offset(dx, 0, dz);
-                        BlockPos air1 = cand.offset(dx, 1, dz);
-                        if (!CompatBridge.canEditClaim(bot, air0)
-                            || Pathfinder.isWater(level, ground) || Pathfinder.isWater(level, air0)
-                            || Pathfinder.isHazard(level, ground) || Pathfinder.isHazard(level, air0)) {
-                            validPad = false;
-                            break;
-                        }
-                        BlockState gs = level.getBlockState(ground);
-                        BlockState a0 = level.getBlockState(air0);
-                        BlockState a1 = level.getBlockState(air1);
-                        if (gs.getBlock() instanceof net.minecraft.world.level.block.FallingBlock
-                            && level.getBlockState(ground.below()).isAir()) {
-                            validPad = false;
-                            break;
-                        }
-                        if (SubjectiveWorldView.isFunctionalAnchorBlock(a0) || SubjectiveWorldView.isFunctionalAnchorBlock(a1)
-                            || SubjectiveWorldView.craftednessPrior(a0) >= 0.85 || SubjectiveWorldView.craftednessPrior(a1) >= 0.85) {
-                            validPad = false;
-                            break;
-                        }
-                        if (gs.isAir() || gs.canBeReplaced()) prepCost += 1;
-                        if (!a0.isAir() && !a0.canBeReplaced()) {
-                            if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, air0, a0)) {
+                // Constraint-based terrain-adaptive site scoring across all 4 horizontal orientations:
+                // Rewards reusing natural hillsides/rock cliffs along the back/side perimeter as FREE walls,
+                // while ensuring doorway & interior are clearable and free of water/lava/claims/player builds!
+                for (Direction candOut : Direction.Plane.HORIZONTAL) {
+                    boolean validPad = true;
+                    int prepCost = 0;
+                    int naturalWallReuse = 0;
+                    for (int u = -2; u <= 2 && validPad; u++) {
+                        for (int v = -3; v <= 2; v++) {
+                            if (v == -3 && u != 0) continue;
+                            BlockPos ground = localToWorld(cand, candOut, u, -1, v);
+                            BlockPos air0 = localToWorld(cand, candOut, u, 0, v);
+                            BlockPos air1 = localToWorld(cand, candOut, u, 1, v);
+                            if (!CompatBridge.canEditClaim(bot, air0)
+                                || Pathfinder.isWater(level, ground) || Pathfinder.isWater(level, air0)
+                                || Pathfinder.isHazard(level, ground) || Pathfinder.isHazard(level, air0)) {
                                 validPad = false;
                                 break;
                             }
-                            prepCost += a0.is(BlockTags.LOGS) ? 2 : 1;
-                        }
-                        if (!a1.isAir() && !a1.canBeReplaced()) {
-                            if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, air1, a1)) {
+                            BlockState gs = level.getBlockState(ground);
+                            BlockState a0 = level.getBlockState(air0);
+                            BlockState a1 = level.getBlockState(air1);
+                            if (gs.getBlock() instanceof net.minecraft.world.level.block.FallingBlock
+                                && level.getBlockState(ground.below()).isAir()) {
                                 validPad = false;
                                 break;
                             }
-                            prepCost += a1.is(BlockTags.LOGS) ? 2 : 1;
-                        }
-                        if (prepCost > 26) {
-                            validPad = false;
-                            break;
+                            if (SubjectiveWorldView.isFunctionalAnchorBlock(a0) || SubjectiveWorldView.isFunctionalAnchorBlock(a1)
+                                || SubjectiveWorldView.craftednessPrior(a0) >= 0.85 || SubjectiveWorldView.craftednessPrior(a1) >= 0.85) {
+                                validPad = false;
+                                break;
+                            }
+                            if (gs.isAir() || gs.canBeReplaced()) prepCost += 1;
+
+                            boolean isPerimeterWall = (Math.abs(u) == 2 || v == 2) && !(u == 0 && v == -2) && v >= -2;
+                            if (isPerimeterWall && isReusableNaturalWall(level, air0, a0)) {
+                                naturalWallReuse++;
+                                if (isReusableNaturalWall(level, air1, a1)) naturalWallReuse++;
+                                continue; // Natural cliff/hillside wall reused for free — zero excavation cost!
+                            }
+                            if (!a0.isAir() && !a0.canBeReplaced()) {
+                                if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, air0, a0)) {
+                                    validPad = false;
+                                    break;
+                                }
+                                prepCost += a0.is(BlockTags.LOGS) ? 2 : 1;
+                            }
+                            if (!a1.isAir() && !a1.canBeReplaced()) {
+                                if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, air1, a1)) {
+                                    validPad = false;
+                                    break;
+                                }
+                                prepCost += a1.is(BlockTags.LOGS) ? 2 : 1;
+                            }
+                            if (prepCost > 26) {
+                                validPad = false;
+                                break;
+                            }
                         }
                     }
-                }
-                if (!validPad) continue;
+                    if (!validPad) continue;
 
-                double homeRingBonus = primaryHome != null
-                    ? UtilityCurves.bell(distToHome, idealRing, 28.0) * 14.0
-                    : 0.0;
-                double distPenalty = Math.sqrt(cand.distSqr(searchOrigin)) * 0.04;
-                double score = 14.0 + homeRingBonus - prepCost * 0.35 - anthro * 15.0 - distPenalty;
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestPos = cand;
-                    Direction dir = Direction.fromYRot(
-                        (float) (Math.toDegrees(Math.atan2(cand.getZ() - bot.getZ(), cand.getX() - bot.getX())) + 90.0)
-                    );
-                    bestOut = dir.getAxis().isVertical() ? Direction.SOUTH : dir;
+                    double homeRingBonus = primaryHome != null
+                        ? UtilityCurves.bell(distToHome, idealRing, 28.0) * 14.0
+                        : 0.0;
+                    double distPenalty = Math.sqrt(cand.distSqr(searchOrigin)) * 0.04;
+                    double cliffBonus = Math.min(8.0, naturalWallReuse * 0.55);
+                    double score = 14.0 + homeRingBonus + cliffBonus - prepCost * 0.35 - anthro * 15.0 - distPenalty;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestPos = cand;
+                        bestOut = candOut;
+                    }
                 }
             }
         }
@@ -1248,11 +1403,16 @@ public final class HomesteadManager {
         if (bestPos == null) return null;
         SiteSnapshot snap = new SiteSnapshot();
         snap.established = true;
-        snap.dimension = HomeGravityField.OVERWORLD_DIM;
+        snap.dimension = HomeGravityField.primaryHomeDim();
         snap.anchorX = bestPos.getX();
         snap.anchorY = bestPos.getY();
         snap.anchorZ = bestPos.getZ();
         snap.facing = bestOut.getName().toUpperCase();
+        snap.halfWidthU = 2;
+        snap.frontDepthV = 2;
+        snap.backDepthV = 2;
+        snap.roofDy = 3;
+        snap.reuseNaturalWalls = true;
         return snap;
     }
 
@@ -1266,11 +1426,12 @@ public final class HomesteadManager {
         ServerLevel level = bot.serverLevel();
         BlockPos center = site.anchorPos();
         Direction out = site.outwardDir();
+        int hw = site.hw(), fd = site.fd(), bd = site.bd(), rd = site.rd();
 
         // Walk near construction site first
-        if (bot.position().distanceTo(Vec3.atBottomCenterOf(localToWorld(center, out, 0, 0, -3))) > 5.5
+        if (bot.position().distanceTo(Vec3.atBottomCenterOf(localToWorld(center, out, 0, 0, -(fd + 1)))) > 5.5
             && bot.position().distanceTo(Vec3.atBottomCenterOf(center)) > 4.5) {
-            moveExec.tickNavigate(bot, localToWorld(center, out, 0, 0, -3), 2.2, false, false, false, 0.90, true, fallMit, arbiter);
+            moveExec.tickNavigate(bot, localToWorld(center, out, 0, 0, -(fd + 1)), 2.2, false, false, false, 0.90, true, fallMit, arbiter);
             return true;
         }
         if (actionCooldownTicks > 0) {
@@ -1278,16 +1439,20 @@ public final class HomesteadManager {
             return true;
         }
 
-        // 0. Autonomous Site Clearing & Grading (chop obstructing wild trees/leaves and level natural mounds!)
+        // 0. Terrain-Adaptive Clearing & Grading (clears interior + doorway; PRESERVES reusable natural cliff/hillside walls!)
         GazeController gaze = bot.getController().getGaze();
-        for (int dy = 0; dy <= 3; dy++) {
-            for (int u = -2; u <= 2; u++) {
-                for (int v = -3; v <= 2; v++) {
-                    if (v == -3 && u != 0) continue; // Only clear front porch doorway approach
+        for (int dy = 0; dy <= rd; dy++) {
+            for (int u = -hw; u <= hw; u++) {
+                for (int v = -(fd + 1); v <= bd; v++) {
+                    if (v == -(fd + 1) && u != 0) continue; // Only clear front porch doorway approach
+                    boolean isPerimeterOrRoof = (dy == rd) || (Math.abs(u) == hw) || (v == bd) || (v == -fd && !(u == 0 && dy <= 1));
                     BlockPos clearPos = localToWorld(center, out, u, dy, v);
                     if (isOwnedBlockPos(clearPos)) continue;
                     BlockState cur = level.getBlockState(clearPos);
                     if (cur.isAir() || cur.canBeReplaced()) continue;
+                    if (site.reuseNaturalWalls && isPerimeterOrRoof && isReusableNaturalWall(level, clearPos, cur)) {
+                        continue; // Keep sturdy natural stone/earth cliff walls intact as free shelter enclosure!
+                    }
                     if (cur.getBlock() instanceof DoorBlock || cur.getBlock() instanceof BedBlock
                         || SubjectiveWorldView.isFunctionalAnchorBlock(cur)
                         || SubjectiveWorldView.craftednessPrior(cur) >= 0.85) {
@@ -1314,9 +1479,9 @@ public final class HomesteadManager {
             }
         }
 
-        // 1. Ensure sturdy floor under core 5x5 + front threshold (0,-1,-3) — fill natural holes with dirt/cobble/planks!
-        for (int u = -2; u <= 2; u++) {
-            for (int v = -2; v <= 2; v++) {
+        // 1. Ensure sturdy floor under adaptive envelope + front threshold — fill natural holes with dirt/cobble/planks!
+        for (int u = -hw; u <= hw; u++) {
+            for (int v = -fd; v <= bd; v++) {
                 BlockPos floorPos = localToWorld(center, out, u, -1, v);
                 BlockState st = level.getBlockState(floorPos);
                 if (st.isAir() || st.canBeReplaced() || !st.isFaceSturdy(level, floorPos, Direction.UP)) {
@@ -1327,7 +1492,7 @@ public final class HomesteadManager {
                 }
             }
         }
-        BlockPos porchFloor = localToWorld(center, out, 0, -1, -3);
+        BlockPos porchFloor = localToWorld(center, out, 0, -1, -(fd + 1));
         if (!level.getBlockState(porchFloor).isFaceSturdy(level, porchFloor, Direction.UP)) {
             int slot = findFoundationFillSlot(bot.getInventory());
             if (slot >= 0 && placeSiteBlock(bot, site, porchFloor, slot, "FLOOR", moveExec, fallMit, arbiter)) {
@@ -1335,12 +1500,12 @@ public final class HomesteadManager {
             }
         }
 
-        // Clear replaceable tall grass/snow inside 3x3 interior & doorway walkway
-        for (int u = -1; u <= 1; u++) {
-            for (int v = -3; v <= 1; v++) {
-                if (v < -1 && u != 0) continue;
-                for (int dy = 0; dy <= 2; dy++) {
-                    if (v == -2 && dy == 2) continue;
+        // Clear replaceable tall grass/snow inside interior & doorway walkway
+        for (int u = -(hw - 1); u <= (hw - 1); u++) {
+            for (int v = -(fd + 1); v <= (bd - 1); v++) {
+                if (v < -(fd - 1) && u != 0) continue;
+                for (int dy = 0; dy < rd; dy++) {
+                    if (v == -fd && dy >= 2) continue;
                     BlockPos ip = localToWorld(center, out, u, dy, v);
                     BlockState cur = level.getBlockState(ip);
                     if (!cur.isAir() && cur.canBeReplaced() && !(cur.getBlock() instanceof DoorBlock)) {
@@ -1350,29 +1515,26 @@ public final class HomesteadManager {
             }
         }
 
-        // 2. Core Functional Blocks with Strict Accessibility Invariants!
-        // 2a. Chest / Barrel at (+1, 0, +1) facing inward (-u)
-        BlockPos chestSlotPos = localToWorld(center, out, 1, 0, 1);
-        BlockState chestCur = level.getBlockState(chestSlotPos);
-        if (chestCur.getBlock() instanceof ChestBlock || chestCur.getBlock() instanceof BarrelBlock) {
-            site.chestPos = new PosDto(chestSlotPos);
-        } else {
+        // 2. Constraint-Based Core Functional Station Placement (solves reachable wall-hugging interior tiles!)
+        // 2a. Chest / Barrel
+        if (site.chestPos == null || !(level.getBlockState(site.chestPos.toPos()).getBlock() instanceof ChestBlock
+            || level.getBlockState(site.chestPos.toPos()).getBlock() instanceof BarrelBlock)) {
             int cSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.CHEST) || s.is(Items.BARREL));
-            if (cSlot >= 0 && verifyFunctionalSlotAccessible(level, site, chestSlotPos, "CHEST", null)) {
-                if (placeContainerAt(bot, site, chestSlotPos, cSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
+            if (cSlot >= 0) {
+                BlockPos chestSlotPos = solveAccessibleStationSlot(level, site, "CHEST", null, hw - 1, bd - 1);
+                if (chestSlotPos != null
+                    && placeContainerAt(bot, site, chestSlotPos, cSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
                     return true;
                 }
             }
         }
 
-        // 2b. Crafting Table at (+1, 0, -1)
-        BlockPos tablePos = localToWorld(center, out, 1, 0, -1);
-        if (level.getBlockState(tablePos).getBlock() instanceof CraftingTableBlock) {
-            site.craftingTablePos = new PosDto(tablePos);
-        } else {
+        // 2b. Crafting Table
+        if (site.craftingTablePos == null || !(level.getBlockState(site.craftingTablePos.toPos()).getBlock() instanceof CraftingTableBlock)) {
             int tSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.CRAFTING_TABLE));
-            if (tSlot >= 0 && verifyFunctionalSlotAccessible(level, site, tablePos, "TABLE", null)) {
-                if (placeSiteBlock(bot, site, tablePos, tSlot, "FUNCTIONAL", moveExec, fallMit, arbiter)) {
+            if (tSlot >= 0) {
+                BlockPos tablePos = solveAccessibleStationSlot(level, site, "TABLE", null, hw - 1, -(fd - 1));
+                if (tablePos != null && placeSiteBlock(bot, site, tablePos, tSlot, "FUNCTIONAL", moveExec, fallMit, arbiter)) {
                     site.craftingTablePos = new PosDto(tablePos);
                     saveAsync();
                     return true;
@@ -1380,15 +1542,14 @@ public final class HomesteadManager {
             }
         }
 
-        // 2c. Furnace at (+1, 0, 0)
-        BlockPos furnacePos = localToWorld(center, out, 1, 0, 0);
-        if (level.getBlockState(furnacePos).getBlock() instanceof AbstractFurnaceBlock) {
-            site.furnacePos = new PosDto(furnacePos);
-        } else {
+        // 2c. Furnace
+        if (site.furnacePos == null || !(level.getBlockState(site.furnacePos.toPos()).getBlock() instanceof AbstractFurnaceBlock)) {
             int fSlot = findItemInInventory(bot.getInventory(),
                 s -> s.is(Items.FURNACE) || s.is(Items.BLAST_FURNACE) || s.is(Items.SMOKER));
-            if (fSlot >= 0 && verifyFunctionalSlotAccessible(level, site, furnacePos, "FURNACE", null)) {
-                if (placeDirectionalFunctionalAt(bot, site, furnacePos, fSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
+            if (fSlot >= 0) {
+                BlockPos furnacePos = solveAccessibleStationSlot(level, site, "FURNACE", null, hw - 1, 0);
+                if (furnacePos != null
+                    && placeDirectionalFunctionalAt(bot, site, furnacePos, fSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
                     site.furnacePos = new PosDto(furnacePos);
                     saveAsync();
                     return true;
@@ -1396,24 +1557,20 @@ public final class HomesteadManager {
             }
         }
 
-        // 2d. Bed at (-1, 0, 0) -> Head at (-1, 0, +1)
+        // 2d. Bed (solves 2-cell + vanilla respawn dismount legality!)
         Direction backDir = out.getOpposite();
-        BlockPos bedFoot = localToWorld(center, out, -1, 0, 0);
-        BlockPos bedHead = localToWorld(center, out, -1, 0, 1);
-        if (level.getBlockState(bedHead).getBlock() instanceof BedBlock) {
-            site.bedFootPos = new PosDto(bedFoot);
-            site.bedHeadPos = new PosDto(bedHead);
-        } else {
+        if (site.bedHeadPos == null || !(level.getBlockState(site.bedHeadPos.toPos()).getBlock() instanceof BedBlock)) {
             int bSlot = findItemInInventory(bot.getInventory(), s -> s.getItem() instanceof BedItem);
-            if (bSlot >= 0 && verifyFunctionalSlotAccessible(level, site, bedFoot, "BED", backDir)) {
-                if (placeBedAt(bot, site, bedFoot, bedHead, backDir, bSlot, moveExec, fallMit, arbiter)) {
+            if (bSlot >= 0) {
+                BlockPos bedFoot = solveAccessibleStationSlot(level, site, "BED", backDir, -(hw - 1), 0);
+                if (bedFoot != null && placeBedAt(bot, site, bedFoot, bedFoot.relative(backDir), backDir, bSlot, moveExec, fallMit, arbiter)) {
                     return true;
                 }
             }
         }
 
-        // 2e. Outdoor Porch Campfire at (+2, 0, -3)
-        BlockPos campPos = localToWorld(center, out, 2, 0, -3);
+        // 2e. Outdoor Porch Campfire
+        BlockPos campPos = localToWorld(center, out, hw, 0, -(fd + 1));
         if (level.getBlockState(campPos).getBlock() instanceof CampfireBlock) {
             site.campfirePos = new PosDto(campPos);
         } else {
@@ -1432,13 +1589,13 @@ public final class HomesteadManager {
             return false;
         }
 
-        // 3. Cabin Shell (5x5 perimeter walls dy=0..2, leaving front doorway (0,0..1,-2) & 3 windows) + Roof (dy=3)
-        for (int dy = 0; dy <= 2; dy++) {
-            for (int u = -2; u <= 2; u++) {
-                for (int v = -2; v <= 2; v++) {
-                    if (Math.abs(u) < 2 && Math.abs(v) < 2) continue; // Interior 3x3 stays clear!
-                    if (u == 0 && v == -2 && dy <= 1) continue;       // Doorway!
-                    boolean isWindow = dy == 1 && ((Math.abs(u) == 2 && v == 0) || (u == 0 && v == 2));
+        // 3. Adaptive Incremental Enclosure Closure (closes only open perimeter cells, reusing natural cliffs!)
+        for (int dy = 0; dy < rd; dy++) {
+            for (int u = -hw; u <= hw; u++) {
+                for (int v = -fd; v <= bd; v++) {
+                    if (Math.abs(u) < hw && v > -fd && v < bd) continue;
+                    if (u == 0 && v == -fd && dy <= 1) continue; // Doorway!
+                    boolean isWindow = dy == 1 && ((Math.abs(u) == hw && v == 0) || (u == 0 && v == bd));
                     BlockPos wp = localToWorld(center, out, u, dy, v);
                     BlockState cur = level.getBlockState(wp);
                     if (isWindow) {
@@ -1461,8 +1618,8 @@ public final class HomesteadManager {
             }
         }
 
-        // 4. Wooden Door at (0, 0..1, -2)
-        BlockPos doorLower = localToWorld(center, out, 0, 0, -2);
+        // 4. Wooden Door at doorway (0, 0..1, -fd)
+        BlockPos doorLower = localToWorld(center, out, 0, 0, -fd);
         if (level.getBlockState(doorLower).getBlock() instanceof DoorBlock) {
             site.doorPos = new PosDto(doorLower);
         } else {
@@ -1474,19 +1631,20 @@ public final class HomesteadManager {
         }
 
         // 5. Indoor Torch Lighting (ensure BlockLight >= 9 inside)
-        BlockPos torchFloorSlot = localToWorld(center, out, -1, 0, -1);
-        if (level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, center) < 9
-            && isClearOrReplaceable(level, torchFloorSlot)) {
-            int trSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.TORCH) || s.is(Items.LANTERN));
-            if (trSlot >= 0 && placeSiteBlock(bot, site, torchFloorSlot, trSlot, "TORCH", moveExec, fallMit, arbiter)) {
-                return true;
+        if (level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, center) < 9) {
+            BlockPos torchFloorSlot = solveAccessibleStationSlot(level, site, "TORCH", null, -(hw - 1), -(fd - 1));
+            if (torchFloorSlot != null && isClearOrReplaceable(level, torchFloorSlot)) {
+                int trSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.TORCH) || s.is(Items.LANTERN));
+                if (trSlot >= 0 && placeSiteBlock(bot, site, torchFloorSlot, trSlot, "TORCH", moveExec, fallMit, arbiter)) {
+                    return true;
+                }
             }
         }
 
-        // 6. Roof at dy = 3 (guarantees 3-block ceiling headroom so Chest at dy=0 has dy=1,2 strictly AIR!)
-        for (int u = -2; u <= 2; u++) {
-            for (int v = -2; v <= 2; v++) {
-                BlockPos rp = localToWorld(center, out, u, 3, v);
+        // 6. Roof closure at dy = rd (preserves headroom above Chest/Bed/Interior)
+        for (int u = -hw; u <= hw; u++) {
+            for (int v = -fd; v <= bd; v++) {
+                BlockPos rp = localToWorld(center, out, u, rd, v);
                 BlockState cur = level.getBlockState(rp);
                 if (cur.isAir() || cur.canBeReplaced()) {
                     int sSlot = findShellBlockSlot(bot.getInventory());
@@ -2162,8 +2320,14 @@ public final class HomesteadManager {
 
     private static int findWindowBlockSlot(Inventory inv) {
         return findItemInInventory(inv, s -> {
-            String id = BuiltInRegistries.ITEM.getKey(s.getItem()).getPath();
-            return id.contains("glass_pane") || id.equals("glass") || s.is(ItemTags.WOODEN_FENCES);
+            if (s.is(ItemTags.WOODEN_FENCES)) return true;
+            if (s.getItem() instanceof BlockItem bi) {
+                BlockState bs = bi.getBlock().defaultBlockState();
+                return !bs.canOcclude() && !bs.isAir()
+                    && (bi.getBlock() instanceof net.minecraft.world.level.block.IronBarsBlock
+                        || bi.getBlock() instanceof net.minecraft.world.level.block.TransparentBlock);
+            }
+            return false;
         });
     }
 }

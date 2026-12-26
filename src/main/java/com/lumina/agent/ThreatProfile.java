@@ -72,6 +72,15 @@ public record ThreatProfile(
         return !hasRanged && !explosive && verticalMobility <= 0.20 && burstThreat >= 0.70;
     }
 
+    /**
+     * Physics-derived vertical safety clearance above target feet based on target's actual hitbox height
+     * (replaces hardcoded 3-block Iron Golem pillar macro; scales automatically to Ravagers, Golems, Wardens, bosses!).
+     */
+    public int recommendedVerticalClearanceBlocks(LivingEntity le) {
+        double targetTop = le.getBbHeight() + 0.45;
+        return Math.max(2, Math.min(4, (int) Math.ceil(targetTop)));
+    }
+
     public boolean isImminentExplosion(LivingEntity le) {
         return explosive && (le instanceof Creeper c) && c.getSwellDir() > 0;
     }

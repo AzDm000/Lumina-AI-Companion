@@ -26,6 +26,7 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -105,12 +106,10 @@ public final class SubterraneanNavigator {
     private boolean escapeTriggeredByExcavation = false;
     private boolean escapeJustFinishedFromExcavation = false;
 
-    // Escalation tracking
+    // Unified Cost/Risk Graph Planner state (replaces rigid 10-stage waterfall!)
+    private final EnumMap<EscapePhase, Integer> actionFailureCounts = new EnumMap<>(EscapePhase.class);
+    private int lastProgressDecayY = Integer.MIN_VALUE;
     private int repositionAttempts = 0;
-    private boolean triedVerticalChimney = false;
-    private boolean triedWaterQuench = false;
-    private boolean triedUtilityEscape = false;
-    private boolean triedUnderpass = false;
     private int underpassSteps = 0;
     @Nullable private BlockPos repositionGoal = null;
     @Nullable private BlockPos waterQuenchPlacedPos = null;
@@ -209,10 +208,8 @@ public final class SubterraneanNavigator {
         phaseTicks = 0;
         totalModeTicks = 0;
         repositionAttempts = 0;
-        triedVerticalChimney = false;
-        triedWaterQuench = false;
-        triedUtilityEscape = false;
-        triedUnderpass = false;
+        actionFailureCounts.clear();
+        lastProgressDecayY = Integer.MIN_VALUE;
         underpassSteps = 0;
         repositionGoal = null;
         waterQuenchPlacedPos = null;
@@ -543,10 +540,8 @@ public final class SubterraneanNavigator {
         phaseTicks = 0;
         totalModeTicks = 0;
         repositionAttempts = 0;
-        triedVerticalChimney = false;
-        triedWaterQuench = false;
-        triedUtilityEscape = false;
-        triedUnderpass = false;
+        actionFailureCounts.clear();
+        lastProgressDecayY = bot.blockPosition().getY();
         underpassSteps = 0;
         repositionGoal = null;
         waterQuenchPlacedPos = null;
@@ -555,8 +550,9 @@ public final class SubterraneanNavigator {
         escapeTriggeredByExcavation = reason != null && reason.startsWith("excavation_");
         escapeJustFinishedFromExcavation = false;
 
+        selectBestEscapeAction(bot.serverLevel(), bot, null, reason);
         AgentTelemetryProbe.record("AUTONOMY", "SUBTERRANEAN_ESCAPE_START", 0L,
-            "phase=GREEDY_CAVE_CLIMB pos=" + bot.blockPosition().toShortString() + " reason=" + reason);
+            "phase=" + escapePhase.name() + " pos=" + bot.blockPosition().toShortString() + " reason=" + reason);
     }
 
     public boolean tickEscapeToSurface(
@@ -607,6 +603,12 @@ public final class SubterraneanNavigator {
             waterQuenchPlacedPos = null;
         }
 
+        // Meaningful elevation gain decays previous maneuver failure penalties so newly-reached caverns re-enable all primitives!
+        if (feet.getY() >= lastProgressDecayY + 2) {
+            lastProgressDecayY = feet.getY();
+            actionFailureCounts.replaceAll((k, v) -> Math.max(0, v - 1));
+        }
+
         maybePlaceLocalTorch(level, bot);
 
         switch (escapePhase) {
@@ -616,7 +618,7 @@ public final class SubterraneanNavigator {
             case STAIR_UP_PIPELINE -> tickStairUpPipeline(level, bot, moveExec, gaze, arbiter);
             case REPOSITION_ORIGIN -> tickRepositionOrigin(level, bot, moveExec, fallMit, arbiter);
             case WATER_QUENCH_BREACH -> tickWaterQuenchBreach(level, bot);
-            case UTILITY_ESCAPE -> tickUtilityEscape(level, bot);
+            case UTILITY_ESCAPE -> tickUtilityEscape(level, bot, gaze, arbiter);
             case UNDERPASS_DOWN -> tickUnderpassDown(level, bot, moveExec, gaze, arbiter);
             case UNDERPASS_HORIZ -> tickUnderpassHoriz(level, bot, moveExec, gaze, arbiter);
             default -> escalateToExhausted(level, bot, "unknown_phase");
@@ -642,8 +644,8 @@ public final class SubterraneanNavigator {
             || ++greedyClimbStallTicks > 55) {
             BlockPos nextLedge = findHighestVisibleCaveLedge(level, bot);
             if (nextLedge == null || (greedyClimbTarget != null && greedyClimbStallTicks > 55 && nextLedge.equals(greedyClimbTarget))) {
-                // Reached local height peak inside the natural cave -> transition to fastest direct exit!
-                transitionToVerticalDigPillarOrPipeline(level, bot);
+                // Reached local peak or ledge stalled -> invoke unified cost/risk action planner!
+                selectBestEscapeAction(level, bot, EscapePhase.GREEDY_CAVE_CLIMB, "cave_climb_peak");
                 return;
             }
             greedyClimbTarget = nextLedge;
@@ -778,33 +780,201 @@ public final class SubterraneanNavigator {
     }
 
     // -------------------------------------------------------------------------
-    // Stage 1: High-Efficiency Vertical Dig-Pillar Chimney ("只向上挖 + 垫脚底下")
+    // Unified Cost/Risk Subterranean Action Planner (replaces 10-stage macro waterfall!)
+    // Evaluates ALL feasible escape primitives on one common currency:
+    //   Score(a) = elevGain + opennessGain - timeCost - materialRisk - gravityRisk - fluidRisk - anthroRisk - failPenalty
     // -------------------------------------------------------------------------
-    private void transitionToVerticalDigPillarOrPipeline(ServerLevel level, AgentPlayer bot) {
+    private void selectBestEscapeAction(
+        ServerLevel level, AgentPlayer bot, @Nullable EscapePhase justFailed, String reason
+    ) {
+        if (justFailed != null) {
+            actionFailureCounts.merge(justFailed, 1, Integer::sum);
+        }
         BlockPos feet = bot.blockPosition();
-        if (!triedVerticalChimney
+        int cheapBlocks = countCheapSolidBlocks(bot.getInventory());
+        double localAnthro = bot.getController().getWorldView().sampleAnthropicPotential(level, feet);
+        boolean nearLava = hasExposedFluidAdjacent(level, feet, true, false)
+            || hasExposedFluidAdjacent(level, feet.above(), true, false)
+            || hasVanillaCeilingLavaDrip(level, feet.above(1));
+
+        EscapePhase bestPhase = EscapePhase.EXHAUSTED_WAIT;
+        double bestScore = 0.05;
+        BlockPos bestClimbLedge = null;
+        Direction bestStairDir = null;
+        BlockPos bestRepos = null;
+        Direction bestUnderDir = null;
+
+        // 1. CLIMB_VISIBLE_LEDGE: zero material cost, highest natural openness gain
+        int climbFails = actionFailureCounts.getOrDefault(EscapePhase.GREEDY_CAVE_CLIMB, 0);
+        if (climbFails < 2) {
+            BlockPos ledge = findHighestVisibleCaveLedge(level, bot);
+            if (ledge != null) {
+                double dy = Math.max(1.0, ledge.getY() - feet.getY());
+                double sky = level.getBrightness(LightLayer.SKY, ledge) / 15.0;
+                double sc = 0.72 + 0.25 * UtilityCurves.saturate(dy, 4.0) + 0.25 * sky - climbFails * 0.45;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestPhase = EscapePhase.GREEDY_CAVE_CLIMB;
+                    bestClimbLedge = ledge;
+                }
+            }
+        }
+
+        // 2. VERTICAL_DIG_PILLAR: fastest vertical climb when overhead is stable solid rock & non-fluid
+        int pillarFails = actionFailureCounts.getOrDefault(EscapePhase.VERTICAL_DIG_PILLAR, 0);
+        if (pillarFails < 2
             && isWildernessEditable(level, bot, feet.above(1))
             && isWildernessEditable(level, bot, feet.above(2))
             && !hasVanillaCeilingLavaDrip(level, feet.above(1))
             && !hasVanillaCeilingLavaDrip(level, feet.above(2))) {
-            triedVerticalChimney = true;
-            pillarColX = feet.getX();
-            pillarColZ = feet.getZ();
-            pillarBaseY = feet.getY();
-            pillarJumping = false;
-            pillarJumpTicks = 0;
-            pillarGainedSteps = 0;
-            phaseTicks = 0;
-            if (countCheapSolidBlocks(bot.getInventory()) < 6) {
-                startLocalQuarryIfNeeded(EscapePhase.VERTICAL_DIG_PILLAR);
-                return;
+            boolean sandAbove = level.getBlockState(feet.above(2)).getBlock() instanceof net.minecraft.world.level.block.FallingBlock
+                || level.getBlockState(feet.above(3)).getBlock() instanceof net.minecraft.world.level.block.FallingBlock;
+            boolean waterAbove = hasExposedFluidAdjacent(level, feet.above(2), false, true);
+            boolean canQuarry = cheapBlocks >= 6 || findSafeSideWallQuarryBlock(level, bot) != null;
+            if (canQuarry) {
+                double gravRisk = sandAbove ? 0.55 : 0.0;
+                double fluidRisk = waterAbove ? 0.40 : 0.0;
+                double matRisk = cheapBlocks < 6 ? 0.22 : 0.0;
+                double sc = 0.80 - gravRisk - fluidRisk - matRisk - localAnthro * 0.45 - pillarFails * 0.50;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestPhase = EscapePhase.VERTICAL_DIG_PILLAR;
+                }
             }
-            escapePhase = EscapePhase.VERTICAL_DIG_PILLAR;
-            AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_VERTICAL_CHIMNEY_START", 0L,
-                "col=" + pillarColX + "," + pillarBaseY + "," + pillarColZ);
-            return;
         }
-        switchToStairUpPipeline(level, bot);
+
+        // 3. DIAGONAL_STAIR_UP: resilient upward climb that works even under sandy/wet roofs or low blocks
+        int stairFails = actionFailureCounts.getOrDefault(EscapePhase.STAIR_UP_PIPELINE, 0);
+        if (stairFails < 4) {
+            Direction dir = pickBestPipelineDirection(level, bot, feet, false);
+            if (dir != null) {
+                double sc = 0.74 - localAnthro * 0.35 - stairFails * 0.18;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestPhase = EscapePhase.STAIR_UP_PIPELINE;
+                    bestStairDir = dir;
+                }
+            }
+        }
+
+        // 4. REPOSITION_ORIGIN: move to another observed open cavern tile when local spot is pinched
+        int reposFails = actionFailureCounts.getOrDefault(EscapePhase.REPOSITION_ORIGIN, 0);
+        if (repositionAttempts < 2 && reposFails < 2) {
+            BlockPos alt = findAlternativeCaveOrigin(level, bot);
+            if (alt != null) {
+                double sc = 0.52 - reposFails * 0.30;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestPhase = EscapePhase.REPOSITION_ORIGIN;
+                    bestRepos = alt;
+                }
+            }
+        }
+
+        // 5. WATER_QUENCH_BREACH: cast water against surrounding lava when carrying water bucket
+        int quenchFails = actionFailureCounts.getOrDefault(EscapePhase.WATER_QUENCH_BREACH, 0);
+        if (quenchFails < 1 && nearLava && !level.dimensionType().ultraWarm()
+            && isWildernessEditable(level, bot, feet)
+            && HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.WATER_BUCKET)) >= 0) {
+            double sc = 0.46;
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestPhase = EscapePhase.WATER_QUENCH_BREACH;
+            }
+        }
+
+        // 6. UTILITY_ESCAPE: Ender Pearl to visible higher ledge or Fire Resistance potion under lava threat
+        int utilFails = actionFailureCounts.getOrDefault(EscapePhase.UTILITY_ESCAPE, 0);
+        if (utilFails < 1) {
+            boolean hasPearlLedge = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.ENDER_PEARL)) >= 0
+                && findVisibleEscapePearlLedge(level, bot) != null;
+            boolean hasFireRes = nearLava && !bot.hasEffect(MobEffects.FIRE_RESISTANCE)
+                && findFireResistancePotionSlot(bot.getInventory()) >= 0;
+            if (hasPearlLedge || hasFireRes) {
+                double sc = hasPearlLedge ? 0.48 : 0.42;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestPhase = EscapePhase.UTILITY_ESCAPE;
+                }
+            }
+        }
+
+        // 7. UNDERPASS_DOWN: dig beneath a lava ceiling only when all upward routes are blocked/high-risk
+        int underFails = actionFailureCounts.getOrDefault(EscapePhase.UNDERPASS_DOWN, 0);
+        if (underFails < 1 && feet.getY() > -48) {
+            blockedHeadings.clear();
+            Direction uDir = pickBestPipelineDirection(level, bot, feet, true);
+            if (uDir != null) {
+                double sc = 0.28 - localAnthro * 0.30;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestPhase = EscapePhase.UNDERPASS_DOWN;
+                    bestUnderDir = uDir;
+                }
+            }
+        }
+
+        phaseTicks = 0;
+        switch (bestPhase) {
+            case GREEDY_CAVE_CLIMB -> {
+                escapePhase = EscapePhase.GREEDY_CAVE_CLIMB;
+                greedyClimbTarget = bestClimbLedge;
+                greedyClimbStallTicks = 0;
+                greedyClimbBestY = feet.getY();
+            }
+            case VERTICAL_DIG_PILLAR -> {
+                pillarColX = feet.getX();
+                pillarColZ = feet.getZ();
+                pillarBaseY = feet.getY();
+                pillarJumping = false;
+                pillarJumpTicks = 0;
+                pillarGainedSteps = 0;
+                if (cheapBlocks < 6) {
+                    startLocalQuarryIfNeeded(EscapePhase.VERTICAL_DIG_PILLAR);
+                } else {
+                    escapePhase = EscapePhase.VERTICAL_DIG_PILLAR;
+                }
+                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_PLAN_CHIMNEY", 0L,
+                    String.format("score=%.2f col=%d,%d,%d", bestScore, pillarColX, pillarBaseY, pillarColZ));
+            }
+            case STAIR_UP_PIPELINE -> {
+                activeHeading = bestStairDir;
+                pipelineOrigin = feet.immutable();
+                pipelineStepIndex = 1;
+                escapePhase = EscapePhase.STAIR_UP_PIPELINE;
+                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_PLAN_STAIR_UP", 0L,
+                    String.format("score=%.2f dir=%s pos=%s", bestScore, bestStairDir.getName(), feet.toShortString()));
+            }
+            case REPOSITION_ORIGIN -> {
+                repositionAttempts++;
+                repositionGoal = bestRepos;
+                escapePhase = EscapePhase.REPOSITION_ORIGIN;
+                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_PLAN_REPOS", 0L,
+                    String.format("score=%.2f dest=%s", bestScore, bestRepos.toShortString()));
+            }
+            case WATER_QUENCH_BREACH -> {
+                escapePhase = EscapePhase.WATER_QUENCH_BREACH;
+                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_PLAN_WATER_QUENCH", 0L, "pos=" + feet.toShortString());
+            }
+            case UTILITY_ESCAPE -> {
+                escapePhase = EscapePhase.UTILITY_ESCAPE;
+                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_PLAN_UTILITY", 0L, "pos=" + feet.toShortString());
+            }
+            case UNDERPASS_DOWN -> {
+                activeHeading = bestUnderDir;
+                pipelineOrigin = feet.immutable();
+                pipelineStepIndex = 1;
+                underpassSteps = 0;
+                escapePhase = EscapePhase.UNDERPASS_DOWN;
+                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_PLAN_UNDERPASS", 0L,
+                    "dir=" + bestUnderDir.getName() + " pos=" + feet.toShortString());
+            }
+            default -> escalateToExhausted(level, bot, reason);
+        }
+    }
+
+    private void transitionToVerticalDigPillarOrPipeline(ServerLevel level, AgentPlayer bot) {
+        selectBestEscapeAction(level, bot, null, "replan_after_reposition");
     }
 
     private void tickVerticalDigPillar(
@@ -824,12 +994,12 @@ public final class SubterraneanNavigator {
                 startLocalQuarryIfNeeded(EscapePhase.VERTICAL_DIG_PILLAR);
                 return;
             }
-            switchToStairUpPipeline(level, bot);
+            selectBestEscapeAction(level, bot, EscapePhase.VERTICAL_DIG_PILLAR, "chimney_low_blocks");
             return;
         }
 
         if (++phaseTicks > 120) {
-            switchToStairUpPipeline(level, bot);
+            selectBestEscapeAction(level, bot, EscapePhase.VERTICAL_DIG_PILLAR, "chimney_timeout");
             return;
         }
 
@@ -1053,66 +1223,8 @@ public final class SubterraneanNavigator {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Stage 3-5: All-Around-Lava Escalation Hub (Reposition -> Quench -> Utility -> Underpass -> Distress)
-    // -------------------------------------------------------------------------
     private void advanceAfterBlockedPipeline(ServerLevel level, AgentPlayer bot, String reason) {
-        phaseTicks = 0;
-        pipelineOrigin = bot.blockPosition().immutable();
-        pipelineStepIndex = 1;
-
-        Direction next = pickBestPipelineDirection(level, bot, pipelineOrigin, false);
-        if (next != null) {
-            activeHeading = next;
-            return;
-        }
-
-        if (repositionAttempts < 2) {
-            BlockPos alt = findAlternativeCaveOrigin(level, bot);
-            if (alt != null) {
-                repositionAttempts++;
-                repositionGoal = alt;
-                escapePhase = EscapePhase.REPOSITION_ORIGIN;
-                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_ESCALATE_L0_REPOS", 0L,
-                    "attempt=" + repositionAttempts + " dest=" + alt.toShortString());
-                return;
-            }
-        }
-
-        if (!triedWaterQuench && !level.dimensionType().ultraWarm()
-            && HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.WATER_BUCKET)) >= 0) {
-            triedWaterQuench = true;
-            escapePhase = EscapePhase.WATER_QUENCH_BREACH;
-            AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_ESCALATE_L1_WATER_QUENCH", 0L,
-                "pos=" + bot.blockPosition().toShortString());
-            return;
-        }
-
-        if (!triedUtilityEscape) {
-            triedUtilityEscape = true;
-            escapePhase = EscapePhase.UTILITY_ESCAPE;
-            AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_ESCALATE_L2_UTILITY", 0L,
-                "pos=" + bot.blockPosition().toShortString());
-            return;
-        }
-
-        if (!triedUnderpass && bot.blockPosition().getY() > -48) {
-            triedUnderpass = true;
-            blockedHeadings.clear();
-            Direction underDir = pickBestPipelineDirection(level, bot, bot.blockPosition(), true);
-            if (underDir != null) {
-                activeHeading = underDir;
-                pipelineOrigin = bot.blockPosition().immutable();
-                pipelineStepIndex = 1;
-                underpassSteps = 0;
-                escapePhase = EscapePhase.UNDERPASS_DOWN;
-                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_ESCALATE_L3_UNDERPASS", 0L,
-                    "dir=" + underDir.getName() + " pos=" + bot.blockPosition().toShortString());
-                return;
-            }
-        }
-
-        escalateToExhausted(level, bot, reason);
+        selectBestEscapeAction(level, bot, escapePhase, reason);
     }
 
     private void tickRepositionOrigin(
@@ -1122,8 +1234,8 @@ public final class SubterraneanNavigator {
             || bot.position().distanceTo(Vec3.atBottomCenterOf(repositionGoal)) <= 1.6) {
             repositionGoal = null;
             blockedHeadings.clear();
-            triedVerticalChimney = false; // Allow trying vertical chimney at the new cave location!
-            transitionToVerticalDigPillarOrPipeline(level, bot);
+            actionFailureCounts.put(EscapePhase.VERTICAL_DIG_PILLAR, 0);
+            selectBestEscapeAction(level, bot, null, "repositioned_replan");
             return;
         }
         moveExec.tickNavigate(bot, repositionGoal, 1.4, false, true, false, 0.85, true, fallMit, arbiter);
@@ -1133,7 +1245,7 @@ public final class SubterraneanNavigator {
         BlockPos feet = bot.blockPosition();
         int wbSlot = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.WATER_BUCKET));
         if (wbSlot < 0 || !isWildernessEditable(level, bot, feet)) {
-            advanceAfterBlockedPipeline(level, bot, "no_water_for_quench");
+            selectBestEscapeAction(level, bot, EscapePhase.WATER_QUENCH_BREACH, "no_water_for_quench");
             return;
         }
         if (waterQuenchPlacedPos == null && level.getBlockState(feet).canBeReplaced()) {
@@ -1145,32 +1257,31 @@ public final class SubterraneanNavigator {
             waterQuenchPlacedPos = feet.immutable();
             waterQuenchTicks = 35;
             blockedHeadings.clear();
-            switchToStairUpPipeline(level, bot);
+            selectBestEscapeAction(level, bot, null, "post_quench_replan");
             return;
         }
-        advanceAfterBlockedPipeline(level, bot, "quench_spot_blocked");
+        selectBestEscapeAction(level, bot, EscapePhase.WATER_QUENCH_BREACH, "quench_spot_blocked");
     }
 
-    private void tickUtilityEscape(ServerLevel level, AgentPlayer bot) {
+    private void tickUtilityEscape(ServerLevel level, AgentPlayer bot, GazeController gaze, ChannelArbiter arbiter) {
         int pearlSlot = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.ENDER_PEARL));
         if (pearlSlot >= 0 && !bot.getCooldowns().isOnCooldown(bot.getInventory().getItem(pearlSlot))) {
             BlockPos ledge = findVisibleEscapePearlLedge(level, bot);
             if (ledge != null) {
-                int hot = HomesteadManager.promoteToHotbar(bot.getInventory(), pearlSlot);
-                bot.getInventory().selected = hot;
-                Vec3 to = Vec3.atCenterOf(ledge).subtract(bot.getEyePosition());
-                double horiz = Math.max(0.5, Math.hypot(to.x, to.z));
-                float yaw = (float) (Mth.atan2(to.z, to.x) * (180.0 / Math.PI)) - 90.0f;
-                float pitch = (float) Mth.clamp(-Math.toDegrees(Math.atan2(to.y + horiz * 0.16, horiz)), -75.0, 45.0);
-                bot.setYRot(yaw);
-                bot.setYHeadRot(yaw);
-                bot.setXRot(pitch);
-                bot.gameMode.useItem(bot, level, bot.getInventory().getItem(hot), InteractionHand.MAIN_HAND);
-                bot.swing(InteractionHand.MAIN_HAND, true);
-                AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_L2_ENDER_PEARL", 0L, "ledge=" + ledge.toShortString());
-                blockedHeadings.clear();
-                escapePhase = EscapePhase.GREEDY_CAVE_CLIMB;
-                greedyClimbTarget = null;
+                Vec3 aim = Vec3.atCenterOf(ledge).add(0.0, 0.4, 0.0);
+                arbiter.submit(ChannelArbiter.Channel.LOOK, 78, 1, "escape_pearl_look",
+                    () -> gaze.trackPoint(bot, aim, 1.25f, false));
+                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 78, 1, "escape_pearl_throw", true, () -> {
+                    if (!GazeController.isLookAligned(bot, aim, 24.0f)) return;
+                    int hot = HomesteadManager.promoteToHotbar(bot.getInventory(), pearlSlot);
+                    bot.getInventory().selected = hot;
+                    bot.gameMode.useItem(bot, level, bot.getInventory().getItem(hot), InteractionHand.MAIN_HAND);
+                    bot.swing(InteractionHand.MAIN_HAND, true);
+                    AgentTelemetryProbe.record("AUTONOMY", "ESCAPE_L2_ENDER_PEARL", 0L, "ledge=" + ledge.toShortString());
+                    blockedHeadings.clear();
+                    actionFailureCounts.clear();
+                    selectBestEscapeAction(level, bot, null, "post_pearl_replan");
+                });
                 return;
             }
         }
@@ -1184,7 +1295,7 @@ public final class SubterraneanNavigator {
                 if (++phaseTicks < 36) return;
             }
         }
-        advanceAfterBlockedPipeline(level, bot, "utility_unavailable");
+        selectBestEscapeAction(level, bot, EscapePhase.UTILITY_ESCAPE, "utility_unavailable");
     }
 
     private void tickUnderpassDown(
@@ -1235,8 +1346,8 @@ public final class SubterraneanNavigator {
     ) {
         if (underpassSteps >= 6) {
             blockedHeadings.clear();
-            triedVerticalChimney = false;
-            transitionToVerticalDigPillarOrPipeline(level, bot);
+            actionFailureCounts.put(EscapePhase.VERTICAL_DIG_PILLAR, 0);
+            selectBestEscapeAction(level, bot, null, "underpass_complete_replan");
             return;
         }
         if (++phaseTicks > 120 || pipelineOrigin == null) {
@@ -1282,8 +1393,8 @@ public final class SubterraneanNavigator {
             "pos=" + p.toShortString() + " reason=" + reason);
         if (!distressSentThisEpisode) {
             distressSentThisEpisode = true;
-            String detail = "我被困在地下 (" + p.getX() + ", " + p.getY() + ", " + p.getZ()
-                + ") 出不去了（顺着洞爬高、直上挖垫、多方向斜挖与绕行都受阻：" + reason + "），附近很可能有岩浆或被彻底封住了，急需拉一把！";
+            String detail = "地下脱困所有可行路径均受阻，当前坐标 (" + p.getX() + ", " + p.getY() + ", " + p.getZ()
+                + ")，原因=" + reason + "，已暂停原地等待脱困条件改善";
             BridgeServer.emitActionEvent(bot, "trapped_distress", detail);
         }
     }

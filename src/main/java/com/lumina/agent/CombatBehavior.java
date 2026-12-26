@@ -557,22 +557,24 @@ public final class CombatBehavior {
 
         TacticalBlackboard.EntityBelief targetBelief = tbb.getBelief(target.getUUID());
 
-        // Building-Area Etiquette + Generalized Pillar Check:
-        // Only pillar against low-vertical-mobility brutes when in wilderness (Phi < 0.40) AND physically feasible on current surface!
+        // Building-Area Etiquette + Physics-Derived Pillar Height Check:
+        // Only pillar against low-vertical-mobility brutes when in wilderness (Phi < 0.40) AND physically feasible!
         boolean favorsPillar = targetBelief != null && targetBelief.profile.favorsVerticalEscape();
+        int neededClearance = targetBelief != null ? targetBelief.profile.recommendedVerticalClearanceBlocks(target) : 3;
+        double safeElevationDelta = Math.max(2.0, neededClearance - 0.8);
         double arenaPhi = ctrl.getWorldView().sampleAnthropicPotential(level, bot.blockPosition());
         if (bb.autoIronGolemPillar && favorsPillar && arenaPhi < 0.40
             && !bot.isInWater() && bot.onGround()
-            && (bot.getY() - target.getY()) < 2.2
+            && (bot.getY() - target.getY()) < safeElevationDelta
             && bot.distanceTo(target) < 6.0
             && MovementPhysics.selectBestPillarOption(level, bot, bot.blockPosition(), bot.getY(), 0.90) != null) {
             tc.stopBlocking(bot);
-            ctrl.setPillarUp(3, null, "tactic_vertical_escape_pillar");
+            ctrl.setPillarUp(neededClearance, null, "tactic_vertical_escape_pillar");
             return;
         }
 
         double reachDist = ctrl.distanceToHitbox(target);
-        boolean safelyElevated = (bot.getY() - target.getY()) >= 2.2;
+        boolean safelyElevated = (bot.getY() - target.getY()) >= safeElevationDelta;
 
         // 1. Fair delayed opponent intent classifier
         tc.updateOpponentIntent(bot, target, tbb);

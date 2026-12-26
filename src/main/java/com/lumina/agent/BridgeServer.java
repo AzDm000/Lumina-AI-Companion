@@ -993,8 +993,9 @@ public final class BridgeServer {
                 if (len > 0.2 && len < 16.0 && look.dot(toBot.scale(1.0 / len)) > 0.88) {
                     eo.addProperty("lookingAtMe", true);
                 }
-                if (le instanceof Creeper creeper && creeper.getSwellDir() > 0) {
-                    eo.addProperty("creeperSwelling", true);
+                TacticalBlackboard.EntityBelief tb = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
+                if (tb != null && tb.profile.isImminentExplosion(le)) {
+                    eo.addProperty("imminentExplosion", true);
                 }
             }
             if (e instanceof AbstractBoat || e instanceof AbstractMinecart || e instanceof AbstractHorse) {

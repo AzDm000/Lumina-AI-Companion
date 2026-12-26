@@ -3,10 +3,13 @@ package com.lumina.agent;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.BowItem;
 import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.FishingRodItem;
@@ -15,6 +18,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.ShearsItem;
 import net.minecraft.world.item.SwordItem;
+import net.minecraft.world.item.component.ItemAttributeModifiers;
 import net.minecraft.world.item.crafting.CraftingInput;
 import net.minecraft.world.item.crafting.CraftingRecipe;
 import net.minecraft.world.item.crafting.Ingredient;
@@ -421,20 +425,19 @@ public final class TechTreePlanner {
 
     private static PlanStep classifyRawGatherLeaf(Item target, int needed) {
         ItemStack probe = new ItemStack(target);
-        String id = BuiltInRegistries.ITEM.getKey(target).getPath();
-        if (probe.is(ItemTags.LOGS) || id.endsWith("_log") || id.endsWith("_wood")) {
+        if (probe.is(ItemTags.LOGS)) {
             return new PlanStep(StepKind.GATHER_WOOD, null, null, target, needed, null, 2.2);
         }
-        if (target == Items.COBBLESTONE || target == Items.COBBLED_DEEPSLATE || id.contains("stone_tool")) {
+        if (probe.is(ItemTags.STONE_TOOL_MATERIALS) || target == Items.COBBLESTONE || target == Items.COBBLED_DEEPSLATE) {
             return new PlanStep(StepKind.EXPLORE_CAVE_MINE, null, null, target, needed, MineResource.COBBLESTONE, 2.6);
         }
-        if (target == Items.COAL) {
+        if (probe.is(ItemTags.COALS) && target == Items.COAL) {
             return new PlanStep(StepKind.EXPLORE_CAVE_MINE, null, null, target, needed, MineResource.COAL, 3.8);
         }
-        if (target == Items.RAW_IRON || id.contains("iron_ore")) {
+        if (target == Items.RAW_IRON || (target instanceof BlockItem bi && bi.getBlock().defaultBlockState().is(BlockTags.IRON_ORES))) {
             return new PlanStep(StepKind.EXPLORE_CAVE_MINE, null, null, target, needed, MineResource.IRON, 4.6);
         }
-        if (target == Items.SAND || target == Items.RED_SAND) {
+        if (probe.is(ItemTags.SAND)) {
             return new PlanStep(StepKind.EXPLORE_CAVE_MINE, null, null, target, needed, MineResource.SAND, 3.2);
         }
         if (target == Items.GRAVEL) {
@@ -521,31 +524,50 @@ public final class TechTreePlanner {
         return null;
     }
 
+    /**
+     * Data-driven recipe head-material verification: introspects the indexed RecipeManager rules
+     * for {@code toolItem} and verifies non-stick primary ingredients (including direct smeltable precursors
+     * and logs->planks equivalents) exist in carried + L3 stock — zero string-prefix matching!
+     */
     private static boolean hasHeadMaterialForTool(Inventory inv, HomesteadManager hm, Item toolItem) {
-        String id = BuiltInRegistries.ITEM.getKey(toolItem).getPath();
-        int headNeed = id.endsWith("_shovel") ? 1 : (id.endsWith("_sword") || id.endsWith("_hoe") ? 2 : 3);
-        if (id.startsWith("diamond_")) {
-            return countCarried(inv, Items.DIAMOND) + hm.getBelievedItemCount(Items.DIAMOND) >= headNeed;
+        List<CraftRule> rules = CRAFT_BY_OUTPUT.getOrDefault(toolItem, List.of());
+        if (rules.isEmpty()) return false;
+        for (CraftRule rule : rules) {
+            boolean allHeadSlotsSatisfied = true;
+            for (IngredientSlot slot : rule.ingredients()) {
+                boolean isStickOnly = slot.acceptedItems().size() == 1 && slot.acceptedItems().get(0) == Items.STICK;
+                if (isStickOnly) continue;
+
+                int avail = countMatchingIngredient(inv, slot.ingredient());
+                for (Item acc : slot.acceptedItems()) {
+                    avail += hm.getBelievedItemCount(acc);
+                    // Account for direct smeltable precursors (e.g., raw_iron / iron_ore -> iron_ingot)
+                    for (SmeltRule sr : SMELT_BY_OUTPUT.getOrDefault(acc, List.of())) {
+                        avail += countMatchingIngredient(inv, sr.inputIngredient());
+                        for (Item rawIn : sr.acceptedInputs()) {
+                            avail += hm.getBelievedItemCount(rawIn);
+                        }
+                    }
+                }
+                // Account for carried logs convertible 1->4 into planks for wooden tools
+                boolean acceptsPlanks = slot.acceptedItems().stream().anyMatch(it -> new ItemStack(it).is(ItemTags.PLANKS));
+                if (acceptsPlanks) {
+                    avail += countCarriedTag(inv, ItemTags.LOGS) * 4;
+                    int sticks = countCarried(inv, Items.STICK);
+                    if (avail < slot.count() + (sticks >= 2 ? 0 : 2)) {
+                        allHeadSlotsSatisfied = false;
+                        break;
+                    }
+                    continue;
+                }
+                if (avail < slot.count()) {
+                    allHeadSlotsSatisfied = false;
+                    break;
+                }
+            }
+            if (allHeadSlotsSatisfied) return true;
         }
-        if (id.startsWith("iron_")) {
-            int ironAvail = countCarried(inv, Items.IRON_INGOT) + countCarried(inv, Items.RAW_IRON)
-                + countCarried(inv, Items.IRON_ORE) + countCarried(inv, Items.DEEPSLATE_IRON_ORE)
-                + hm.getBelievedItemCount(Items.IRON_INGOT) + hm.getBelievedItemCount(Items.RAW_IRON);
-            return ironAvail >= headNeed;
-        }
-        if (id.startsWith("stone_")) {
-            int stoneAvail = countCarried(inv, Items.COBBLESTONE) + countCarried(inv, Items.COBBLED_DEEPSLATE)
-                + countCarried(inv, Items.BLACKSTONE)
-                + hm.getBelievedItemCount(Items.COBBLESTONE) + hm.getBelievedItemCount(Items.COBBLED_DEEPSLATE);
-            return stoneAvail >= headNeed;
-        }
-        if (id.startsWith("wooden_")) {
-            int woodEquiv = countCarriedTag(inv, ItemTags.PLANKS) + countCarriedTag(inv, ItemTags.LOGS) * 4;
-            int sticks = countCarried(inv, Items.STICK);
-            int needPlanks = headNeed + (sticks >= 2 ? 0 : 2);
-            return woodEquiv >= needPlanks;
-        }
-        return true;
+        return false;
     }
 
     public static boolean executeCraftRule(ServerLevel level, AgentPlayer bot, CraftRule rule) {
@@ -685,16 +707,41 @@ public final class TechTreePlanner {
         }
     }
 
+    /**
+     * Data-driven armor tier estimator in [0..6] derived from DataComponents.ATTRIBUTE_MODIFIERS
+     * (ARMOR + ARMOR_TOUGHNESS + KNOCKBACK_RESISTANCE) and maxDamage — zero item-ID string prefixes!
+     */
     public static int armorTierScore(ItemStack stack) {
         if (stack.isEmpty()) return 0;
-        String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
-        if (id.startsWith("netherite_")) return 6;
-        if (id.startsWith("diamond_")) return 5;
-        if (id.startsWith("iron_") || id.equals("turtle_helmet")) return 4;
-        if (id.startsWith("chainmail_")) return 3;
-        if (id.startsWith("golden_")) return 2;
-        if (id.startsWith("leather_")) return 1;
-        return 0;
+        Equippable eq = stack.get(DataComponents.EQUIPPABLE);
+        if (eq == null) return 0;
+        EquipmentSlot slot = eq.slot();
+        if (slot != EquipmentSlot.HEAD && slot != EquipmentSlot.CHEST
+            && slot != EquipmentSlot.LEGS && slot != EquipmentSlot.FEET) {
+            return 0;
+        }
+        ItemAttributeModifiers mods = stack.get(DataComponents.ATTRIBUTE_MODIFIERS);
+        double armor = 0.0, toughness = 0.0, kbRes = 0.0;
+        if (mods != null) {
+            for (var entry : mods.modifiers()) {
+                if (entry.attribute().equals(Attributes.ARMOR)) armor += entry.modifier().amount();
+                else if (entry.attribute().equals(Attributes.ARMOR_TOUGHNESS)) toughness += entry.modifier().amount();
+                else if (entry.attribute().equals(Attributes.KNOCKBACK_RESISTANCE)) kbRes += entry.modifier().amount();
+            }
+        }
+        int maxDmg = stack.getMaxDamage();
+        if (kbRes > 0.0 || toughness >= 2.5 || maxDmg >= 400 && toughness > 0.0) return 6; // Netherite-class
+        if (toughness >= 1.5 || maxDmg >= 350) return 5;                                 // Diamond-class
+        // Normalize slot-specific defense (chestplate=8, legs=6, head/feet=3) into effective protection ratio
+        double slotMaxIron = switch (slot) {
+            case CHEST -> 6.0;
+            case LEGS -> 5.0;
+            default -> 2.0;
+        };
+        if (armor >= slotMaxIron && maxDmg >= 160) return 4; // Iron / Turtle-class
+        if (armor >= slotMaxIron - 1.0 && maxDmg >= 140) return 3; // Chainmail-class
+        if (armor >= 1.0 && maxDmg >= 70) return 2;          // Gold-class
+        return armor > 0.0 ? 1 : 0;                          // Leather-class
     }
 
     public static boolean hasCraftingTableAvailableOrCarried(ServerLevel level, AgentPlayer bot) {

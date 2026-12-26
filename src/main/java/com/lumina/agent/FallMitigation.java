@@ -9,6 +9,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.vehicle.AbstractBoat;
 import net.minecraft.world.item.BoatItem;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.GameType;
@@ -80,69 +81,67 @@ public final class FallMitigation {
         // Check if water at landingAirPos would destroy redstone, carpets, torches, or crops within 2 blocks!
         boolean waterWouldGriefFragile = MovementPhysics.hasWaterFragileNearby(level, landingAirPos, 2);
 
-        // 1. If water is completely clean & legal, prefer Water Bucket first in Overworld/End
-        if (!ultraWarm && canPlaceAtLanding && canBucketClaim && !waterWouldGriefFragile) {
-            int slot = findHotbarItem(inv, Items.WATER_BUCKET);
-            if (slot >= 0) {
-                return new Plan(Strategy.WATER_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY, slot);
-            }
-        }
+        // Unified Cost-Risk Evaluation across ALL viable hotbar fall-mitigation affordances (zero rigid priority cascade!):
+        // Each candidate computes totalCost = expectedDamage * 25.0 + griefPenalty + executionRiskCost.
+        Plan best = new Plan(Strategy.NONE, naturalDmg, Double.POSITIVE_INFINITY, -1);
+        double bestTotalCost = Double.POSITIVE_INFINITY;
 
-        // 2. Powder Snow Bucket (zero water flood, works in Nether & redstone rooms!)
-        if (canPlaceAtLanding && canBucketClaim) {
-            int slot = findHotbarItem(inv, Items.POWDER_SNOW_BUCKET);
-            if (slot >= 0) {
-                return new Plan(Strategy.POWDER_SNOW_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY + 2.0, slot);
-            }
-        }
+        for (int slot = 0; slot < 9; slot++) {
+            ItemStack st = inv.getItem(slot);
+            if (st.isEmpty()) continue;
 
-        // 3. Slime Block or Cobweb (zero water flood, safe around redstone/carpets!)
-        if (canPlaceAtLanding) {
-            int slime = findHotbarItem(inv, Items.SLIME_BLOCK);
-            if (slime >= 0) {
-                return new Plan(Strategy.SOFT_BLOCK_CLUTCH, 0.0, MovementPhysics.MLG_RISK_PENALTY + 3.0, slime);
-            }
-            int cobweb = findHotbarItem(inv, Items.COBWEB);
-            if (cobweb >= 0) {
-                return new Plan(Strategy.SOFT_BLOCK_CLUTCH, 0.0, MovementPhysics.MLG_RISK_PENALTY + 6.0, cobweb);
-            }
-        }
+            Plan cand = null;
+            double griefPenalty = 0.0;
 
-        // 4. Boat Clutch (zero block mutation, safe inside claims where boat is allowed & redstone rooms!)
-        if (hasBoatLandingClearance(level, landingAirPos)) {
-            int boatSlot = findHotbarBoat(inv);
-            if (boatSlot >= 0) {
-                return new Plan(Strategy.BOAT_CLUTCH, 0.0, MovementPhysics.MLG_RISK_PENALTY + 4.5, boatSlot);
+            if (!ultraWarm && st.is(Items.WATER_BUCKET) && canPlaceAtLanding && canBucketClaim) {
+                if (!waterWouldGriefFragile) {
+                    cand = new Plan(Strategy.WATER_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY, slot);
+                } else if (naturalDmg >= bot.getHealth() - 1.0f) {
+                    griefPenalty = 90.0;
+                    cand = new Plan(Strategy.WATER_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY + griefPenalty, slot);
+                }
+            } else if (st.is(Items.POWDER_SNOW_BUCKET) && canPlaceAtLanding && canBucketClaim) {
+                cand = new Plan(Strategy.POWDER_SNOW_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY + 2.0, slot);
+            } else if (st.getItem() instanceof BoatItem && hasBoatLandingClearance(level, landingAirPos)) {
+                cand = new Plan(Strategy.BOAT_CLUTCH, 0.0, MovementPhysics.MLG_RISK_PENALTY + 4.5, slot);
+            } else if (st.is(Items.WIND_CHARGE) && !bot.getCooldowns().isOnCooldown(st)) {
+                cand = new Plan(Strategy.WIND_CHARGE, 0.0, MovementPhysics.MLG_RISK_PENALTY + 6.5, slot);
+            } else if (canPlaceAtLanding && st.getItem() instanceof net.minecraft.world.item.BlockItem bi) {
+                double dmgMult = estimateBlockFallDamageMultiplier(bi.getBlock());
+                if (dmgMult < 0.99) {
+                    double residual = naturalDmg * dmgMult;
+                    if (residual <= Math.max(maxAcceptableDamage, bot.getHealth() * 0.25)) {
+                        double extraCost = MovementPhysics.MLG_RISK_PENALTY + (dmgMult <= 0.01 ? 3.0 : 4.5) + residual * 2.0;
+                        cand = new Plan(Strategy.SOFT_BLOCK_CLUTCH, residual, extraCost, slot);
+                    }
+                }
             }
-        }
 
-        // 5. Wind Charge (zero block placement, works even inside strict no-build claims!)
-        int windSlot = findHotbarItem(inv, Items.WIND_CHARGE);
-        if (windSlot >= 0 && !bot.getCooldowns().isOnCooldown(inv.getItem(windSlot))) {
-            return new Plan(Strategy.WIND_CHARGE, 0.0, MovementPhysics.MLG_RISK_PENALTY + 6.5, windSlot);
-        }
-
-        // 6. Hay Bale (80% reduction)
-        if (canPlaceAtLanding) {
-            int hay = findHotbarItem(inv, Items.HAY_BLOCK);
-            if (hay >= 0) {
-                double residualDmg = naturalDmg * 0.20;
-                if (residualDmg <= Math.max(maxAcceptableDamage, bot.getHealth() * 0.25)) {
-                    return new Plan(Strategy.SOFT_BLOCK_CLUTCH, residualDmg,
-                        MovementPhysics.MLG_RISK_PENALTY + 4.0 + residualDmg * 2.0, hay);
+            if (cand != null) {
+                double totalCost = cand.expectedDamage() * 25.0 + cand.extraTickCost();
+                if (totalCost < bestTotalCost) {
+                    bestTotalCost = totalCost;
+                    best = cand;
                 }
             }
         }
+        return best;
+    }
 
-        // 7. Emergency life-saving fallback: only allow water near fragile fixtures if fall is LETHAL and no other tool exists!
-        if (!ultraWarm && canPlaceAtLanding && canBucketClaim && waterWouldGriefFragile && naturalDmg >= bot.getHealth() - 1.0f) {
-            int slot = findHotbarItem(inv, Items.WATER_BUCKET);
-            if (slot >= 0) {
-                return new Plan(Strategy.WATER_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY + 90.0, slot);
-            }
+    /** Derives fall-damage multiplier polymorphically from block physical behavior (Slime/Cobweb/Hay/Honey/Bed). */
+    private static double estimateBlockFallDamageMultiplier(net.minecraft.world.level.block.Block block) {
+        if (block instanceof net.minecraft.world.level.block.SlimeBlock
+            || block instanceof net.minecraft.world.level.block.WebBlock) {
+            return 0.0;
         }
-
-        return new Plan(Strategy.NONE, naturalDmg, Double.POSITIVE_INFINITY, -1);
+        if (block instanceof net.minecraft.world.level.block.HayBlock
+            || block instanceof net.minecraft.world.level.block.HoneyBlock) {
+            return 0.20;
+        }
+        if (block instanceof net.minecraft.world.level.block.BedBlock) {
+            return 0.50;
+        }
+        return 1.0;
     }
 
     public static boolean hasBoatLandingClearance(ServerLevel level, BlockPos landingAirPos) {

@@ -95,19 +95,18 @@ public interface Affordance {
             boolean ench = stack.is(Items.ENCHANTED_GOLDEN_APPLE);
             return new SimpleAffordance(ench ? "enchanted_golden_apple" : "golden_apple", Category.HEAL, 0.0, 10.0, 64.0, 1.6, 0.0, 0.0, 0.0, ench ? 1.0 : 0.80, 0.0, 0.0, UsePolicy.AIM_SELF_FEET);
         }
-        if (stack.is(Items.SPLASH_POTION)) {
-            PotionContents pc = stack.get(DataComponents.POTION_CONTENTS);
-            if (pc != null) {
-                for (var eff : pc.getAllEffects()) {
-                    if (eff.getEffect().equals(MobEffects.HEAL) || eff.getEffect().equals(MobEffects.REGENERATION)) {
-                        return new SimpleAffordance("splash_heal", Category.HEAL, 0.0, 1.5, 4.0, 0.1, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, UsePolicy.AIM_SELF_FEET);
-                    }
-                    if (eff.getEffect().equals(MobEffects.MOVEMENT_SLOWDOWN) || eff.getEffect().equals(MobEffects.WEAKNESS) || eff.getEffect().equals(MobEffects.POISON)) {
-                        return new SimpleAffordance("splash_debuff", Category.CONTROL, 1.5, 4.5, 9.0, 0.1, 0.2, 0.0, 0.0, 0.0, 0.80, 0.35, UsePolicy.AIM_TARGET_BALLISTIC);
-                    }
-                    if (eff.getEffect().equals(MobEffects.HARM)) {
-                        return new SimpleAffordance("splash_harm", Category.RANGED, 1.5, 4.5, 9.0, 0.1, 0.8, 0.0, 0.0, 0.0, 0.1, 0.70, UsePolicy.AIM_TARGET_BALLISTIC);
-                    }
+        PotionContents pc = stack.get(DataComponents.POTION_CONTENTS);
+        if (pc != null && stack.is(Items.SPLASH_POTION)) {
+            for (var eff : pc.getAllEffects()) {
+                var holder = eff.getEffect();
+                if (holder.equals(MobEffects.HEAL) || holder.equals(MobEffects.REGENERATION) || holder.equals(MobEffects.ABSORPTION)) {
+                    return new SimpleAffordance("splash_heal", Category.HEAL, 0.0, 1.5, 4.0, 0.1, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, UsePolicy.AIM_SELF_FEET);
+                }
+                if (holder.equals(MobEffects.HARM)) {
+                    return new SimpleAffordance("splash_harm", Category.RANGED, 1.5, 4.5, 9.0, 0.1, 0.8, 0.0, 0.0, 0.0, 0.1, 0.70, UsePolicy.AIM_TARGET_BALLISTIC);
+                }
+                if (!holder.value().isBeneficial()) {
+                    return new SimpleAffordance("splash_debuff", Category.CONTROL, 1.5, 4.5, 9.0, 0.1, 0.2, 0.0, 0.0, 0.0, 0.80, 0.35, UsePolicy.AIM_TARGET_BALLISTIC);
                 }
             }
         }
