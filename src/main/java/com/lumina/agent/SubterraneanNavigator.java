@@ -459,7 +459,7 @@ public final class SubterraneanNavigator {
                 return false;
             }
             if (bot.getBoundingBox().intersects(new AABB(curSupport))) {
-                steerSmoothlyToward(bot, gaze, Vec3.atBottomCenterOf(prevFoot), arbiter, "stair_down_back");
+                steerSmoothlyToward(bot, gaze, Vec3.atBottomCenterOf(prevFoot), arbiter, "stair_down_back", true);
                 return true;
             }
             if (!placeCheapSolidBlockSafe(level, bot, curSupport)) {
@@ -468,7 +468,7 @@ public final class SubterraneanNavigator {
             }
         }
 
-        // 3. Step cleanly onto curFoot
+        // 3. Step cleanly onto curFoot (DO NOT hold Shift sneak! curSupport is verified solid & safe, and Shift blocks 1-block descent!)
         if (bot.position().distanceTo(Vec3.atBottomCenterOf(curFoot)) <= 0.65 && bot.blockPosition().getY() <= curFoot.getY()) {
             pipelineStepIndex++;
             stepsTaken++;
@@ -476,7 +476,7 @@ public final class SubterraneanNavigator {
             realProgressMadeSincePoll = true;
             consecutiveStairResetsSameSpot = 0;
         } else {
-            steerSmoothlyToward(bot, gaze, Vec3.atBottomCenterOf(curFoot), arbiter, "stair_down_step");
+            steerSmoothlyToward(bot, gaze, Vec3.atBottomCenterOf(curFoot), arbiter, "stair_down_step", false);
         }
         return true;
     }
@@ -1424,9 +1424,15 @@ public final class SubterraneanNavigator {
     private static void steerSmoothlyToward(
         AgentPlayer bot, GazeController gaze, Vec3 target, ChannelArbiter arbiter, String owner
     ) {
+        steerSmoothlyToward(bot, gaze, target, arbiter, owner, false);
+    }
+
+    private static void steerSmoothlyToward(
+        AgentPlayer bot, GazeController gaze, Vec3 target, ChannelArbiter arbiter, String owner, boolean sneak
+    ) {
         Vec3 delta = target.subtract(bot.position());
         arbiter.submit(ChannelArbiter.Channel.MOVE, 68, 0, owner,
-            () -> MovementExecutor.projectWorldMoveToInputs(bot, delta, false, true));
+            () -> MovementExecutor.projectWorldMoveToInputs(bot, delta, false, sneak));
         arbiter.submit(ChannelArbiter.Channel.LOOK, 52, 0, owner + "_look",
             () -> gaze.trackPoint(bot, target.add(0, 0.4, 0), 0.7f, false));
     }

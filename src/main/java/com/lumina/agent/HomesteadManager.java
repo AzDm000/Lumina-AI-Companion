@@ -172,6 +172,13 @@ public final class HomesteadManager {
     private static PersistentData DATA = new PersistentData();
     private static long lastIntegrityWarnMs = 0L;
     private static int actionCooldownTicks = 0;
+    private static boolean lastBuildStepMadeRealProgress = false;
+
+    public static synchronized boolean consumeBuildStepProgress() {
+        boolean v = lastBuildStepMadeRealProgress;
+        lastBuildStepMadeRealProgress = false;
+        return v;
+    }
 
     private HomesteadManager() {}
 
@@ -267,6 +274,50 @@ public final class HomesteadManager {
     @Nullable
     public static synchronized BlockPos getOwnedCampfirePos() {
         return (hasHomestead() && DATA.activeSite.campfirePos != null) ? DATA.activeSite.campfirePos.toPos() : null;
+    }
+
+    @Nullable
+    public static synchronized BlockPos getOwnedDoorPos() {
+        return (hasHomestead() && DATA.activeSite.doorPos != null) ? DATA.activeSite.doorPos.toPos() : null;
+    }
+
+    /** Counts missing perimeter wall (dy=0..2), roof (dy=3), and floor (dy=-1) blocks of the active homestead. */
+    public static synchronized int countMissingEnclosureBlocks(ServerLevel level) {
+        if (!hasHomestead()) return 0;
+        SiteSnapshot site = DATA.activeSite;
+        if (!site.dimension.equals(level.dimension().location().toString())) return 0;
+        BlockPos center = site.anchorPos();
+        Direction out = site.outwardDir();
+        int missing = 0;
+        // Floor
+        for (int u = -2; u <= 2; u++) {
+            for (int v = -2; v <= 2; v++) {
+                BlockPos fp = localToWorld(center, out, u, -1, v);
+                BlockState st = level.getBlockState(fp);
+                if (st.isAir() || st.canBeReplaced() || !st.isFaceSturdy(level, fp, Direction.UP)) missing++;
+            }
+        }
+        // Perimeter walls dy=0..2 (excluding doorway and 3 window cutouts)
+        for (int dy = 0; dy <= 2; dy++) {
+            for (int u = -2; u <= 2; u++) {
+                for (int v = -2; v <= 2; v++) {
+                    if (Math.abs(u) < 2 && Math.abs(v) < 2) continue;
+                    if (u == 0 && v == -2 && dy <= 1) continue;
+                    boolean isWindow = dy == 1 && ((Math.abs(u) == 2 && v == 0) || (u == 0 && v == 2));
+                    if (isWindow) continue;
+                    BlockState cur = level.getBlockState(localToWorld(center, out, u, dy, v));
+                    if (cur.isAir() || cur.canBeReplaced()) missing++;
+                }
+            }
+        }
+        // Roof dy=3
+        for (int u = -2; u <= 2; u++) {
+            for (int v = -2; v <= 2; v++) {
+                BlockState cur = level.getBlockState(localToWorld(center, out, u, 3, v));
+                if (cur.isAir() || cur.canBeReplaced()) missing++;
+            }
+        }
+        return missing;
     }
 
     public static synchronized boolean isOwnedContainerPos(BlockPos pos) {
@@ -1173,7 +1224,10 @@ public final class HomesteadManager {
             moveExec.tickNavigate(bot, localToWorld(center, out, 0, 0, -3), 2.2, false, false, false, 0.90, true, fallMit, arbiter);
             return true;
         }
-        if (actionCooldownTicks > 0) return true;
+        if (actionCooldownTicks > 0) {
+            lastBuildStepMadeRealProgress = true;
+            return true;
+        }
 
         // 0. Autonomous Site Clearing & Grading (chop obstructing wild trees/leaves and level natural mounds!)
         GazeController gaze = bot.getController().getGaze();
@@ -1198,6 +1252,7 @@ public final class HomesteadManager {
                         moveExec.tickNavigate(bot, clearPos, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
                     } else {
                         moveExec.tickProgressiveMineBlock(bot, level, gaze, clearPos, arbiter, "homestead_site_grade", true, true);
+                        lastBuildStepMadeRealProgress = true;
                     }
                     return true;
                 }
@@ -1713,17 +1768,35 @@ public final class HomesteadManager {
         AgentPlayer bot, BlockPos targetPos, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
         // Do not stand inside the block we're trying to place!
-        if (bot.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(targetPos))) {
-            for (Direction d : Direction.Plane.HORIZONTAL) {
-                BlockPos side = targetPos.relative(d);
-                if (Pathfinder.isStandable(bot.serverLevel(), side, false)) {
-                    moveExec.tickNavigate(bot, side, 0.7, false, false, false, 0.85, false, fallMit, arbiter);
-                    return false;
+        // Use tight 0.22m clearance & direct repulsion impulse so 0.7m nav tolerance NEVER deadlocks on 0.15m AABB overlap!
+        net.minecraft.world.phys.AABB blockBox = new net.minecraft.world.phys.AABB(targetPos).inflate(0.05);
+        if (bot.getBoundingBox().intersects(blockBox)) {
+            Vec3 away = bot.position().subtract(Vec3.atBottomCenterOf(targetPos));
+            double horiz = Math.hypot(away.x, away.z);
+            for (int distStep = 2; distStep >= 1; distStep--) {
+                for (Direction d : Direction.Plane.HORIZONTAL) {
+                    BlockPos side = targetPos.relative(d, distStep);
+                    if (Pathfinder.isStandable(bot.serverLevel(), side, false)
+                        && !new net.minecraft.world.phys.AABB(side).inflate(0.05).intersects(blockBox)) {
+                        Vec3 goal = Vec3.atBottomCenterOf(side);
+                        if (bot.position().distanceTo(goal) <= 1.6) {
+                            arbiter.submit(ChannelArbiter.Channel.MOVE, 66, 1, "homestead_step_aside",
+                                () -> MovementExecutor.projectWorldMoveToInputs(bot, goal.subtract(bot.position()), false, false));
+                        } else {
+                            moveExec.tickNavigate(bot, side, 0.22, false, false, false, 0.85, false, fallMit, arbiter);
+                        }
+                        return false;
+                    }
                 }
             }
+            if (horiz > 0.01) {
+                arbiter.submit(ChannelArbiter.Channel.MOVE, 66, 1, "homestead_step_aside",
+                    () -> MovementExecutor.projectWorldMoveToInputs(bot, away, false, false));
+            }
+            return false;
         }
         if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(targetPos)) > 4.1) {
-            moveExec.tickNavigate(bot, targetPos, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
+            moveExec.tickNavigate(bot, targetPos, 2.0, false, false, false, 0.88, true, fallMit, arbiter);
             return false;
         }
         return true;
@@ -1757,19 +1830,30 @@ public final class HomesteadManager {
             if (!(stack.getItem() instanceof BlockItem bi)) return;
             Block block = bi.getBlock();
 
-            // Prefer vanilla useItemOn against an adjacent solid support face!
+            // Prefer vanilla useItemOn against an adjacent solid support face (sneak-click if anchor is interactive!)
             boolean placed = false;
-            for (Direction d : Direction.values()) {
-                BlockPos anchor = pos.relative(d);
-                if (!level.getBlockState(anchor).getCollisionShape(level, anchor).isEmpty()) {
-                    Vec3 hitVec = Vec3.atCenterOf(anchor).add(Vec3.atLowerCornerOf(d.getOpposite().getUnitVec3i()).scale(0.5));
-                    BlockHitResult hit = new BlockHitResult(hitVec, d.getOpposite(), anchor, false);
-                    var res = bot.gameMode.useItemOn(bot, level, stack, InteractionHand.MAIN_HAND, hit);
-                    if (res.consumesAction() && !level.getBlockState(pos).isAir()) {
-                        placed = true;
-                        break;
+            boolean prevShift = bot.isShiftKeyDown();
+            try {
+                for (Direction d : Direction.values()) {
+                    BlockPos anchor = pos.relative(d);
+                    BlockState anchorState = level.getBlockState(anchor);
+                    if (!anchorState.getCollisionShape(level, anchor).isEmpty()) {
+                        boolean interactiveAnchor = anchorState.hasBlockEntity()
+                            || anchorState.getBlock() instanceof CraftingTableBlock
+                            || anchorState.getBlock() instanceof DoorBlock
+                            || anchorState.getBlock() instanceof BedBlock;
+                        bot.setShiftKeyDown(interactiveAnchor);
+                        Vec3 hitVec = Vec3.atCenterOf(anchor).add(Vec3.atLowerCornerOf(d.getOpposite().getUnitVec3i()).scale(0.5));
+                        BlockHitResult hit = new BlockHitResult(hitVec, d.getOpposite(), anchor, false);
+                        var res = bot.gameMode.useItemOn(bot, level, stack, InteractionHand.MAIN_HAND, hit);
+                        if (res.consumesAction() && !level.getBlockState(pos).isAir()) {
+                            placed = true;
+                            break;
+                        }
                     }
                 }
+            } finally {
+                bot.setShiftKeyDown(prevShift);
             }
             if (!placed && level.getBlockState(pos).canBeReplaced()) {
                 BlockState state = block instanceof TorchBlock && !(block instanceof WallTorchBlock)
@@ -1784,6 +1868,7 @@ public final class HomesteadManager {
                 bot.swing(InteractionHand.MAIN_HAND, true);
                 recordSitePlacement(site, pos, block, role);
                 actionCooldownTicks = 5;
+                lastBuildStepMadeRealProgress = true;
             }
         });
         return true;
@@ -1820,6 +1905,7 @@ public final class HomesteadManager {
         site.chestPos = new PosDto(pos);
         recordSitePlacement(site, pos, block, "FUNCTIONAL");
         actionCooldownTicks = 6;
+        lastBuildStepMadeRealProgress = true;
         AgentTelemetryProbe.record("HOMESTEAD", "PLACE_CONTAINER", 0L, "pos=" + pos.toShortString());
         return true;
     }
@@ -1846,6 +1932,7 @@ public final class HomesteadManager {
         bot.swing(InteractionHand.MAIN_HAND, true);
         recordSitePlacement(site, pos, block, "FUNCTIONAL");
         actionCooldownTicks = 6;
+        lastBuildStepMadeRealProgress = true;
         return true;
     }
 
@@ -1891,6 +1978,7 @@ public final class HomesteadManager {
         bot.setRespawnPosition(level.dimension(), headPos, facing.toYRot(), false, false);
         HomeGravityField.upsert(HomeGravityField.OVERWORLD_DIM, "homestead", site.anchorPos(), 28.0, 1.8);
         actionCooldownTicks = 8;
+        lastBuildStepMadeRealProgress = true;
         AgentTelemetryProbe.record("HOMESTEAD", "PLACE_BED_AND_BIND_SPAWN", 0L, "head=" + headPos.toShortString());
         return true;
     }
@@ -1920,6 +2008,7 @@ public final class HomesteadManager {
         site.doorPos = new PosDto(lowerPos);
         recordSitePlacement(site, lowerPos, doorBlock, "DOOR");
         actionCooldownTicks = 6;
+        lastBuildStepMadeRealProgress = true;
         return true;
     }
 

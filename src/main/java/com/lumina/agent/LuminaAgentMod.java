@@ -44,7 +44,12 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
                     }
                 }
             });
-            LOGGER.info("[LuminaAgent] v2.2.2 initialized (bot={}, model={}, bridge={}:{})",
+            String ver = net.fabricmc.loader.api.FabricLoader.getInstance()
+                .getModContainer("lumina_agent")
+                .map(c -> c.getMetadata().getVersion().getFriendlyString())
+                .orElse("dev");
+            LOGGER.info("[LuminaAgent] v{} initialized (bot={}, model={}, bridge={}:{})",
+                ver,
                 AgentConfig.get().botName, AgentConfig.get().modelKey,
                 AgentConfig.get().bridgeBind, AgentConfig.get().bridgePort);
         });

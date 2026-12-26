@@ -530,13 +530,17 @@ public final class AutonomyEngine {
             addCandidate(candidates, now, "establish_homestead", ProjectKind.ESTABLISH_HOMESTEAD,
                 "选址搭建个人带门小木屋与储物箱", null, 1, uHome, 0.0, 0.4);
         } else if (inOverworld && HomesteadManager.hasHomestead()) {
+            int missingEnclosure = HomesteadManager.countMissingEnclosureBlocks(level);
+            boolean missingDoor = HomesteadManager.getOwnedDoorPos() == null;
             boolean missingCoreStation = HomesteadManager.getOwnedChestPos() == null
                 || (HomesteadManager.getOwnedFurnacePos() == null && TechTreePlanner.countCarried(inv, Items.COBBLESTONE) >= 8)
                 || (HomesteadManager.getOwnedBedHeadPos() == null && HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof BedItem) >= 0)
                 || (HomesteadManager.getOwnedCampfirePos() == null && TechTreePlanner.countCarried(inv, Items.CAMPFIRE) > 0);
-            if (missingCoreStation) {
+            if (missingCoreStation || missingEnclosure > 0 || missingDoor) {
+                double uUpgrade = missingEnclosure > 0 ? 0.62 : 0.56;
+                String title = missingEnclosure > 0 ? "补充建材并把庇护所墙体屋顶与门盖完" : "回基地添置与完善床/箱子/熔炉设施";
                 addCandidate(candidates, now, "upgrade_homestead", ProjectKind.UPGRADE_HOMESTEAD,
-                    "回基地添置与完善床/箱子/熔炉设施", null, 1, 0.56, 0.0, 0.3);
+                    title, null, 1, uUpgrade, 0.0, 0.3);
             }
             if (HomesteadManager.hasValuableSurplusWorthStoring(bot)) {
                 double uStore = 0.38 + invFullness * 0.38;
@@ -1663,6 +1667,11 @@ public final class AutonomyEngine {
             for (int dy = 2; dy >= -14; dy -= 2) {
                 BlockPos p = origin.offset(dx, dy, dz);
                 if (!level.hasChunkAt(p)) continue;
+                // Strictly require SubjectiveWorldView known sector or direct visual line (NO X-Ray to unseen y=50 caves!)
+                if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
+                    && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
+                    continue;
+                }
                 if (!Pathfinder.isStandable(level, p, false) || Pathfinder.isHazard(level, p) || Pathfinder.isWater(level, p)) {
                     continue;
                 }
@@ -1982,13 +1991,70 @@ public final class AutonomyEngine {
             abortCurrentProject(bot, "no_homestead", false);
             return;
         }
-        // Build any pending stations or shell pieces currently in inventory
-        HomesteadManager.SiteSnapshot active = getMutableActiveSiteHelper();
-        if (active != null && HomesteadManager.tickBuildSiteStep(bot, active, moveExec, fallMit, arbiter, true)) {
-            markProgress();
+        Inventory inv = bot.getInventory();
+        int missingEnclosure = HomesteadManager.countMissingEnclosureBlocks(level);
+        boolean needDoor = HomesteadManager.getOwnedDoorPos() == null
+            && HomesteadManager.findItemInInventory(inv,
+                s -> s.getItem() instanceof net.minecraft.world.item.BlockItem bi
+                    && bi.getBlock() instanceof DoorBlock && !s.is(Items.IRON_DOOR)) < 0;
+
+        // If enclosure is incomplete and we are out of shell blocks, first withdraw from own L3 chest or chop wood to finish!
+        int carriedShell = HomesteadManager.countShellBlocks(inv);
+        if (missingEnclosure > 0 && carriedShell < Math.min(12, missingEnclosure)) {
+            BlockPos chestPos = HomesteadManager.getOwnedChestPos();
+            boolean chestHasBuildingMat = chestPos != null && (
+                HomesteadManager.getBelievedItemCount(Items.COBBLESTONE) > 0
+                    || HomesteadManager.getBelievedItemCount(Items.OAK_PLANKS) > 0
+                    || HomesteadManager.getBelievedItemCount(Items.BIRCH_PLANKS) > 0
+                    || HomesteadManager.getBelievedItemCount(Items.SPRUCE_PLANKS) > 0
+                    || HomesteadManager.getBelievedItemCount(Items.COBBLED_DEEPSLATE) > 0
+            );
+            if (chestHasBuildingMat) {
+                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(chestPos)) > 3.6) {
+                    moveExec.tickNavigate(bot, chestPos, 2.0, false, false, false, 0.90, true, fallMit, arbiter);
+                    return;
+                }
+                Container c = HomesteadManager.openAndAuditOwnedChest(bot);
+                if (c != null) {
+                    int want = Math.min(48, missingEnclosure + 8);
+                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.COBBLESTONE, want);
+                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.OAK_PLANKS, want);
+                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.BIRCH_PLANKS, want);
+                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.SPRUCE_PLANKS, want);
+                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.COBBLED_DEEPSLATE, want);
+                    markProgress();
+                    stepActionCooldown = 8;
+                    return;
+                }
+            }
+            // Otherwise autonomously gather wild wood and craft planks to finish walls & roof!
+            tickSustainableWoodHarvest(level, bot, moveExec, fallMit, bot.getController().getGaze(), arbiter);
+            TechTreePlanner.tryQuickCraftChestOrPlanks(level, bot);
             return;
         }
-        completeCurrentProject(bot, 0.35);
+
+        // Craft a wooden door if the cabin has no door yet
+        if (needDoor) {
+            TechTreePlanner.PlanStep doorStep = TechTreePlanner.planForItem(level, bot, Items.OAK_DOOR, 1, false);
+            if (doorStep.kind() != TechTreePlanner.StepKind.ALREADY_HAVE && doorStep.kind() != TechTreePlanner.StepKind.UNREACHABLE) {
+                executePlanStep(level, bot, doorStep, moveExec, fallMit, bot.getController().getGaze(), arbiter);
+                return;
+            }
+        }
+
+        // Build all stations, walls, door, lighting, and roof (shellOptional = false so we never declare done half-built!)
+        HomesteadManager.SiteSnapshot active = getMutableActiveSiteHelper();
+        if (active != null && HomesteadManager.tickBuildSiteStep(bot, active, moveExec, fallMit, arbiter, false)) {
+            if (HomesteadManager.consumeBuildStepProgress() || bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) {
+                markProgress();
+            }
+            return;
+        }
+        if (HomesteadManager.countMissingEnclosureBlocks(level) > 0) {
+            // Still missing shell blocks (e.g. ran out right on the roof) -> loop back into gathering on next tick!
+            return;
+        }
+        completeCurrentProject(bot, 0.45);
     }
 
     private void tickStoreSurplusL3(
