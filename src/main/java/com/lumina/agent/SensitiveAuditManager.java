@@ -5,17 +5,32 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BaseRailBlock;
+import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CarpetBlock;
+import net.minecraft.world.level.block.DiodeBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FaceAttachedHorizontalDirectionalBlock;
+import net.minecraft.world.level.block.FallingBlock;
+import net.minecraft.world.level.block.LanternBlock;
+import net.minecraft.world.level.block.RedStoneWireBlock;
+import net.minecraft.world.level.block.SignBlock;
+import net.minecraft.world.level.block.TorchBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ChiseledBookShelfBlockEntity;
 import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
@@ -37,17 +52,25 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * Monitors blocks broken by Deepseek before destruction.
- * If the block contains sensitive data (containers with items, signs/books/displays, or high-value blocks),
- * records it for Admin login review with one-click teleport and Ledger rollback buttons.
+ * Pre-destruction safety guard + sensitive block audit logger.
+ * 1. Hard blocks autonomous pathfinding/combat/unstuck from EVER breaking containers, high-value blocks,
+ *    multi-block fixtures, fluid-retaining walls (anti-flood), or blocks supporting gravity/fragile attachments.
+ * 2. Logs any explicit player/admin-requested sensitive break asynchronously (zero main-thread disk stall).
  */
 public final class SensitiveAuditManager {
     private static final Logger LOGGER = LoggerFactory.getLogger("LuminaAgent");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
         .withZone(ZoneId.systemDefault());
+    private static final ExecutorService SAVE_EXEC = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "LuminaAgent-AuditSave");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static final Set<Block> HIGH_VALUE_BLOCKS = Set.of(
         Blocks.BEACON,
@@ -105,19 +128,96 @@ public final class SensitiveAuditManager {
         }
     }
 
-    private static void save() {
-        try {
-            Files.createDirectories(AgentConfig.configDir());
-            Files.writeString(auditFile(), GSON.toJson(ENTRIES), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            LOGGER.error("[LuminaAgent] Failed to save sensitive_audit.json", e);
-        }
+    private static void saveAsync() {
+        final String snapshot = GSON.toJson(ENTRIES);
+        SAVE_EXEC.execute(() -> {
+            try {
+                Files.createDirectories(AgentConfig.configDir());
+                Files.writeString(auditFile(), snapshot, StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                LOGGER.error("[LuminaAgent] Failed to save sensitive_audit.json", e);
+            }
+        });
     }
 
     /**
-     * Called right before AgentPlayer breaks a block. Never blocks breaking (Ledger handles rollback),
-     * only records sensitive blocks for admin review.
+     * Hard pre-break safety invariant for ALL autonomous actions (pathfinding, mining, unstuck, cleanup).
+     * Prevents griefing containers, multi-block fixtures, releasing floods/lava, or collapsing attachments.
      */
+    public static boolean isProtectedFromAutonomousBreak(
+        ServerLevel level, @Nullable ServerPlayer bot, BlockPos pos, BlockState state
+    ) {
+        if (state.isAir()) return false;
+        if (state.getDestroySpeed(level, pos) < 0.0f) return true; // Bedrock / Barrier / Portal frame
+        if (bot != null && !CompatBridge.canBreakInClaim(bot, pos)) return true;
+
+        Block b = state.getBlock();
+        if (HIGH_VALUE_BLOCKS.contains(b)) return true;
+        if (b instanceof BedBlock || b instanceof DoorBlock || state.is(BlockTags.PORTALS) || state.is(BlockTags.SHULKER_BOXES)) {
+            return true;
+        }
+        if (isFragileOrRedstoneFixture(state)) return true;
+
+        // Protect any BlockEntity (chests, barrels, furnaces, signs, lecterns, hoppers, modded machines)
+        if (state.hasBlockEntity()) {
+            return true;
+        }
+
+        // 1. Anti-Flood / Anti-Lava-Breach: check 5 retaining faces (UP + 4 horizontals) for fluid behind block
+        for (Direction dir : new Direction[]{Direction.UP, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST}) {
+            var fluid = level.getFluidState(pos.relative(dir));
+            if (fluid.is(FluidTags.LAVA) || fluid.is(FluidTags.WATER)) {
+                return true;
+            }
+        }
+
+        // 2. Anti-Collapse: gravity block (sand/gravel/anvil) or dependent fixture resting on top
+        BlockPos above = pos.above();
+        BlockState aboveState = level.getBlockState(above);
+        if (!aboveState.isAir()) {
+            if (aboveState.getBlock() instanceof FallingBlock) return true;
+            if (isFragileOrRedstoneFixture(aboveState) || aboveState.hasBlockEntity()
+                || aboveState.getBlock() instanceof DoorBlock || aboveState.getBlock() instanceof BedBlock) {
+                return true;
+            }
+        }
+
+        // 3. Lateral / hanging attachment check (wall torches, wall signs, buttons, levers, hanging lanterns)
+        for (Direction dir : Direction.values()) {
+            if (dir == Direction.UP) continue;
+            BlockPos adjPos = pos.relative(dir);
+            BlockState adj = level.getBlockState(adjPos);
+            if (adj.isAir()) continue;
+            if (dir == Direction.DOWN && (adj.getBlock() instanceof LanternBlock || adj.is(BlockTags.ALL_HANGING_SIGNS))) {
+                return true;
+            }
+            if (adj.getBlock() instanceof TorchBlock || adj.getBlock() instanceof SignBlock
+                || adj.getBlock() instanceof FaceAttachedHorizontalDirectionalBlock
+                || adj.is(BlockTags.CLIMBABLE)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** True for redstone, rails, carpets, torches, signs, crops, and buttons easily washed away by water or collapse. */
+    public static boolean isFragileOrRedstoneFixture(BlockState state) {
+        if (state.isAir()) return false;
+        Block b = state.getBlock();
+        return b instanceof RedStoneWireBlock
+            || b instanceof DiodeBlock
+            || b instanceof TorchBlock
+            || b instanceof LanternBlock
+            || b instanceof CarpetBlock
+            || b instanceof BaseRailBlock
+            || b instanceof SignBlock
+            || b instanceof FaceAttachedHorizontalDirectionalBlock
+            || state.is(BlockTags.BUTTONS)
+            || state.is(BlockTags.PRESSURE_PLATES)
+            || state.is(BlockTags.CROPS)
+            || state.is(BlockTags.BANNERS);
+    }
+
     public static void inspectBeforeBreak(Level level, BlockPos pos, BlockState state, @Nullable BlockEntity be, String reason) {
         String detail = describeSensitivity(state, be);
         if (detail == null) return;
@@ -135,17 +235,16 @@ public final class SensitiveAuditManager {
         entry.reviewed = false;
 
         ENTRIES.add(entry);
-        // Keep last 200 records max
         while (ENTRIES.size() > 200) {
             ENTRIES.remove(0);
         }
-        save();
+        saveAsync();
         LOGGER.warn("[LuminaAgent] Sensitive block broken by {}: {} at ({},{},{}) - {}",
             AgentConfig.get().botName, entry.blockId, entry.x, entry.y, entry.z, entry.summary);
     }
 
     @Nullable
-    private static String describeSensitivity(BlockState state, @Nullable BlockEntity be) {
+    public static String describeSensitivity(BlockState state, @Nullable BlockEntity be) {
         if (be instanceof SignBlockEntity sign) {
             List<String> lines = new ArrayList<>();
             for (Component c : sign.getFrontText().getMessages(false)) {
@@ -215,7 +314,7 @@ public final class SensitiveAuditManager {
                 count++;
             }
         }
-        if (count > 0) save();
+        if (count > 0) saveAsync();
         return count;
     }
 

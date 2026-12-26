@@ -1,6 +1,8 @@
 package com.lumina.agent;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -11,10 +13,24 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Zero-hard-dependency reflection bridges for LuminaModels and EasyAuth, plus admin permission checks.
+ * Zero-hard-dependency reflection bridges for LuminaModels, EasyAuth, and Flan land claims.
  */
 public final class CompatBridge {
     private static final Logger LOGGER = LoggerFactory.getLogger("LuminaAgent");
+
+    // Lazy reflective handles for Flan (io.github.flemmli97.flan.api.ClaimHandler)
+    private static volatile boolean flanProbed = false;
+    private static volatile boolean flanPresent = false;
+    private static Method flanCanInteractMethod = null;
+    private static Method flanGetStorageMethod = null;
+    private static volatile Method flanGetForPermCheckMethod = null;
+    private static Object permBreak = null;
+    private static Object permPlace = null;
+    private static Object permCanStay = null;
+    private static Object permBucket = null;
+    private static Object permOpenContainer = null;
+    private static Object permDoor = null;
+    private static Object permInteractBlock = null;
 
     private CompatBridge() {}
 
@@ -25,6 +41,136 @@ public final class CompatBridge {
         String uuidStr = player.getUUID().toString();
         for (String extra : AgentConfig.get().extraAdminUuids) {
             if (uuidStr.equalsIgnoreCase(extra)) return true;
+        }
+        return false;
+    }
+
+    private static void initFlanIfNeeded() {
+        if (flanProbed) return;
+        synchronized (CompatBridge.class) {
+            if (flanProbed) return;
+            try {
+                Class<?> claimHandlerCls = Class.forName("io.github.flemmli97.flan.api.ClaimHandler");
+                Class<?> builtinPermCls = Class.forName("io.github.flemmli97.flan.api.permission.BuiltinPermission");
+
+                for (Method m : claimHandlerCls.getMethods()) {
+                    if ("canInteract".equals(m.getName()) && m.getParameterCount() == 3) {
+                        flanCanInteractMethod = m;
+                    } else if ("getPermissionStorage".equals(m.getName()) && m.getParameterCount() == 1) {
+                        flanGetStorageMethod = m;
+                    }
+                }
+                permBreak = readStaticField(builtinPermCls, "BREAK");
+                permPlace = readStaticField(builtinPermCls, "PLACE");
+                permCanStay = readStaticField(builtinPermCls, "CANSTAY");
+                permBucket = readStaticField(builtinPermCls, "BUCKET");
+                permOpenContainer = readStaticField(builtinPermCls, "OPENCONTAINER");
+                permDoor = readStaticField(builtinPermCls, "DOOR");
+                permInteractBlock = readStaticField(builtinPermCls, "INTERACTBLOCK");
+
+                flanPresent = (flanCanInteractMethod != null && permBreak != null && permPlace != null);
+                if (flanPresent) {
+                    LOGGER.info("[LuminaAgent] Hooked Flan ClaimHandler API for claim-aware pathfinding & world safety");
+                }
+            } catch (ClassNotFoundException ignored) {
+                flanPresent = false;
+            } catch (Throwable t) {
+                LOGGER.warn("[LuminaAgent] Flan API probe failed, defaulting to permissive claim checks: {}", t.toString());
+                flanPresent = false;
+            } finally {
+                flanProbed = true;
+            }
+        }
+    }
+
+    private static Object readStaticField(Class<?> cls, String name) {
+        try {
+            Field f = cls.getField(name);
+            return f.get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean checkFlanPerm(ServerPlayer player, BlockPos pos, Object permObj) {
+        initFlanIfNeeded();
+        if (!flanPresent || permObj == null || player == null || pos == null) return true;
+        try {
+            Object res = flanCanInteractMethod.invoke(null, player, pos, permObj);
+            return !(res instanceof Boolean b) || b;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    public static boolean canBreakInClaim(ServerPlayer player, BlockPos pos) {
+        return checkFlanPerm(player, pos, permBreak);
+    }
+
+    public static boolean canPlaceInClaim(ServerPlayer player, BlockPos pos) {
+        return checkFlanPerm(player, pos, permPlace);
+    }
+
+    public static boolean canStayInClaim(ServerPlayer player, BlockPos pos) {
+        return checkFlanPerm(player, pos, permCanStay);
+    }
+
+    public static boolean canUseBucketInClaim(ServerPlayer player, BlockPos pos) {
+        return checkFlanPerm(player, pos, permBucket) && checkFlanPerm(player, pos, permPlace);
+    }
+
+    public static boolean canOpenContainerInClaim(ServerPlayer player, BlockPos pos) {
+        return checkFlanPerm(player, pos, permOpenContainer);
+    }
+
+    public static boolean canUseDoorInClaim(ServerPlayer player, BlockPos pos) {
+        return checkFlanPerm(player, pos, permDoor);
+    }
+
+    public static boolean canInteractBlockInClaim(ServerPlayer player, BlockPos pos) {
+        return checkFlanPerm(player, pos, permInteractBlock);
+    }
+
+    /**
+     * Strict Wild-Only Edit Check for Autonomous Homestead/Harvesting:
+     * Rejects ANY inside-claim block (even permissive claims) and verifies both BREAK + PLACE permissions.
+     */
+    public static boolean canEditClaim(ServerPlayer player, BlockPos pos) {
+        if (player == null || pos == null) return false;
+        if (isInsideAnyClaim(player.serverLevel(), pos)) return false;
+        return canBreakInClaim(player, pos) && canPlaceInClaim(player, pos);
+    }
+
+    public static boolean canInteractEntityInClaim(ServerPlayer player, net.minecraft.world.entity.Entity entity) {
+        if (player == null || entity == null) return false;
+        BlockPos p = entity.blockPosition();
+        return !isInsideAnyClaim(player.serverLevel(), p) && canInteractBlockInClaim(player, p);
+    }
+
+    /**
+     * Returns true if {@code pos} lies inside an actual player/admin claim (as opposed to wilderness GlobalClaim).
+     */
+    public static boolean isInsideAnyClaim(ServerLevel level, BlockPos pos) {
+        initFlanIfNeeded();
+        if (!flanPresent || flanGetStorageMethod == null || level == null || pos == null) return false;
+        try {
+            Object storage = flanGetStorageMethod.invoke(null, level);
+            if (storage == null) return false;
+            Method getter = flanGetForPermCheckMethod;
+            if (getter == null) {
+                for (Method m : storage.getClass().getMethods()) {
+                    if ("getForPermissionCheck".equals(m.getName()) && m.getParameterCount() == 1) {
+                        getter = m;
+                        flanGetForPermCheckMethod = m;
+                        break;
+                    }
+                }
+            }
+            if (getter == null) return false;
+            Object container = getter.invoke(storage, pos);
+            if (container == null) return false;
+            return !"GlobalClaim".equals(container.getClass().getSimpleName());
+        } catch (Throwable ignored) {
         }
         return false;
     }

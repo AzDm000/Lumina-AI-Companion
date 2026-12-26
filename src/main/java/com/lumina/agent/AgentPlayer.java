@@ -25,6 +25,11 @@ public final class AgentPlayer extends ServerPlayer {
     private int respawnTimer = -1;
     private Entity lastKiller = null;
 
+    // Virtual-Client Packet Loopback Buffers (mirrors ClientPacketListener.handleSetEntityMotion & handleExplosion!)
+    @org.jetbrains.annotations.Nullable private Vec3 pendingClientMotion = null;
+    @org.jetbrains.annotations.Nullable private Vec3 pendingExplosionImpulse = null;
+    private boolean applyingLoopedMotion = false;
+
     public AgentPlayer(MinecraftServer server, ServerLevel level, GameProfile profile, FakeClientConnection fakeConnection) {
         super(server, level, profile, ClientInformation.createDefault());
         this.fakeConnection = fakeConnection;
@@ -73,6 +78,34 @@ public final class AgentPlayer extends ServerPlayer {
         return this.controller;
     }
 
+    public boolean isApplyingLoopedMotion() {
+        return this.applyingLoopedMotion;
+    }
+
+    /**
+     * Loops back ClientboundSetEntityMotionPacket sent by vanilla Player.attack() / knockback / punches
+     * (which explicitly reverts server-side deltaMovement right after calling connection.send!).
+     */
+    public void enqueueClientMotionPacket(Vec3 velocity) {
+        if (this.applyingLoopedMotion || velocity == null) return;
+        this.pendingClientMotion = velocity;
+    }
+
+    /** Loops back ClientboundExplodePacket playerKnockback (TNT, Creeper, Wind Charge, End Crystal). */
+    public void enqueueClientImpulseAdd(Vec3 impulse) {
+        if (impulse == null) return;
+        this.pendingExplosionImpulse = this.pendingExplosionImpulse == null
+            ? impulse
+            : this.pendingExplosionImpulse.add(impulse);
+    }
+
+    /** Loops back ClientboundPlayerPositionPacket (/tp, /fish tp, Ender Pearl, Portals, plugins). */
+    public void onServerTeleportPacket() {
+        this.pendingClientMotion = null;
+        this.pendingExplosionImpulse = null;
+        this.controller.onAuthoritativeServerTeleport();
+    }
+
     @Override
     public EntityDimensions getDefaultDimensions(Pose pose) {
         AgentConfig cfg = AgentConfig.get();
@@ -109,6 +142,24 @@ public final class AgentPlayer extends ServerPlayer {
             }
             super.tick();
             return;
+        }
+
+        // Apply any virtual-client looped knockback / explosion packets BEFORE running local AI & physics!
+        if (this.pendingClientMotion != null || this.pendingExplosionImpulse != null) {
+            this.applyingLoopedMotion = true;
+            try {
+                Vec3 nextVel = this.pendingClientMotion != null ? this.pendingClientMotion : this.getDeltaMovement();
+                if (this.pendingExplosionImpulse != null) {
+                    nextVel = nextVel.add(this.pendingExplosionImpulse);
+                }
+                this.pendingClientMotion = null;
+                this.pendingExplosionImpulse = null;
+                this.setDeltaMovement(nextVel);
+                this.hasImpulse = true;
+                this.hurtMarked = false; // Prevent recursive ServerEntity broadcast loop
+            } finally {
+                this.applyingLoopedMotion = false;
+            }
         }
 
         // Run local reflex & motion controller before physics

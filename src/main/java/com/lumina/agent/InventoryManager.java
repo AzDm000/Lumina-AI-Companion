@@ -1,17 +1,14 @@
 package com.lumina.agent;
 
-import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
-import net.minecraft.world.item.ArmorItem;
-import net.minecraft.world.item.AxeItem;
-import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.BoatItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.item.SwordItem;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,13 +17,16 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Automatic inventory organizer and armor equipper for Deepseek.
- * Ensures best melee weapon, food, solid blocks, and boats are promoted from main inventory (9..35)
- * into hotbar slots (0..8), and equips better armor automatically.
+ * Fair Hotbar & Inventory Query Utility (v2.0):
+ * - All background backpack -> hotbar batch swaps and crossbow preloads are now governed by
+ *   LoadoutPrepPlanner (kx + b GUI safe-window cost).
+ * - In tight melee (< 7m from active combat target), only hotbar slots (0..8) are immediately selectable.
  */
 public final class InventoryManager {
-    /** ItemEntities recently dropped by Deepseek herself -> expiryMs (15s no re-pickup) */
+    /** ItemEntities recently dropped by Deepseek herself -> expiryMs (active loot-seek ignore only; never hacks vanilla pickup!) */
     private static final Map<UUID, Long> RECENTLY_DROPPED_BY_SELF = new ConcurrentHashMap<>();
+    /** Tracks short-term repeat evictions per item id so accidental re-pickup triggers impatient farther reverse-toss! */
+    private static final Map<String, long[]> RECENT_EVICT_ITEM_STATE = new ConcurrentHashMap<>(); // [count, lastMs]
 
     private InventoryManager() {}
 
@@ -63,11 +63,20 @@ public final class InventoryManager {
                 }
             }
         }
+        var ctrl = bot.getController();
+        if (ctrl.getActiveBehavior() == AgentController.ActiveBehavior.COMBAT
+            && ctrl.getActiveCombatEntity() != null
+            && bot.distanceTo(ctrl.getActiveCombatEntity()) < 7.0f) {
+            return -1; // Cannot open backpack GUI in tight melee; LoadoutPrepPlanner handles safe windows
+        }
         for (int i = 9; i < 36; i++) {
             ItemStack st = inv.getItem(i);
             if (!st.isEmpty()) {
                 String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath().toLowerCase();
                 if (id.equals(q) || id.contains(q)) {
+                    bot.setSprinting(false);
+                    bot.zza = 0.0f;
+                    bot.xxa = 0.0f;
                     int hotbarSlot = findSpareHotbarSlot(inv, 5);
                     swapSlots(inv, hotbarSlot, i);
                     inv.selected = hotbarSlot;
@@ -76,71 +85,6 @@ public final class InventoryManager {
             }
         }
         return -1;
-    }
-
-    public static void organize(AgentPlayer bot) {
-        Inventory inv = bot.getInventory();
-
-        // 1. Auto-equip armor from inventory into empty armor slots
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.isEmpty()) continue;
-            if (st.getItem() instanceof ArmorItem) {
-                EquipmentSlot slot = bot.getEquipmentSlotForItem(st);
-                if (slot.isArmor()) {
-                    ItemStack equipped = bot.getItemBySlot(slot);
-                    if (equipped.isEmpty()) {
-                        bot.setItemSlot(slot, st.copy());
-                        inv.setItem(i, ItemStack.EMPTY);
-                    }
-                }
-            }
-        }
-
-        // 1b. Auto-manage Offhand (Totem on critical HP/fall, Shield otherwise)
-        TacticalCombatSystem.manageOffhand(bot);
-
-        // 2. Ensure slot 0 has best melee weapon (real DPS + enchantments via WeaponArsenal)
-        int bestWeaponSlot = findBestSlot(inv, InventoryManager::weaponScore);
-        if (bestWeaponSlot >= 9) {
-            swapSlots(inv, 0, bestWeaponSlot);
-        }
-
-        // 3. Ensure a hotbar slot has edible food
-        if (!hasInHotbar(inv, st -> st.has(DataComponents.FOOD))) {
-            int foodSlot = findInMain(inv, st -> st.has(DataComponents.FOOD));
-            if (foodSlot >= 9) {
-                int targetHotbar = findSpareHotbarSlot(inv, 1);
-                swapSlots(inv, targetHotbar, foodSlot);
-            }
-        }
-
-        // 4. Ensure a hotbar slot has solid building blocks
-        if (!hasInHotbar(inv, st -> st.getItem() instanceof BlockItem)) {
-            int blockSlot = findInMain(inv, st -> st.getItem() instanceof BlockItem);
-            if (blockSlot >= 9) {
-                int targetHotbar = findSpareHotbarSlot(inv, 2);
-                swapSlots(inv, targetHotbar, blockSlot);
-            }
-        }
-
-        // 5. Ensure a hotbar slot has a boat if one exists in main inventory
-        if (!hasInHotbar(inv, st -> st.getItem() instanceof BoatItem)) {
-            int boatSlot = findInMain(inv, st -> st.getItem() instanceof BoatItem);
-            if (boatSlot >= 9) {
-                int targetHotbar = findSpareHotbarSlot(inv, 3);
-                swapSlots(inv, targetHotbar, boatSlot);
-            }
-        }
-
-        // 6. Ensure a hotbar slot has a water bucket for MLG landing saves
-        if (!hasInHotbar(inv, st -> st.is(Items.WATER_BUCKET))) {
-            int wbSlot = findInMain(inv, st -> st.is(Items.WATER_BUCKET));
-            if (wbSlot >= 9) {
-                int targetHotbar = findSpareHotbarSlot(inv, 4);
-                swapSlots(inv, targetHotbar, wbSlot);
-            }
-        }
     }
 
     public static int findWaterBucketInHotbar(Inventory inv) {
@@ -246,6 +190,81 @@ public final class InventoryManager {
         }
     }
 
+    /**
+     * Embodied Anti-Intent Spatial Toss:
+     * Evicts a single low-value L2 slot by turning opposite Deepseek's intended travel direction (-d_next)
+     * and throwing the item behind her shoulder via vanilla drop physics!
+     * - Does NOT hack vanilla passive collision pickup: if she accidentally steps back over it and sucks it
+     *   back up, repeatCount >= 2 naturally triggers an impatient wider-angle, slightly higher-arc toss.
+     */
+    public static boolean dropSlotAsEvictedTrash(AgentPlayer bot, int slot) {
+        if (slot < 0 || slot >= 36) return false;
+        Inventory inv = bot.getInventory();
+        ItemStack stack = inv.getItem(slot);
+        if (stack.isEmpty()) return false;
+        String itemPath = BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
+        int count = stack.getCount();
+
+        long now = System.currentTimeMillis();
+        long[] prev = RECENT_EVICT_ITEM_STATE.get(itemPath);
+        int repeatCount = (prev != null && now - prev[1] < 45_000L) ? (int) prev[0] + 1 : 1;
+        RECENT_EVICT_ITEM_STATE.put(itemPath, new long[]{repeatCount, now});
+
+        // Compute intended forward direction -> toss strictly opposite (-forward) so she doesn't walk straight onto it!
+        Vec3 forward = Vec3.ZERO;
+        BlockPos goal = bot.getController().getMovementExecutor().getActiveGoal();
+        if (goal != null) {
+            Vec3 toGoal = Vec3.atCenterOf(goal).subtract(bot.position());
+            Vec3 horiz = new Vec3(toGoal.x, 0.0, toGoal.z);
+            if (horiz.lengthSqr() > 0.25) forward = horiz.normalize();
+        }
+        if (forward.lengthSqr() < 0.01) {
+            Vec3 vel = bot.getDeltaMovement();
+            Vec3 horizVel = new Vec3(vel.x, 0.0, vel.z);
+            if (horizVel.lengthSqr() > 0.0025) forward = horizVel.normalize();
+        }
+        if (forward.lengthSqr() < 0.01) {
+            Vec3 look = bot.getLookAngle();
+            Vec3 horizLook = new Vec3(look.x, 0.0, look.z);
+            forward = horizLook.lengthSqr() > 0.01 ? horizLook.normalize() : new Vec3(1.0, 0.0, 0.0);
+        }
+
+        Vec3 awayDir = forward.scale(-1.0);
+        float tossYaw = (float) (Mth.atan2(awayDir.z, awayDir.x) * (180.0 / Math.PI)) - 90.0f;
+        float tossPitch = -14.0f;
+        if (repeatCount >= 2) {
+            // Mild human impatience on accidental re-pickup: swing wider to the side-back & flick slightly higher!
+            tossYaw += (repeatCount % 2 == 0 ? 36.0f : -36.0f);
+            tossPitch = -26.0f;
+        }
+
+        float prevYaw = bot.getYRot();
+        float prevHeadYaw = bot.getYHeadRot();
+        float prevPitch = bot.getXRot();
+        bot.setYRot(tossYaw);
+        bot.setYHeadRot(tossYaw);
+        bot.setXRot(tossPitch);
+
+        inv.setItem(slot, ItemStack.EMPTY);
+        ItemEntity dropped = bot.drop(stack.copy(), false, true);
+        if (dropped != null) {
+            dropped.setPickUpDelay(45); // Standard vanilla-fair 2.25s drop delay (no passive-pickup cheat!)
+            if (repeatCount >= 2) {
+                dropped.setDeltaMovement(dropped.getDeltaMovement().scale(1.30));
+            }
+            RECENTLY_DROPPED_BY_SELF.put(dropped.getUUID(), now + 90_000L);
+        }
+
+        // Restore gaze orientation cleanly (natural head flick)
+        bot.setYRot(prevYaw);
+        bot.setYHeadRot(prevHeadYaw);
+        bot.setXRot(prevPitch);
+
+        AgentTelemetryProbe.record("AUTONOMY", "L2_EVICT_SLOT", 0L,
+            "slot=" + slot + " item=" + itemPath + "x" + count + " repeat=" + repeatCount + " awayYaw=" + Math.round(tossYaw));
+        return true;
+    }
+
     public static int findBoatInHotbar(Inventory inv) {
         for (int i = 0; i < 9; i++) {
             if (inv.getItem(i).getItem() instanceof BoatItem) return i;
@@ -255,43 +274,6 @@ public final class InventoryManager {
 
     public static int weaponScore(ItemStack st) {
         return WeaponArsenal.staticWeaponScore(st);
-    }
-
-    private interface StackPred {
-        boolean test(ItemStack st);
-    }
-
-    private interface StackScorer {
-        int score(ItemStack st);
-    }
-
-    private static int findBestSlot(Inventory inv, StackScorer scorer) {
-        int best = -1;
-        int bestScore = 0;
-        for (int i = 0; i < 36; i++) {
-            int sc = scorer.score(inv.getItem(i));
-            if (sc > bestScore) {
-                bestScore = sc;
-                best = i;
-            }
-        }
-        return best;
-    }
-
-    private static boolean hasInHotbar(Inventory inv, StackPred pred) {
-        for (int i = 0; i < 9; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && pred.test(st)) return true;
-        }
-        return false;
-    }
-
-    private static int findInMain(Inventory inv, StackPred pred) {
-        for (int i = 9; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && pred.test(st)) return i;
-        }
-        return -1;
     }
 
     private static int findSpareHotbarSlot(Inventory inv, int preferred) {

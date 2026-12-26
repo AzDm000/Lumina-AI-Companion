@@ -24,6 +24,8 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
     public void onInitializeServer() {
         AgentConfig.load();
         SensitiveAuditManager.load();
+        EphemeralBlockTracker.load();
+        HomesteadManager.load();
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
             AgentCommands.register(dispatcher)
@@ -42,7 +44,7 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
                     }
                 }
             });
-            LOGGER.info("[LuminaAgent] v4.0 initialized (bot={}, model={}, bridge={}:{})",
+            LOGGER.info("[LuminaAgent] v2.2.2 initialized (bot={}, model={}, bridge={}:{})",
                 AgentConfig.get().botName, AgentConfig.get().modelKey,
                 AgentConfig.get().bridgeBind, AgentConfig.get().bridgePort);
         });

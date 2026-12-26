@@ -6,13 +6,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.BowItem;
 import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.item.ShieldItem;
 import net.minecraft.world.item.component.ChargedProjectiles;
 import net.minecraft.world.level.ClipContext;
@@ -23,18 +20,18 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
 import java.util.EnumMap;
-import java.util.Map;
 import java.util.UUID;
 
 /**
- * Tactical Combat System (20Hz System 1) — upgraded with:
- * 1. Path-Guided 12-Sector Context Steering (macro A* lookahead waypoint injected into interestRing,
- *    longer 3-4 block hazard probes, continuous LLM anchor + coverBias + spacingBias modulation).
- * 2. IAUS Utility-Curve Stance Evaluation with Inertia/Hysteresis (+0.12 + MinLockTicks)
- *    and Top-K (K=3) Softmax temperature sampling driven by riskTolerance.
- * 3. Perceptual Latency Queue consumption for reactive shield defense (no 0-tick command reading).
- * 4. Symmetric health observation (reads EntityBelief.estimatedHpRatio(), NEVER target.getHealth()).
- * 5. Spring-damped smoothLookAtAngles() overload for ballistic aiming (no instant snap-lock).
+ * Tactical Combat System (20Hz System 1, v2.0 — Humanized Cognition, Inertia & Mindgame):
+ * 1. Zero 0-tick Entity Peeking: opponent intent & kinematics read strictly from TacticalBlackboard's
+ *    perceptually delayed EntityBelief + PerceptionQueue!
+ * 2. GazeController Integration: 2nd-order underdamped spring aiming with Fitts's Law drift modulated
+ *    by continuous Composure/Adrenaline state (startled on sudden burst damage, steadier when landing combos).
+ * 3. Phase-Timed Bow-Release Evasion & Shield Baiting: replaces random 1/16 bunny-hopping with timed
+ *    pre-release lateral juke / shield-flash in the opponent's 16..22-tick full-draw window, and avoids
+ *    100% deterministic instant shield-drop against brief axe-feints!
+ * 4. Fog-of-War Egocentric Grid: unseen sectors behind walls render as '?' instead of X-raying sealed rooms.
  */
 public final class TacticalCombatSystem {
 
@@ -53,28 +50,31 @@ public final class TacticalCombatSystem {
         DISENGAGE_COVER
     }
 
-    // Sliding-window opponent kinematics
     @Nullable private UUID trackedOpponentUuid = null;
     private double prevTargetDist = -1.0;
     private double prevTargetY = 0.0;
     private double emaRadialVel = 0.0;
     private double emaVerticalGain = 0.0;
     private int rangedHoldTicks = 0;
-    private int healUseTicks = 0;
+    private int healSuspectTicks = 0;
     private OpponentIntent currentIntent = OpponentIntent.NEUTRAL;
     private CombatStance currentStance = CombatStance.DUEL_TRADE;
     private int stanceLockTicks = 0;
 
-    // Reactive shield & strafe rhythm
+    // Continuous psychological composure in [0.25, 0.95] (modulates GazeController overshoot & reaction risk)
+    private double composure = 0.82;
+    private float lastBotHp = 20.0f;
+
+    // Reactive shield, axe-feint resistance & strafe rhythm
     private int shieldHoldTicks = 0;
+    private int axeReactionDelayTicks = 0;
     private int strafeDir = 1;
     private int strafeFlipCooldown = 0;
+    private int lastPhaseJukeTick = -100;
 
-    // EQS tactical waypoint cache
     @Nullable private BlockPos cachedTacticalPos = null;
     private int eqsCooldown = 0;
 
-    // 12-Sector Polar Context Steering
     public static final int SECTORS = 12;
     private final double[] dangerRing = new double[SECTORS];
     private final double[] interestRing = new double[SECTORS];
@@ -84,11 +84,6 @@ public final class TacticalCombatSystem {
     private int pvpPressureTicks = 0;
     private int feintSneakTicks = 0;
 
-    // 2nd-order spring-damped aim velocities (degrees/tick)
-    private float yawVel = 0.0f;
-    private float pitchVel = 0.0f;
-    private int aimStableTicks = 0;
-
     public double getEncirclementIndex() {
         return encirclementIndex;
     }
@@ -97,8 +92,30 @@ public final class TacticalCombatSystem {
         return weakestSector;
     }
 
-    public int getAimStableTicks() {
-        return aimStableTicks;
+    public int getAimStableTicks(AgentPlayer bot) {
+        return bot.getController().getGaze().getStableTicks();
+    }
+
+    public double getComposure() {
+        return composure;
+    }
+
+    public void notifyLandedHit() {
+        // Landing hits builds rhythm & confidence!
+        composure = Math.min(0.95, composure + 0.05);
+    }
+
+    public void tickComposure(AgentPlayer bot) {
+        float curHp = bot.getHealth();
+        float deltaDmg = lastBotHp - curHp;
+        lastBotHp = curHp;
+        if (deltaDmg >= 3.5f) {
+            // Startled by heavy burst hit -> temporary adrenaline tremor & sharper saccade overshoot
+            composure = Math.max(0.25, composure - deltaDmg * 0.045);
+        }
+        double targetComp = 0.84 - encirclementIndex * 0.28 - (curHp < 8.0f ? 0.22 : 0.0);
+        composure = composure * 0.96 + Mth.clamp(targetComp, 0.28, 0.94) * 0.04;
+        bot.getController().getGaze().setComposure(composure);
     }
 
     public String getWeakestDirectionName() {
@@ -121,35 +138,6 @@ public final class TacticalCombatSystem {
         return pvpPressureTicks >= 120;
     }
 
-    /**
-     * Reserved hook for future PvP terrain-mutation policy (disabled by current requirements).
-     * TODO: Connect to Affordance.TerrainAction.PLACE_COVER when terrain destruction/placement is enabled in PvP.
-     */
-    @SuppressWarnings("unused")
-    public Affordance.TerrainAction evaluateTerrainActionPlaceholder(double distToNearestCover, boolean underRangedFire, boolean lowHp) {
-        return Affordance.TerrainAction.NONE;
-    }
-
-    /** Backwards-compatible overload without lookahead/blackboard intent. */
-    public Vec3 computeContextSteeringVector(
-        AgentPlayer bot,
-        TacticalBlackboard tbb,
-        @Nullable LivingEntity primaryTarget,
-        CombatStance stance,
-        double desiredDist,
-        double baseRiskTolerance,
-        boolean preferCoverPeek
-    ) {
-        return computeContextSteeringVector(bot, tbb, primaryTarget, stance, desiredDist, baseRiskTolerance, preferCoverPeek, null, null);
-    }
-
-    /**
-     * Path-Guided 12-Sector Polar Context Steering:
-     * - Macro A* lookahead waypoint (3-4m ahead) injects primary navigation direction into interestRing.
-     * - Optional LLM spatial anchor (anchorDx, anchorDz, anchorWeight) & coverBias modulate interestRing.
-     * - Opponent habit bias (shieldRate -> flank; rangedRate -> erratic strafe flips & cover).
-     * - Terrain hazards probed up to 3.8 blocks so walls/cliffs/lava are avoided smoothly.
-     */
     public Vec3 computeContextSteeringVector(
         AgentPlayer bot,
         TacticalBlackboard tbb,
@@ -163,6 +151,8 @@ public final class TacticalCombatSystem {
     ) {
         ServerLevel level = bot.serverLevel();
         long now = System.currentTimeMillis();
+        tickComposure(bot);
+
         for (int i = 0; i < SECTORS; i++) {
             dangerRing[i] = 0.0;
             interestRing[i] = 0.0;
@@ -201,8 +191,9 @@ public final class TacticalCombatSystem {
             }
         }
 
-        // 2. Project local terrain hazards using exact 2.5D column surface deltas (no slab-as-wall bugs!)
+        // 2. Project local terrain hazards using MovementPhysics dynamic jump height
         double botY = bot.getY();
+        double maxJump = MovementPhysics.maxPlannableJumpHeight(MovementPhysics.getJumpBoostLevel(bot));
         for (int s = 0; s < SECTORS; s++) {
             double sAng = s * (Math.PI * 2.0 / SECTORS);
             double sx = Math.cos(sAng);
@@ -212,7 +203,7 @@ public final class TacticalCombatSystem {
             BlockPos step1 = new BlockPos(x1, (int) Math.floor(botY), z1);
             BlockPos step2 = BlockPos.containing(bot.getX() + sx * 2.6, botY, bot.getZ() + sz * 2.6);
             BlockPos step3 = BlockPos.containing(bot.getX() + sx * 3.8, botY, bot.getZ() + sz * 3.8);
-            double surf1 = Pathfinder.findBestSurfaceInColumn(level, x1, z1, botY - 3.05, botY + Pathfinder.MAX_JUMP_HEIGHT, botY);
+            double surf1 = Pathfinder.findBestSurfaceInColumn(level, x1, z1, botY - 3.05, botY + maxJump, botY);
             if (Pathfinder.isHazard(level, step1) || Pathfinder.isHazard(level, step1.below()) || isNearCliffOrLava(level, step1)) {
                 hardVetoRing[s] = true;
                 dangerRing[s] += 2.5;
@@ -247,7 +238,6 @@ public final class TacticalCombatSystem {
         weakestSector = bestWeak;
         encirclementIndex = Math.min(1.0, (nonAdjacentHigh >= 2 ? 0.65 : 0.0) + highDangerSectors * 0.08);
 
-        // 4. PvP Pressure Burst vs PvE Swarm Saturation (smooth curves instead of sharp cliffs)
         double lowHpPressure = UtilityCurves.logistic(bot.getHealth(), 12.0, -0.55);
         if (hostilePlayerCount > 0 && (lowHpPressure > 0.45 || encirclementIndex > 0.48)) {
             pvpPressureTicks = Math.min(200, pvpPressureTicks + 2);
@@ -255,34 +245,32 @@ public final class TacticalCombatSystem {
             pvpPressureTicks = Math.max(0, pvpPressureTicks - 3);
         }
         double swarmFactor = (hostilePlayerCount == 0) ? UtilityCurves.linear(hostileMobCount, 3.0, 6.0) : 0.0;
-        double effectiveRisk = baseRiskTolerance;
+        double effectiveRisk = baseRiskTolerance + (0.82 - composure) * 0.18;
         if (isPvpDesperationBurst()) {
             effectiveRisk = 0.95;
         } else if (swarmFactor > 0.6) {
             effectiveRisk = Math.min(effectiveRisk, 0.25 + (1.0 - swarmFactor) * 0.4);
         }
 
-        // Corner Sneak Feint when LOS just broke
         if (feintSneakTicks > 0) feintSneakTicks--;
         if (hostilePlayerCount > 0 && tbb.didJustBreakLos()
             && (stance == CombatStance.KITE_POKE || stance == CombatStance.DISENGAGE_COVER)) {
             feintSneakTicks = 22;
         }
 
-        // 5. Strafe rhythm modulated by perceived ranged aim & opponent habits
+        // 5. Phase-Aware Strafe Rhythm (counters opponent strafe habit & bow-release window!)
         boolean perceivedRanged = primaryTarget != null && tbb.perceptionQueue.isPerceivedAimingRanged(primaryTarget.getUUID(), now);
         double oppRangedRate = targetBelief != null ? targetBelief.habits.rangedRate : 0.0;
         double oppShieldRate = targetBelief != null ? targetBelief.habits.shieldRate : 0.0;
         double oppStrafeLeft = targetBelief != null ? targetBelief.habits.strafeLeftBias : 0.5;
         if (--strafeFlipCooldown <= 0) {
-            if (oppShieldRate > 0.35 && bot.getRandom().nextDouble() < 0.7) {
-                // Flank opposite to frequent shielder's preferred strafe direction
+            if (oppShieldRate > 0.35 && bot.getRandom().nextDouble() < 0.72) {
                 strafeDir = oppStrafeLeft >= 0.5 ? -1 : 1;
             } else {
                 strafeDir = bot.getRandom().nextBoolean() ? 1 : -1;
             }
             boolean erratic = perceivedRanged || oppRangedRate > 0.4;
-            strafeFlipCooldown = erratic ? (7 + bot.getRandom().nextInt(13)) : (18 + bot.getRandom().nextInt(26));
+            strafeFlipCooldown = erratic ? (9 + bot.getRandom().nextInt(12)) : (18 + bot.getRandom().nextInt(24));
         }
 
         double coverWeight = preferCoverPeek ? 0.95 : 0.0;
@@ -291,7 +279,6 @@ public final class TacticalCombatSystem {
             desiredDist = Math.max(1.6, desiredDist + bb.effectiveSpacingBias());
         }
 
-        // 6. Write Interest[12]: macro A* lookahead + radial/strafe + LLM spatial anchor + cover peek
         if (macroLookaheadDir != null && macroLookaheadDir.horizontalDistanceSqr() > 0.01) {
             double lookAng = Math.atan2(macroLookaheadDir.z, macroLookaheadDir.x);
             for (int s = 0; s < SECTORS; s++) {
@@ -300,20 +287,25 @@ public final class TacticalCombatSystem {
             }
         }
 
-        if (bb != null) {
+        if (bb != null && bb.llmAnchorWorldPos != null) {
             double aW = bb.effectiveAnchorWeight();
-            if (aW > 0.05 && (Math.abs(bb.llmAnchorDx) > 0.1 || Math.abs(bb.llmAnchorDz) > 0.1)) {
-                double anchorAng = Math.atan2(bb.llmAnchorDz, bb.llmAnchorDx);
+            double adx = bb.llmAnchorWorldPos.x - bot.getX();
+            double adz = bb.llmAnchorWorldPos.z - bot.getZ();
+            double aDist = Math.hypot(adx, adz);
+            if (aW > 0.05 && aDist > 0.6) {
+                double reachFade = Math.min(1.0, Math.max(0.0, (aDist - 0.6) / 1.4));
+                double anchorAng = Math.atan2(adz, adx);
                 for (int s = 0; s < SECTORS; s++) {
                     double sAng = s * (Math.PI * 2.0 / SECTORS);
-                    interestRing[s] += Math.cos(sAng - anchorAng) * aW;
+                    interestRing[s] += Math.cos(sAng - anchorAng) * aW * reachFade;
                 }
             }
         }
 
         if (primaryTarget != null) {
-            double dx = primaryTarget.getX() - bot.getX();
-            double dz = primaryTarget.getZ() - bot.getZ();
+            Vec3 enemyPos = targetBelief != null ? targetBelief.predictedPos(now) : primaryTarget.position();
+            double dx = enemyPos.x - bot.getX();
+            double dz = enemyPos.z - bot.getZ();
             double dist = Math.max(0.2, Math.hypot(dx, dz));
             double toEnemyAng = Math.atan2(dz, dx);
             double strafeAng = toEnemyAng + strafeDir * (Math.PI * 0.5);
@@ -335,7 +327,7 @@ public final class TacticalCombatSystem {
                     if (stance == CombatStance.DISENGAGE_COVER) cBonus = Math.max(cBonus, 0.9);
                     BlockPos probe = BlockPos.containing(bot.getX() + Math.cos(sAng) * 2.2, bot.getY(), bot.getZ() + Math.sin(sAng) * 2.2);
                     BlockHitResult clip = level.clip(new ClipContext(
-                        Vec3.atBottomCenterOf(probe).add(0, 0.75, 0), primaryTarget.getEyePosition(),
+                        Vec3.atBottomCenterOf(probe).add(0, 0.75, 0), enemyPos.add(0, 1.2, 0),
                         ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot
                     ));
                     if (clip.getType() != HitResult.Type.MISS) {
@@ -345,7 +337,6 @@ public final class TacticalCombatSystem {
             }
         }
 
-        // 7. Combine Interest with RiskTolerance Mask + Hard Safety Veto
         double dangerCutoff = 0.75 + effectiveRisk * 1.8;
         boolean in1v1Offense = (hostilePlayerCount + hostileMobCount <= 1) && stance != CombatStance.DISENGAGE_COVER;
         double sumX = 0.0, sumZ = 0.0;
@@ -366,7 +357,6 @@ public final class TacticalCombatSystem {
         return new Vec3(sumX, 0.0, sumZ).normalize();
     }
 
-    /** Unified TransitToll using TacticalBlackboard beliefs (no world peeks). */
     public static double computeTransitToll(
         AgentPlayer bot,
         LivingEntity candidate,
@@ -396,46 +386,17 @@ public final class TacticalCombatSystem {
         return toll * Math.max(0.3, Math.min(1.0, gambleTollDiscount));
     }
 
-    /** 2nd-order spring-damped aiming toward a world position. */
+    /** Routes combat look tracking through unified 2nd-order underdamped GazeController with Fitts's Law drift! */
     public void smoothLookAt(AgentPlayer bot, Vec3 targetPos) {
-        Vec3 eye = bot.getEyePosition();
-        double dx = targetPos.x - eye.x;
-        double dy = targetPos.y - eye.y;
-        double dz = targetPos.z - eye.z;
-        double horiz = Math.sqrt(dx * dx + dz * dz);
-        float goalYaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
-        float goalPitch = (float) (-(Mth.atan2(dy, horiz) * (180.0 / Math.PI)));
-        smoothLookAtAngles(bot, goalYaw, goalPitch);
+        bot.getController().getGaze().trackPoint(bot, targetPos, 1.05f, true);
     }
 
-    /**
-     * 2nd-order spring-damped aiming toward target yaw/pitch angles.
-     * Returns angular error in degrees so ballistic fire checks can wait until stabilized (< 1.5° for >= 2 ticks).
-     */
+    public float smoothLookAtAngles(AgentPlayer bot, float goalYaw, float goalPitch, float dist) {
+        return bot.getController().getGaze().trackAngles(bot, goalYaw, goalPitch, 1.08f, true, dist);
+    }
+
     public float smoothLookAtAngles(AgentPlayer bot, float goalYaw, float goalPitch) {
-        float yawErr = Mth.wrapDegrees(goalYaw - bot.getYRot());
-        float pitchErr = Mth.clamp(goalPitch, -89.0f, 89.0f) - bot.getXRot();
-
-        yawVel = yawVel * 0.35f + yawErr * 0.65f;
-        pitchVel = pitchVel * 0.35f + pitchErr * 0.65f;
-
-        float stepYaw = Mth.clamp(yawVel, -55.0f, 55.0f);
-        float stepPitch = Mth.clamp(pitchVel, -40.0f, 40.0f);
-
-        float nextYaw = bot.getYRot() + stepYaw;
-        float nextPitch = Mth.clamp(bot.getXRot() + stepPitch, -89.0f, 89.0f);
-        bot.setYRot(nextYaw);
-        bot.setYHeadRot(nextYaw);
-        bot.yBodyRot = nextYaw;
-        bot.setXRot(nextPitch);
-
-        float remErr = (float) Math.hypot(Mth.wrapDegrees(goalYaw - nextYaw), goalPitch - nextPitch);
-        if (remErr <= 1.8f) {
-            aimStableTicks++;
-        } else {
-            aimStableTicks = 0;
-        }
-        return remErr;
+        return smoothLookAtAngles(bot, goalYaw, goalPitch, 8.0f);
     }
 
     public OpponentIntent getCurrentIntent() {
@@ -446,78 +407,59 @@ public final class TacticalCombatSystem {
         return currentStance;
     }
 
-    public static void manageOffhand(AgentPlayer bot) {
-        Inventory inv = bot.getInventory();
-        ItemStack offhand = bot.getOffhandItem();
-        boolean criticalDanger = bot.getHealth() <= 8.0f
-            || (bot.fallDistance > 4.0f && InventoryManager.findWaterBucketInHotbar(inv) < 0);
-
-        if (criticalDanger) {
-            if (!offhand.is(Items.TOTEM_OF_UNDYING)) {
-                int totemSlot = findItemInMain(inv, Items.TOTEM_OF_UNDYING);
-                if (totemSlot >= 0) {
-                    swapWithOffhand(bot, inv, totemSlot);
-                    return;
-                }
-            } else {
-                return;
-            }
-        }
-
-        boolean hasUsableShieldOffhand = offhand.getItem() instanceof ShieldItem
-            && (offhand.getMaxDamage() - offhand.getDamageValue()) > 5;
-        if (!hasUsableShieldOffhand && !offhand.is(Items.TOTEM_OF_UNDYING)) {
-            int shieldSlot = findBestShieldSlot(inv);
-            if (shieldSlot >= 0) {
-                swapWithOffhand(bot, inv, shieldSlot);
-            }
-        } else if (!criticalDanger && offhand.is(Items.TOTEM_OF_UNDYING)) {
-            if (bot.getHealth() >= 15.0f) {
-                int shieldSlot = findBestShieldSlot(inv);
-                if (shieldSlot >= 0) {
-                    swapWithOffhand(bot, inv, shieldSlot);
-                }
-            }
-        }
-    }
-
-    public void updateOpponentIntent(AgentPlayer bot, @Nullable LivingEntity target) {
+    /**
+     * Opponent Intent Classifier driven strictly by perceptually delayed EntityBelief + PerceptionQueue!
+     * Eliminates 0-tick item/eating command reading.
+     */
+    public void updateOpponentIntent(AgentPlayer bot, @Nullable LivingEntity target, TacticalBlackboard tbb) {
         if (target == null || !target.isAlive()) {
             trackedOpponentUuid = null;
             currentIntent = OpponentIntent.NEUTRAL;
             return;
         }
-        double dist = bot.distanceTo(target);
+        TacticalBlackboard.EntityBelief belief = tbb.getBelief(target.getUUID());
+        if (belief == null || !belief.visibleNow) {
+            return; // Keep last believed intent when enemy ducks out of sight!
+        }
+
+        long now = System.currentTimeMillis();
+        Vec3 perceivedPos = belief.laggedPos;
+        double dist = bot.position().distanceTo(perceivedPos);
+
         if (!target.getUUID().equals(trackedOpponentUuid)) {
             trackedOpponentUuid = target.getUUID();
             prevTargetDist = dist;
-            prevTargetY = target.getY();
+            prevTargetY = perceivedPos.y;
             emaRadialVel = 0.0;
             emaVerticalGain = 0.0;
             rangedHoldTicks = 0;
-            healUseTicks = 0;
+            healSuspectTicks = 0;
         } else {
             double radial = prevTargetDist - dist;
-            double dy = target.getY() - prevTargetY;
+            double dy = perceivedPos.y - prevTargetY;
             emaRadialVel = emaRadialVel * 0.8 + radial * 0.2;
             emaVerticalGain = emaVerticalGain * 0.85 + Math.max(0.0, dy) * 0.15;
             prevTargetDist = dist;
-            prevTargetY = target.getY();
+            prevTargetY = perceivedPos.y;
         }
 
-        ItemStack main = target.getMainHandItem();
-        boolean holdingRanged = main.getItem() instanceof BowItem || main.getItem() instanceof CrossbowItem;
-        if (holdingRanged) rangedHoldTicks = Math.min(60, rangedHoldTicks + 2);
+        boolean perceivedRanged = belief.observedRanged || tbb.perceptionQueue.isPerceivedAimingRanged(target.getUUID(), now);
+        if (perceivedRanged) rangedHoldTicks = Math.min(60, rangedHoldTicks + 2);
         else rangedHoldTicks = Math.max(0, rangedHoldTicks - 1);
 
-        boolean usingHeal = target.isUsingItem() && (target.getUseItem().has(DataComponents.FOOD)
-            || target.getUseItem().is(Items.POTION));
-        if (usingHeal) healUseTicks = Math.min(40, healUseTicks + 2);
-        else healUseTicks = Math.max(0, healUseTicks - 1);
+        // Require ~12 ticks (600ms, after first audible chew/drink frames) before classifying as healing!
+        String held = belief.observedHeldItem;
+        boolean looksLikeConsumable = held.contains("apple") || held.contains("beef") || held.contains("pork")
+            || held.contains("bread") || held.contains("carrot") || held.contains("potion") || held.contains("stew");
+        if (looksLikeConsumable && emaRadialVel <= 0.02) {
+            healSuspectTicks = Math.min(40, healSuspectTicks + 1);
+        } else {
+            healSuspectTicks = Math.max(0, healSuspectTicks - 2);
+        }
 
-        if (healUseTicks >= 4 || (emaRadialVel < -0.10 && dist > 4.5)) {
+        if (healSuspectTicks >= 12 || (emaRadialVel < -0.10 && dist > 4.5)) {
             currentIntent = OpponentIntent.RETREATING_HEAL;
-        } else if (emaVerticalGain > 0.12 || (target.getY() - bot.getY()) >= 2.3) {
+        } else if (emaVerticalGain > 0.12 || (perceivedPos.y - bot.getY()) >= 2.3) {
             currentIntent = OpponentIntent.TERRAIN_EXPLOIT;
         } else if (rangedHoldTicks >= 10 && dist >= 4.5) {
             currentIntent = OpponentIntent.KITING_POKE;
@@ -528,18 +470,6 @@ public final class TacticalCombatSystem {
         }
     }
 
-    /** Backwards-compatible overload. */
-    public CombatStance evaluateStance(AgentPlayer bot, LivingEntity target, WeaponArsenal.WeaponMode mode, double reachDist) {
-        return evaluateStance(bot, target, mode, reachDist, null, null);
-    }
-
-    /**
-     * IAUS Normalized Response-Curve Stance Evaluation with:
-     * - Symmetric HP estimation via TacticalBlackboard.EntityBelief (NEVER target.getHealth()).
-     * - Continuous LLM tactical modulation (posture bias, aggression, riskTolerance).
-     * - Inertia/Hysteresis (+0.12 bonus to current stance + MinLockTicks).
-     * - Top-K (K=3) Softmax temperature sampling driven by riskTolerance (breaks deterministic predictability!).
-     */
     public CombatStance evaluateStance(
         AgentPlayer bot,
         LivingEntity target,
@@ -575,7 +505,7 @@ public final class TacticalCombatSystem {
         scores.put(CombatStance.PRESSURE,
             UtilityCurves.clamp01(0.28 + highSelfHp * lowEnemyHp * 0.55
                 + (currentIntent == OpponentIntent.RETREATING_HEAL ? 0.42 : 0.0)
-                + (aggression - 0.5) * 0.45 + distClose * 0.15 - lowSelfHp * 0.40));
+                + (aggression - 0.5) * 0.45 + distClose * 0.15 - lowSelfHp * 0.40 + (composure - 0.75) * 0.25));
         scores.put(CombatStance.KITE_POKE,
             UtilityCurves.clamp01(0.22 + (isRangedMode ? 0.52 : 0.0)
                 + (currentIntent == OpponentIntent.KITING_POKE || currentIntent == OpponentIntent.TERRAIN_EXPLOIT ? distFar * 0.32 : 0.0)
@@ -585,7 +515,6 @@ public final class TacticalCombatSystem {
             UtilityCurves.clamp01(0.42 + (1.0 - Math.abs(selfHpRatio - 0.65)) * 0.25
                 + (isRangedMode ? -0.18 : 0.18) - lowSelfHp * 0.35));
 
-        // Connect LLM posture bias (+0.25 soft bias; safety disengage at critical HP still dominates!)
         switch (posture) {
             case "PRESS" -> scores.put(CombatStance.PRESSURE, scores.get(CombatStance.PRESSURE) + 0.25);
             case "KITE" -> scores.put(CombatStance.KITE_POKE, scores.get(CombatStance.KITE_POKE) + 0.25);
@@ -598,52 +527,50 @@ public final class TacticalCombatSystem {
             default -> {}
         }
 
-        // Inertia / hysteresis bonus for staying in current stance
-        scores.put(currentStance, scores.get(currentStance) + 0.12);
+        scores.put(currentStance, scores.get(currentStance) + 0.14);
 
-        // Hard emergency override if critically low HP (safety veto over LLM posture)
         if (selfHp <= 5.5f && scores.get(CombatStance.DISENGAGE_COVER) >= 0.55) {
             if (currentStance != CombatStance.DISENGAGE_COVER) {
                 currentStance = CombatStance.DISENGAGE_COVER;
-                stanceLockTicks = 12;
+                stanceLockTicks = 14;
             }
             return currentStance;
         }
 
-        // Top-K (K=3) Softmax sampling with temperature linked to riskTolerance (0.06..0.22)
+        // Mild temperature linked to composure (calm = decisive, rattled = slightly more volatile)
         CombatStance[] ordered = CombatStance.values().clone();
         Arrays.sort(ordered, (a, b) -> Double.compare(scores.get(b), scores.get(a)));
-        int k = Math.min(3, ordered.length);
-        double temperature = Math.max(0.06, Math.min(0.22, 0.07 + risk * 0.14));
+        int k = Math.min(2, ordered.length);
+        double temperature = Math.max(0.05, Math.min(0.16, 0.06 + (1.0 - composure) * 0.12));
         double maxS = scores.get(ordered[0]);
-        double[] weights = new double[k];
-        double sumW = 0.0;
-        for (int i = 0; i < k; i++) {
-            double w = Math.exp((scores.get(ordered[i]) - maxS) / temperature);
-            weights[i] = w;
-            sumW += w;
-        }
-        double roll = bot.getRandom().nextDouble() * sumW;
-        CombatStance picked = ordered[0];
-        double acc = 0.0;
-        for (int i = 0; i < k; i++) {
-            acc += weights[i];
-            if (roll <= acc) {
-                picked = ordered[i];
-                break;
-            }
-        }
+        double w0 = 1.0;
+        double w1 = Math.exp((scores.get(ordered[1]) - maxS) / temperature);
+        CombatStance picked = (bot.getRandom().nextDouble() * (w0 + w1) <= w0) ? ordered[0] : ordered[1];
         if (picked != currentStance) {
             currentStance = picked;
-            stanceLockTicks = 10; // MinLockTicks = 0.5s prevents flicker
+            stanceLockTicks = 14;
         }
         return currentStance;
     }
 
+    private enum ShieldIntent {
+        NONE,
+        NONE_RESET,
+        CREEPER,
+        RANGED_WINDOW,
+        MELEE,
+        HOLD_TARGET,
+        HOLD_NULL
+    }
+
     /**
-     * Reactive Shield Logic driven strictly by PerceptionQueue delayed events (120-180ms frontal / 250-380ms blind).
+     * Phase-aware & Mindgame Shield Logic:
+     * - Against archers: flashes shield primarily as bow draw enters full-power window (>=12 ticks) or preloaded crossbow,
+     *   avoiding walking permanently slow while archer hasn't drawn yet!
+     * - Against axe swaps: requires 4-6 ticks of sustained perceived axe hold before dropping shield (so a 2-tick axe-flash
+     *   into instant crossbow shot can genuinely bait/test her commitment!).
      */
-    public boolean updateReactiveShield(
+    private ShieldIntent decideReactiveShield(
         AgentPlayer bot,
         @Nullable LivingEntity target,
         @Nullable LivingEntity swellingCreeper,
@@ -656,65 +583,61 @@ public final class TacticalCombatSystem {
             && !bot.getCooldowns().isOnCooldown(offhand)
             && (offhand.getMaxDamage() - offhand.getDamageValue()) > 5;
 
-        if (!hasShield || mainHandDrawing) {
-            stopBlocking(bot);
-            return false;
-        }
-
-        // 1. Imminent Creeper/explosive blast -> immediate survival block
-        if (swellingCreeper != null && bot.distanceTo(swellingCreeper) <= 5.8) {
-            shieldHoldTicks = 12;
-            startBlocking(bot);
-            return true;
+        if (!hasShield || mainHandDrawing) return ShieldIntent.NONE;
+        if (swellingCreeper != null) {
+            TacticalBlackboard.EntityBelief cb = tbb != null ? tbb.getBelief(swellingCreeper.getUUID()) : null;
+            double creeperDist = cb != null ? bot.position().distanceTo(cb.laggedPos) : bot.distanceTo(swellingCreeper);
+            if (creeperDist <= 5.8) return ShieldIntent.CREEPER;
         }
 
         if (target == null) {
-            if (shieldHoldTicks > 0) shieldHoldTicks--;
-            if (shieldHoldTicks <= 0) stopBlocking(bot);
-            return bot.isBlocking();
+            return shieldHoldTicks > 0 ? ShieldIntent.HOLD_NULL : ShieldIntent.NONE;
         }
 
         long now = System.currentTimeMillis();
-        boolean enemyHoldingAxe = tbb != null
-            ? (tbb.perceptionQueue.isPerceivedHoldingAxe(target.getUUID(), now) && reachDist <= 4.3)
-            : (target.getMainHandItem().getItem() instanceof net.minecraft.world.item.AxeItem && reachDist <= 4.3);
-
-        if (enemyHoldingAxe || currentIntent == OpponentIntent.RETREATING_HEAL) {
-            shieldHoldTicks = 0;
-            stopBlocking(bot);
-            return false;
+        TacticalBlackboard.EntityBelief belief = tbb != null ? tbb.getBelief(target.getUUID()) : null;
+        boolean perceivedAxe = tbb != null && tbb.perceptionQueue.isPerceivedHoldingAxe(target.getUUID(), now) && reachDist <= 4.3;
+        if (perceivedAxe) {
+            axeReactionDelayTicks++;
+        } else {
+            axeReactionDelayTicks = 0;
         }
 
-        // 2. Perceived ranged aim (already passed through 120-380ms latency queue!)
+        // Human commitment delay: takes ~4 ticks (200ms) after perceiving axe to consciously drop shield (can be baited!)
+        if (axeReactionDelayTicks >= 4 || currentIntent == OpponentIntent.RETREATING_HEAL) {
+            return ShieldIntent.NONE_RESET;
+        }
+
         boolean perceivedAimRanged = tbb != null
             ? tbb.perceptionQueue.isPerceivedAimingRanged(target.getUUID(), now)
             : isEnemyAimingRanged(target);
-
-        if (perceivedAimRanged && reachDist <= 22.0 && bot.hasLineOfSight(target)) {
-            shieldHoldTicks = Math.max(shieldHoldTicks, 14);
-            startBlocking(bot);
-            return true;
+        if (perceivedAimRanged && reachDist <= 24.0 && belief != null && belief.visibleNow) {
+            int bowPhase = belief.habits.estimatedBowDrawTicks;
+            // Flash shield right when bow nears release phase (>= 11 ticks) or against preloaded crossbow (bowPhase == 0)
+            if (bowPhase == 0 || bowPhase >= 11) {
+                return ShieldIntent.RANGED_WINDOW;
+            }
         }
 
-        // 3. Melee cooldown defensive shield trade (uses perceived swing event)
-        boolean perceivedSwing = tbb != null
-            ? tbb.perceptionQueue.didPerceiveSwingRecently(target.getUUID(), now, 450L)
-            : target.swinging;
-        if (reachDist <= 3.8 && bot.getHealth() < 13.0f && bot.getAttackStrengthScale(0.0f) < 0.65f
+        boolean perceivedSwing = tbb != null && tbb.perceptionQueue.didPerceiveSwingRecently(target.getUUID(), now, 450L);
+        if (reachDist <= 3.8 && bot.getHealth() < 13.5f && bot.getAttackStrengthScale(0.0f) < 0.65f
             && (currentIntent == OpponentIntent.AGGRESSIVE_RUSH || perceivedSwing)) {
-            shieldHoldTicks = 5;
-            startBlocking(bot);
-            return true;
+            return ShieldIntent.MELEE;
         }
 
-        if (shieldHoldTicks > 0) {
-            shieldHoldTicks--;
-            startBlocking(bot);
-            return true;
-        }
+        return shieldHoldTicks > 0 ? ShieldIntent.HOLD_TARGET : ShieldIntent.NONE;
+    }
 
-        stopBlocking(bot);
-        return false;
+    public boolean wouldRaiseShield(
+        AgentPlayer bot,
+        @Nullable LivingEntity target,
+        @Nullable LivingEntity swellingCreeper,
+        double reachDist,
+        boolean mainHandDrawing,
+        @Nullable TacticalBlackboard tbb
+    ) {
+        ShieldIntent intent = decideReactiveShield(bot, target, swellingCreeper, reachDist, mainHandDrawing, tbb);
+        return intent != ShieldIntent.NONE && intent != ShieldIntent.NONE_RESET;
     }
 
     public boolean updateReactiveShield(
@@ -722,9 +645,45 @@ public final class TacticalCombatSystem {
         @Nullable LivingEntity target,
         @Nullable LivingEntity swellingCreeper,
         double reachDist,
-        boolean mainHandDrawing
+        boolean mainHandDrawing,
+        @Nullable TacticalBlackboard tbb
     ) {
-        return updateReactiveShield(bot, target, swellingCreeper, reachDist, mainHandDrawing, null);
+        switch (decideReactiveShield(bot, target, swellingCreeper, reachDist, mainHandDrawing, tbb)) {
+            case CREEPER -> {
+                shieldHoldTicks = 12;
+                startBlocking(bot);
+                return true;
+            }
+            case RANGED_WINDOW -> {
+                shieldHoldTicks = Math.max(shieldHoldTicks, 10);
+                startBlocking(bot);
+                return true;
+            }
+            case MELEE -> {
+                shieldHoldTicks = 6;
+                startBlocking(bot);
+                return true;
+            }
+            case HOLD_TARGET -> {
+                shieldHoldTicks--;
+                startBlocking(bot);
+                return true;
+            }
+            case HOLD_NULL -> {
+                if (shieldHoldTicks > 0) shieldHoldTicks--;
+                if (shieldHoldTicks <= 0) stopBlocking(bot);
+                return bot.isBlocking();
+            }
+            case NONE_RESET -> {
+                shieldHoldTicks = 0;
+                stopBlocking(bot);
+                return false;
+            }
+            default -> {
+                stopBlocking(bot);
+                return false;
+            }
+        }
     }
 
     public void stopBlocking(AgentPlayer bot) {
@@ -735,6 +694,9 @@ public final class TacticalCombatSystem {
     }
 
     private void startBlocking(AgentPlayer bot) {
+        if (bot.isUsingItem() && bot.getUsedItemHand() == InteractionHand.MAIN_HAND) {
+            bot.stopUsingItem();
+        }
         if (!bot.isUsingItem()) {
             bot.startUsingItem(InteractionHand.OFF_HAND);
         }
@@ -751,29 +713,33 @@ public final class TacticalCombatSystem {
         return false;
     }
 
-    public void maybeAntiAimJumpJuke(AgentPlayer bot, LivingEntity target, double reachDist, boolean safelyElevated) {
-        if (safelyElevated || !bot.onGround() || bot.isBlocking() || reachDist < 4.5 || reachDist > 24.0) return;
-        if (!isEnemyAimingRanged(target)) return;
-        if (bot.getRandom().nextInt(16) == 0 && Pathfinder.isPassable(bot.serverLevel(), bot.blockPosition().above())) {
-            bot.jumpFromGround();
+    /**
+     * Phase-Timed Bow-Release Lateral Juke (replaces stateless 1/16 random bunny-hopping!):
+     * Reads opponent's estimated bow draw phase (16..22 ticks full-draw window) and executes a sudden
+     * direction reversal + brief crouch/strafe juke right before release, without exposing predictable jump arcs!
+     */
+    public void maybePhaseTimedBowJuke(AgentPlayer bot, LivingEntity target, double reachDist, boolean safelyElevated) {
+        if (safelyElevated || !bot.onGround() || bot.isBlocking() || reachDist < 4.5 || reachDist > 26.0) return;
+        TacticalBlackboard tbb = bot.getController().getTacticalBlackboard();
+        TacticalBlackboard.EntityBelief b = tbb.getBelief(target.getUUID());
+        if (b == null || !b.visibleNow) return;
+
+        int draw = b.habits.estimatedBowDrawTicks;
+        if (draw >= 16 && draw <= 22 && bot.tickCount - lastPhaseJukeTick >= 14) {
+            lastPhaseJukeTick = bot.tickCount;
             strafeDir = -strafeDir;
+            strafeFlipCooldown = 12;
+            feintSneakTicks = 4; // Sharp brake + reverse sidestep throws off linear lead!
         }
     }
 
-    /** EQS Tactical Position Scorer (now actively wired into combat positioning). */
     @Nullable
-    public BlockPos pickTacticalMovePos(AgentPlayer bot, LivingEntity target, CombatStance stance, double desiredDist) {
-        return pickTacticalMovePos(bot, target, stance, desiredDist, false, null);
-    }
-
-    @Nullable
-    public BlockPos pickTacticalMovePos(AgentPlayer bot, LivingEntity target, CombatStance stance, double desiredDist, boolean preferCoverPeek) {
-        return pickTacticalMovePos(bot, target, stance, desiredDist, preferCoverPeek, null);
-    }
-
-    @Nullable
-    public BlockPos pickTacticalMovePos(AgentPlayer bot, LivingEntity target, CombatStance stance, double desiredDist, boolean preferCoverPeek, @Nullable AgentBlackboard bb) {
-        boolean enemyAiming = isEnemyAimingRanged(target);
+    public BlockPos pickTacticalMovePos(
+        AgentPlayer bot, LivingEntity target, CombatStance stance,
+        double desiredDist, boolean preferCoverPeek, @Nullable AgentBlackboard bb
+    ) {
+        TacticalBlackboard tbb = bot.getController().getTacticalBlackboard();
+        boolean enemyAiming = tbb.perceptionQueue.isPerceivedAimingRanged(target.getUUID(), System.currentTimeMillis());
         if (eqsCooldown > 0 && cachedTacticalPos != null) {
             eqsCooldown--;
             return cachedTacticalPos;
@@ -782,15 +748,14 @@ public final class TacticalCombatSystem {
 
         ServerLevel level = bot.serverLevel();
         BlockPos origin = bot.blockPosition();
-        Vec3 enemyPos = target.position();
+        TacticalBlackboard.EntityBelief belief = tbb.getBelief(target.getUUID());
+        Vec3 enemyPos = belief != null ? belief.predictedPos(System.currentTimeMillis()) : target.position();
         Vec3 toBot = bot.position().subtract(enemyPos);
         if (toBot.horizontalDistanceSqr() < 0.01) toBot = new Vec3(1, 0, 0);
         Vec3 perp = new Vec3(-toBot.z, 0, toBot.x).normalize().scale(strafeDir);
 
         double anchorW = bb != null ? bb.effectiveAnchorWeight() : 0.0;
-        Vec3 anchorTarget = (bb != null && anchorW > 0.05)
-            ? bot.position().add(bb.llmAnchorDx, 0.0, bb.llmAnchorDz)
-            : null;
+        Vec3 anchorTarget = (bb != null && anchorW > 0.05) ? bb.llmAnchorWorldPos : null;
         double effDesired = bb != null ? Math.max(1.6, desiredDist + bb.effectiveSpacingBias()) : desiredDist;
         double coverBoost = bb != null ? bb.effectiveCoverBias() * 22.0 : 0.0;
 
@@ -821,7 +786,7 @@ public final class TacticalCombatSystem {
                 if (anchorTarget != null) {
                     score -= cPos.distanceTo(anchorTarget) * 2.5 * anchorW;
                 }
-                double heightDiff = cand.getY() - target.getY();
+                double heightDiff = cand.getY() - enemyPos.y;
                 if (heightDiff >= 0.8 && heightDiff <= 2.5) {
                     score += 15.0;
                 }
@@ -833,7 +798,7 @@ public final class TacticalCombatSystem {
                 }
                 if (stance == CombatStance.DISENGAGE_COVER || preferCoverPeek || coverBoost > 2.0) {
                     BlockHitResult clip = level.clip(new ClipContext(
-                        cPos.add(0, 0.75, 0), target.getEyePosition(),
+                        cPos.add(0, 0.75, 0), enemyPos.add(0, 1.3, 0),
                         ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot
                     ));
                     if (clip.getType() != HitResult.Type.MISS) {
@@ -851,17 +816,29 @@ public final class TacticalCombatSystem {
         return best;
     }
 
+    /** Fog-of-War Egocentric Grid: unseen sectors behind walls show '?' instead of X-raying sealed rooms! */
     public static String buildEgocentricGrid(AgentPlayer bot, @Nullable Entity primaryEnemy) {
         final int r = 5;
         final int size = r * 2 + 1;
         ServerLevel level = bot.serverLevel();
+        SubjectiveWorldView wv = bot.getController().getWorldView();
         BlockPos c = bot.blockPosition();
-        BlockPos enemyBp = (primaryEnemy != null && primaryEnemy.level() == level) ? primaryEnemy.blockPosition() : null;
+
+        TacticalBlackboard.EntityBelief eb = (primaryEnemy != null)
+            ? bot.getController().getTacticalBlackboard().getBelief(primaryEnemy.getUUID())
+            : null;
+        BlockPos enemyBp = (eb != null && eb.visibleNow) ? BlockPos.containing(eb.laggedPos) : null;
 
         char[][] grid = new char[size][size];
         for (int dz = -r; dz <= r; dz++) {
             for (int dx = -r; dx <= r; dx++) {
-                grid[dz + r][dx + r] = classifyCell(level, c.getX() + dx, c.getY(), c.getZ() + dz);
+                int gx = c.getX() + dx;
+                int gz = c.getZ() + dz;
+                if (!wv.isKnownOrOpenSky(level, gx, c.getY(), gz) && Math.hypot(dx, dz) > 2.0) {
+                    grid[dz + r][dx + r] = '?';
+                } else {
+                    grid[dz + r][dx + r] = classifyCell(level, gx, c.getY(), gz, bot);
+                }
             }
         }
 
@@ -897,7 +874,6 @@ public final class TacticalCombatSystem {
         dilated[r][r] = '@';
 
         String facing = switch (bot.getDirection()) {
-            case NORTH -> "N";
             case SOUTH -> "S";
             case WEST -> "W";
             case EAST -> "E";
@@ -907,7 +883,7 @@ public final class TacticalCombatSystem {
         StringBuilder sb = new StringBuilder(380);
         sb.append("[SpatialGrid] center=(").append(c.getX()).append(',').append(c.getY()).append(',').append(c.getZ())
             .append(") facing=").append(facing).append(" north=UP r=").append(r).append('\n');
-        sb.append("Legend: @=self E=enemy .=flat ^=step+1 v=drop1-3 V=cliff4+ #=wall ~=water !=lava x=lava_buf\n");
+        sb.append("Legend: @=self E=enemy .=flat ^=step+1 v=drop1-3 V=cliff4+ #=wall ~=water !=lava x=lava_buf ?=fog\n");
         sb.append("     -5        0        +5");
         for (int dz = -r; dz <= r; dz++) {
             sb.append('\n');
@@ -921,7 +897,7 @@ public final class TacticalCombatSystem {
         return sb.toString();
     }
 
-    private static char classifyCell(ServerLevel level, int x, int y0, int z) {
+    private static char classifyCell(ServerLevel level, int x, int y0, int z, AgentPlayer bot) {
         BlockPos at = new BlockPos(x, y0, z);
         if (Pathfinder.isHazard(level, at.below()) || Pathfinder.isHazard(level, at) || Pathfinder.isHazard(level, at.above())) {
             return '!';
@@ -929,11 +905,12 @@ public final class TacticalCombatSystem {
         if (Pathfinder.isWater(level, at) || (Pathfinder.isWater(level, at.below()) && Pathfinder.isPassable(level, at))) {
             return '~';
         }
+        double maxJump = MovementPhysics.maxPlannableJumpHeight(MovementPhysics.getJumpBoostLevel(bot));
         double surf = Pathfinder.findBestSurfaceInColumn(level, x, z, y0 - 3.5, y0 + 2.5, y0);
         if (!Double.isNaN(surf)) {
             double dy = surf - y0;
-            if (dy > Pathfinder.MAX_JUMP_HEIGHT) return '#';
-            if (dy > Pathfinder.MAX_AUTO_STEP) return '^';
+            if (dy > maxJump) return '#';
+            if (dy > MovementPhysics.MAX_AUTO_STEP) return '^';
             if (dy >= -0.6) return '.';
             return 'v';
         }
@@ -969,35 +946,5 @@ public final class TacticalCombatSystem {
             if (!Pathfinder.isPassable(level, adj)) walls++;
         }
         return walls;
-    }
-
-    private static int findItemInMain(Inventory inv, net.minecraft.world.item.Item item) {
-        for (int i = 0; i < 36; i++) {
-            if (inv.getItem(i).is(item)) return i;
-        }
-        return -1;
-    }
-
-    private static int findBestShieldSlot(Inventory inv) {
-        int best = -1;
-        int bestDur = 5;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.getItem() instanceof ShieldItem) {
-                int rem = st.getMaxDamage() - st.getDamageValue();
-                if (rem > bestDur) {
-                    bestDur = rem;
-                    best = i;
-                }
-            }
-        }
-        return best;
-    }
-
-    private static void swapWithOffhand(AgentPlayer bot, Inventory inv, int mainSlot) {
-        ItemStack oldOff = bot.getOffhandItem().copy();
-        ItemStack newOff = inv.getItem(mainSlot).copy();
-        bot.setItemSlot(EquipmentSlot.OFFHAND, newOff);
-        inv.setItem(mainSlot, oldOff);
     }
 }

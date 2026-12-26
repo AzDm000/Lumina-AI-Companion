@@ -1,9 +1,12 @@
 package com.lumina.agent;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
@@ -20,6 +23,7 @@ import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -29,29 +33,55 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Shared Squad/Faction TacticalBlackboard (Single Source of Truth for entity beliefs):
- * - Unifies PvP players and PvE mobs into EntityBelief (Phantom Targets + velocity extrapolation).
- * - Maintains continuous hostility [-1.0, +1.0] with proper previous-timestamp damage check.
- * - Symmetric information: estimates opponent HP band strictly from OBSERVED damage (hurtTime + own hits),
- *   NEVER peeking le.getHealth()!
- * - Uses capability-driven ThreatProfile (no scattered instanceof IronGolem / Skeleton / Creeper).
- * - Maintains online sliding-window Opponent Profile (shieldRate, rangedRate, axeSwapFreq, strafeLeftBias).
- * - Feeds observable combat events through PerceptionQueue (120-180ms frontal / 250-380ms blind).
+ * Fair Human-Bounded Sensory Gateway & TacticalBlackboard (v2.0):
+ * 1. Dual-Cone FOV (Foveal <=95 deg, Peripheral 95-150 deg, Blind Rear >150 deg) + seam-proof COLLIDER sightlines
+ *    (eliminates 360-degree rear eyes AND 2nd-floor half-slab floor lock-on!).
+ * 2. Floor/Ceiling Acoustic Occlusion: muffled sounds across solid floors (|dy| >= 2.2m) never trigger blind floor lock-on.
+ * 3. Weather-Coupled Invisibility & Command-Invisible Harassment Fallback:
+ *    - Visible armor/held items betray invisible entities;
+ *    - Potion swirl particles (isVisible=true) are detectable at <=9.5m in clear weather, halved to <=4.5m in rain;
+ *    - Command invisibility (isVisible=false & naked) has 0 visual coordinates, triggering UNSEEN_HARASSMENT when hit repeatedly!
+ * 4. Blind-Side Damage Azimuth (theta +- 20 deg): sniper/blind hits ONLY yield incoming direction azimuth, NEVER exact XYZ or identity!
+ * 5. Delayed Filtered Kinematics (laggedPos / laggedVel) & Bow-Draw Phase Tracking so aiming never 0-tick reads raw velocity!
+ * 6. Generous 112m Companion Tether for already-witnessed/followed players (while blocking global GPS on unseen strangers).
  */
 public final class TacticalBlackboard {
 
     public static final double HOSTILITY_AGGRO_THRESHOLD = 0.60;
+    public static final double COMPANION_TETHER_RANGE = 112.0;
+    private static final long CUE_KEEPALIVE_MS = 600L;
 
-    /** Online sliding-window habit stats per opponent (updated only when visible). */
     public static final class OpponentProfile {
-        public double shieldRate = 0.0;      // EMA [0,1] of ticks spent raising shield
-        public double rangedRate = 0.0;      // EMA [0,1] of ticks holding/aiming ranged
-        public double axeSwapFreq = 0.0;     // EMA [0,1] rate of switching to an axe
-        public double strafeLeftBias = 0.5;  // EMA [0,1] (>0.5 favors circling left relative to bot)
+        public double shieldRate = 0.0;
+        public double rangedRate = 0.0;
+        public double axeSwapFreq = 0.0;
+        public double strafeLeftBias = 0.5;
         public boolean prevHeldAxe = false;
-        public boolean prevBlocking = false;
+        public boolean prevRaisingShield = false;
         public boolean prevAimingRanged = false;
+        public boolean prevSwinging = false;
+        public long lastAimEventMs = 0L;
+        public long lastAxeEventMs = 0L;
+        public long lastShieldEventMs = 0L;
+        public long lastSwingEventMs = 0L;
+        public long lastEnterLosMs = 0L;
+        public int estimatedBowDrawTicks = 0; // Phase tracker for pre-release dodge/shield flash!
+        public final ArrayDeque<Long> peekTimestampsMs = new ArrayDeque<>();
         public int samples = 0;
+
+        public void recordPeek(long nowMs) {
+            peekTimestampsMs.addLast(nowMs);
+            while (!peekTimestampsMs.isEmpty() && nowMs - peekTimestampsMs.peekFirst() > 10_000L) {
+                peekTimestampsMs.removeFirst();
+            }
+        }
+
+        public int recentPeekCount(long nowMs) {
+            while (!peekTimestampsMs.isEmpty() && nowMs - peekTimestampsMs.peekFirst() > 10_000L) {
+                peekTimestampsMs.removeFirst();
+            }
+            return peekTimestampsMs.size();
+        }
 
         public String toCompactSummary() {
             return String.format("shield=%.2f,ranged=%.2f,axe=%.2f,strafeL=%.2f",
@@ -66,6 +96,9 @@ public final class TacticalBlackboard {
         public boolean isPlayer;
         public Vec3 lastKnownPos;
         public Vec3 velocityHint = Vec3.ZERO;
+        /** Perceptually delayed (~160ms EMA) position & velocity used by ballistic & melee aiming (no 0-tick velocity cheat!). */
+        public Vec3 laggedPos;
+        public Vec3 laggedVel = Vec3.ZERO;
         public double uncertaintyRadius = 0.0;
         public String observedHeldItem = "";
         public boolean observedRanged = false;
@@ -74,19 +107,33 @@ public final class TacticalBlackboard {
         public double historyMod = 1.0;
         public double hostility = 0.0;
         public boolean visibleNow = false;
+        public boolean nametagSeenNow = false;
         public boolean highUrgency = false;
         public long lastObservedMs = 0L;
         public long lastDamagedMeMs = 0L;
-        public long lastHitTimeMs = 0L; // Tracks when bot or observer saw hurtTime>0
+        public Vec3 lastVisiblePos = Vec3.ZERO;
+        public Vec3 lastVisibleVel = Vec3.ZERO;
+        public long lastVisibleMs = 0L;
+        public long lastHitTimeMs = 0L;
 
-        // Symmetric health estimation (NO direct le.getHealth() reads!)
         public double observedDamageTaken = 0.0;
-        public int observedArmorTier = 0;   // 0..4 visually inferred
+        public int observedArmorTier = 0;
         public boolean observedAbsorptionHint = false;
         public int prevHurtTime = 0;
         public long lastSelfDamageAtMs = 0L;
 
-        // Capability-driven threat profile & opponent habit stats
+        // Visually observable shield state for game-theoretic Axe/Sword payoff matrix
+        public boolean observedHasOffhandShield = false;
+        public long lastShieldRaisedMs = 0L;
+        public long observedShieldDisabledUntilMs = 0L;
+
+        // Closed-loop empirical ranged efficacy & miss-streak fallback
+        public int rangedShotsFired = 0;
+        public int consecutiveRangedMisses = 0;
+        public double empiricalRangedHitRate = 0.72;
+        public long pendingShotVerifyUntilMs = 0L;
+        public long rangedSuppressedUntilMs = 0L;
+
         public ThreatProfile profile = new ThreatProfile(2.5, false, 0.35, 0.4, 0.23, false);
         public final OpponentProfile habits = new OpponentProfile();
 
@@ -96,6 +143,7 @@ public final class TacticalBlackboard {
             this.archetype = archetype;
             this.isPlayer = isPlayer;
             this.lastKnownPos = pos;
+            this.laggedPos = pos;
         }
 
         public double powerRating() {
@@ -106,23 +154,34 @@ public final class TacticalBlackboard {
             return hostility >= HOSTILITY_AGGRO_THRESHOLD;
         }
 
-        /** Normalized belief confidence [0, 1] fading from 1.5s to 8.0s after losing sight. */
         public double confidence(long nowMs) {
             if (visibleNow) return 1.0;
             double lostSec = (nowMs - lastObservedMs) / 1000.0;
-            if (lostSec <= 1.5) return 1.0;
-            if (lostSec >= 8.0) return 0.0;
-            return 1.0 - ((lostSec - 1.5) / 6.5);
+            if (lostSec <= 2.0) return 1.0;
+            if (lostSec >= 12.5) return 0.0;
+            return 1.0 - ((lostSec - 2.0) / 10.5);
         }
 
-        /** Estimated max effective HP based strictly on archetype baseline + armor mitigation (no peeking!). */
+        /**
+         * Visually-grounded continuous probability p_s in [0, 1] that the opponent will block our next
+         * melee swing with a shield. Drops to 0.0 during the vanilla 5s axe shield-disable window!
+         */
+        public double predictShieldProbability(long nowMs, boolean perceivedBlockingNow) {
+            if (nowMs < observedShieldDisabledUntilMs) return 0.0;
+            if (perceivedBlockingNow) return 0.95;
+            if (!observedHasOffhandShield) return 0.0;
+            double recency = lastShieldRaisedMs > 0L
+                ? Math.exp(-Math.max(0.0, nowMs - lastShieldRaisedMs) / 4200.0)
+                : 0.0;
+            return UtilityCurves.clamp01(0.22 + 0.52 * habits.shieldRate + 0.38 * recency);
+        }
+
         public double estimatedHpRatio() {
             double effectivePool = isPlayer ? (20.0 + observedArmorTier * 3.5 + (observedAbsorptionHint ? 4.0 : 0.0)) : 20.0;
             double estRem = Math.max(0.0, effectivePool - observedDamageTaken);
             return UtilityCurves.clamp01(estRem / effectivePool);
         }
 
-        /** Fuzzy band exposed to LLM / stance evaluator: "healthy" / "hurt" / "critical". */
         public String estimatedHpBand() {
             double r = estimatedHpRatio();
             if (r >= 0.65) return "healthy";
@@ -131,13 +190,13 @@ public final class TacticalBlackboard {
         }
 
         public Vec3 predictedPos(long nowMs) {
-            if (visibleNow) return lastKnownPos;
+            if (visibleNow) return laggedPos;
             double lostSec = Math.min(1.5, (nowMs - lastObservedMs) / 1000.0);
             return lastKnownPos.add(velocityHint.x * lostSec * 12.0, 0.0, velocityHint.z * lostSec * 12.0);
         }
 
         public Vec3 virtualExtrapolatedPos(long nowMs) {
-            if (visibleNow) return lastKnownPos;
+            if (visibleNow) return laggedPos;
             double lostSec = (nowMs - lastObservedMs) / 1000.0;
             if (lostSec <= 2.0 && velocityHint.horizontalDistanceSqr() > 0.001) {
                 double extrapTicks = Math.min(lostSec, 1.2) * 20.0 * 0.6;
@@ -145,9 +204,53 @@ public final class TacticalBlackboard {
             }
             return lastKnownPos;
         }
+
+        public void recordRangedShotFired(long nowMs, double distBlocks, String weaponName, double waterFactor) {
+            settleExpiredPendingShot(nowMs);
+            this.rangedShotsFired++;
+            long flightMs = Math.max(650L, Math.min(2000L, Math.round(distBlocks * 65.0) + 450L));
+            this.pendingShotVerifyUntilMs = nowMs + flightMs;
+            AgentTelemetryProbe.record("RANGED", "SHOT_FIRED", 250L, String.format(
+                "target=%s weapon=%s dist=%.1f waterFactor=%.2f hitRate=%.2f missStreak=%d",
+                name, weaponName, distBlocks, waterFactor, empiricalRangedHitRate, consecutiveRangedMisses
+            ));
+        }
+
+        public void confirmRangedHit(long nowMs) {
+            if (pendingShotVerifyUntilMs > 0L) {
+                pendingShotVerifyUntilMs = 0L;
+                consecutiveRangedMisses = 0;
+                empiricalRangedHitRate = Math.min(1.0, empiricalRangedHitRate * 0.70 + 0.30);
+                AgentTelemetryProbe.record("RANGED", "SHOT_HIT", 250L, String.format(
+                    "target=%s hitRate=%.2f", name, empiricalRangedHitRate
+                ));
+            }
+        }
+
+        public void settleExpiredPendingShot(long nowMs) {
+            if (pendingShotVerifyUntilMs > 0L && nowMs > pendingShotVerifyUntilMs) {
+                pendingShotVerifyUntilMs = 0L;
+                consecutiveRangedMisses++;
+                empiricalRangedHitRate = Math.max(0.05, empiricalRangedHitRate * 0.70);
+                if (consecutiveRangedMisses >= 3 || (rangedShotsFired >= 4 && empiricalRangedHitRate < 0.26)) {
+                    rangedSuppressedUntilMs = nowMs + 10_000L;
+                    AgentTelemetryProbe.record("RANGED", "FALLBACK_MELEE", 0L, String.format(
+                        "target=%s missStreak=%d hitRate=%.2f suppressSec=10",
+                        name, consecutiveRangedMisses, empiricalRangedHitRate
+                    ));
+                } else {
+                    AgentTelemetryProbe.record("RANGED", "SHOT_MISS", 250L, String.format(
+                        "target=%s missStreak=%d hitRate=%.2f", name, consecutiveRangedMisses, empiricalRangedHitRate
+                    ));
+                }
+            }
+        }
+
+        public boolean isRangedSuppressed(long nowMs) {
+            return nowMs < rangedSuppressedUntilMs;
+        }
     }
 
-    // Zero-overhead multi-AI reservation stubs
     public static final class SquadReservations {
         public final List<Vec3> firingLanes = Collections.emptyList();
         public final Map<UUID, UUID> frontlineTokens = Collections.emptyMap();
@@ -155,13 +258,23 @@ public final class TacticalBlackboard {
     }
 
     private final Map<UUID, EntityBelief> beliefs = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> witnessedPlayersMs = new ConcurrentHashMap<>();
+    private final Map<String, Long> confirmedDefeatedMs = new ConcurrentHashMap<>();
     private final Map<String, Double> playerHistoryMods = new ConcurrentHashMap<>();
+    private final Map<String, double[]> playerHabitPriors = new ConcurrentHashMap<>();
+    private final Map<String, Double> playerAffinityMap = new ConcurrentHashMap<>();
     private final Map<UUID, Long> detourIgnoredTargets = new ConcurrentHashMap<>();
     public final PerceptionQueue perceptionQueue = new PerceptionQueue();
     public final SquadReservations reservations = new SquadReservations();
 
-    // Derived tactical views
+    // Blind-side incoming attack azimuth & unseen invisible prankster state
+    @Nullable private Vec3 alertLookTarget = null;
+    private long alertLookExpireMs = 0L;
+    private int unseenHarassmentStrikes = 0;
+    private long lastUnseenHarassmentMs = 0L;
+
     private double blindRatio = 0.0;
+    private long lastCombatHitMs = 0L;
     private boolean amIObserved = false;
     private boolean wasObservedPrev = false;
     private boolean justBrokeLos = false;
@@ -177,8 +290,87 @@ public final class TacticalBlackboard {
         return uuid == null ? null : beliefs.get(uuid);
     }
 
+    public boolean hasWitnessedPlayerRecently(UUID playerUuid, long windowMs) {
+        Long ts = witnessedPlayersMs.get(playerUuid);
+        return ts != null && (System.currentTimeMillis() - ts) <= windowMs;
+    }
+
+    public boolean wasRecentlyConfirmedDefeated(String targetName, long sinceMs) {
+        if (targetName == null || targetName.isBlank()) return false;
+        Long ts = confirmedDefeatedMs.get(targetName.trim().toLowerCase());
+        return ts != null && ts >= sinceMs;
+    }
+
+    public boolean isPlayerPerceivedOrTethered(AgentPlayer bot, ServerPlayer target, @Nullable UUID activeCompanionUuid) {
+        if (target.level() != bot.level()) return false;
+        double dist = bot.distanceTo(target);
+        if (activeCompanionUuid != null && activeCompanionUuid.equals(target.getUUID()) && dist <= COMPANION_TETHER_RANGE) {
+            return true;
+        }
+        EntityBelief b = beliefs.get(target.getUUID());
+        if (b != null && (b.visibleNow || b.nametagSeenNow || System.currentTimeMillis() - b.lastObservedMs <= 45_000L) && dist <= COMPANION_TETHER_RANGE) {
+            return true;
+        }
+        return canPerceivePlayerSocialOrVisual(bot, target);
+    }
+
+    /**
+     * Fair Human Voice Hearing (<= 18m same dimension, non-command-invisible):
+     * When a player literally speaks right beside/behind Deepseek ("来", "在你面前"), she hears
+     * where the voice came from, turns her head toward them, and refreshes short-range acoustic belief!
+     */
+    public void onHeardPlayerVoice(AgentPlayer bot, ServerPlayer speaker) {
+        if (speaker == null || speaker == bot || speaker.level() != bot.level()) return;
+        if (isCommandInvisibleNaked(speaker)) return;
+        double dist = bot.distanceTo(speaker);
+        if (dist > 18.0) return;
+        long now = System.currentTimeMillis();
+        alertLookTarget = speaker.getEyePosition();
+        alertLookExpireMs = now + 2_200L;
+        witnessedPlayersMs.put(speaker.getUUID(), now);
+        EntityBelief b = getOrCreateBelief(bot, speaker, now);
+        b.lastKnownPos = speaker.position();
+        b.laggedPos = speaker.position();
+        b.lastObservedMs = now;
+        b.uncertaintyRadius = Math.min(2.0, dist * 0.15);
+    }
+
+    @Nullable
+    public Vec3 sampleAlertLookTarget(AgentPlayer bot, long nowMs) {
+        if (alertLookTarget != null && nowMs < alertLookExpireMs) {
+            return alertLookTarget;
+        }
+        alertLookTarget = null;
+        return null;
+    }
+
+    public boolean consumeUnseenHarassmentAlert(long nowMs) {
+        if (unseenHarassmentStrikes >= 2 && nowMs - lastUnseenHarassmentMs <= 10_000L) {
+            unseenHarassmentStrikes = 0;
+            return true;
+        }
+        return false;
+    }
+
+    public void setPlayerAffinity(String playerName, double affinity) {
+        if (playerName != null && !playerName.isBlank()) {
+            playerAffinityMap.put(playerName.toLowerCase(), Math.max(-100.0, Math.min(100.0, affinity)));
+        }
+    }
+
+    /** Social multiplier M_social in [0.55, 1.65] for Common-Currency Task Utility! */
+    public double getSocialUtilityMultiplier(@Nullable String playerName) {
+        if (playerName == null || playerName.isBlank()) return 1.0;
+        double aff = playerAffinityMap.getOrDefault(playerName.toLowerCase(), 0.0);
+        return Math.max(0.55, Math.min(1.65, 1.0 + aff * 0.0065));
+    }
+
     public double getBlindRatio() {
         return blindRatio;
+    }
+
+    public long getLastCombatHitMs() {
+        return lastCombatHitMs;
     }
 
     public boolean isAmIObserved() {
@@ -214,9 +406,13 @@ public final class TacticalBlackboard {
 
     public void resetAll() {
         beliefs.clear();
+        witnessedPlayersMs.clear();
         detourIgnoredTargets.clear();
         perceptionQueue.clear();
+        alertLookTarget = null;
+        unseenHarassmentStrikes = 0;
         blindRatio = 0.0;
+        lastCombatHitMs = 0L;
         amIObserved = false;
         wasObservedPrev = false;
         justBrokeLos = false;
@@ -233,6 +429,35 @@ public final class TacticalBlackboard {
         }
     }
 
+    public void seedPlayerHabits(String playerName, double shieldRate, double rangedRate, double axeSwapFreq, double strafeLeftBias) {
+        if (playerName == null || playerName.isBlank()) return;
+        double[] prior = new double[]{
+            clamp01(shieldRate), clamp01(rangedRate), clamp01(axeSwapFreq), clamp01(strafeLeftBias)
+        };
+        playerHabitPriors.put(playerName.toLowerCase(), prior);
+        for (EntityBelief b : beliefs.values()) {
+            if (b.isPlayer && b.name.equalsIgnoreCase(playerName)) {
+                applyHabitPrior(b.habits, prior);
+            }
+        }
+    }
+
+    private static double clamp01(double v) {
+        return Double.isFinite(v) ? Math.max(0.0, Math.min(1.0, v)) : 0.0;
+    }
+
+    private static void applyHabitPrior(OpponentProfile h, double[] prior) {
+        h.shieldRate = prior[0];
+        h.rangedRate = prior[1];
+        h.axeSwapFreq = prior[2];
+        h.strafeLeftBias = prior[3];
+        h.samples = Math.max(h.samples, 6);
+        h.prevHeldAxe = false;
+        h.prevRaisingShield = false;
+        h.prevAimingRanged = false;
+        h.prevSwinging = false;
+    }
+
     public void recordPvpOutcome(String playerName, boolean botWon) {
         if (playerName == null || playerName.isBlank()) return;
         double cur = playerHistoryMods.getOrDefault(playerName.toLowerCase(), 1.0);
@@ -240,18 +465,17 @@ public final class TacticalBlackboard {
         setPlayerHistoryMod(playerName, next);
     }
 
-    /** Records damage dealt by the bot itself (symmetric observation of own attacks). */
     public void recordObservedSelfHit(UUID targetUuid, double estimatedDmg) {
         EntityBelief b = beliefs.get(targetUuid);
         if (b != null) {
             b.observedDamageTaken = Math.min(60.0, b.observedDamageTaken + Math.max(1.0, estimatedDmg));
             b.lastSelfDamageAtMs = System.currentTimeMillis();
+            lastCombatHitMs = System.currentTimeMillis();
         }
     }
 
-    /** Registers indirect environmental threat attributed to a player (e.g. placed lava/dropped anvil). */
     public void markIndirectHostile(AgentPlayer bot, UUID playerUuid) {
-        if (playerUuid == null) return;
+        if (playerUuid == null || !hasWitnessedPlayerRecently(playerUuid, 20_000L)) return;
         long now = System.currentTimeMillis();
         Entity e = bot.serverLevel().getEntity(playerUuid);
         if (e instanceof LivingEntity le) {
@@ -262,7 +486,6 @@ public final class TacticalBlackboard {
         }
     }
 
-    /** Refreshes active combat target timer so long duels never decay out mid-fight. */
     public void refreshActiveCombat(UUID targetUuid) {
         EntityBelief b = beliefs.get(targetUuid);
         if (b != null) {
@@ -272,20 +495,43 @@ public final class TacticalBlackboard {
     }
 
     /**
-     * Continuous Hostility update on damage:
-     * FIXED P0 bug: reads prevDamagedMeMs BEFORE updating b.lastDamagedMeMs so consecutive-hit escalation works!
+     * Fair Non-Omniscient Damage Perception:
+     * - If attacker is visually perceived right now (or touching in melee & not command-invisible), updates belief normally.
+     * - If sniped from behind/bushes OR hit by a command-invisible harasser, ONLY derives an incoming azimuth sector
+     *   (+- 16 deg) to turn and scan — NEVER leaks sniper coordinates or hidden username!
      */
     public boolean onDamagedBy(AgentPlayer bot, LivingEntity attacker, float amount, boolean isExplicitDuel) {
         long now = System.currentTimeMillis();
+        lastCombatHitMs = now;
+
+        int cone = canPerceiveEntityVisually(bot, attacker);
+        boolean closeTactileVisible = bot.distanceTo(attacker) <= 2.4 && !isCommandInvisibleNaked(attacker);
+        boolean attackerIdentified = (cone > 0) || closeTactileVisible;
+
+        // Always compute imprecise incoming direction azimuth (+- 15 deg human hurt-tilt uncertainty)
+        Vec3 rawFrom = attacker.position().subtract(bot.position());
+        if (rawFrom.horizontalDistanceSqr() > 0.01) {
+            double ang = Math.atan2(rawFrom.z, rawFrom.x) + Math.toRadians((bot.getRandom().nextDouble() - 0.5) * 30.0);
+            this.alertLookTarget = bot.getEyePosition().add(Math.cos(ang) * 9.0, 0.0, Math.sin(ang) * 9.0);
+            this.alertLookExpireMs = now + 2_600L;
+        }
+
+        if (!attackerIdentified) {
+            // Unseen sniper or command-invisible troll! Do NOT leak attacker coordinates or name into beliefs!
+            if (isCommandInvisibleNaked(attacker) || bot.distanceTo(attacker) <= 5.5) {
+                unseenHarassmentStrikes++;
+                lastUnseenHarassmentMs = now;
+            }
+            return false;
+        }
+
         EntityBelief b = getOrCreateBelief(bot, attacker, now);
         long prevDamagedMeMs = b.lastDamagedMeMs;
         b.lastDamagedMeMs = now;
         b.lastKnownPos = attacker.position();
-        b.uncertaintyRadius = 0.0;
+        b.uncertaintyRadius = cone == 2 ? 0.0 : 1.5;
 
-        // Feed damage event into perceptual latency queue
-        boolean frontal = isFrontalToBot(bot, attacker.getEyePosition());
-        perceptionQueue.observe(PerceptionQueue.EventType.TOOK_DAMAGE, attacker.getUUID(), attacker.position(), frontal, amount, now);
+        perceptionQueue.observe(PerceptionQueue.EventType.TOOK_DAMAGE, attacker.getUUID(), attacker.position(), cone == 2, amount, now);
 
         if (!(attacker instanceof ServerPlayer) || isExplicitDuel) {
             b.hostility = 1.0;
@@ -335,32 +581,102 @@ public final class TacticalBlackboard {
     }
 
     public static boolean isFrontalToBot(AgentPlayer bot, Vec3 targetEye) {
-        Vec3 toEnemy = targetEye.subtract(bot.getEyePosition());
-        double len = toEnemy.length();
-        if (len < 0.05) return true;
-        return bot.getLookAngle().dot(toEnemy.scale(1.0 / len)) > 0.35;
+        return SubjectiveWorldView.classifyVisionCone(bot, targetEye) == 2;
+    }
+
+    public static boolean isCommandInvisibleNaked(LivingEntity le) {
+        MobEffectInstance inv = le.getEffect(MobEffects.INVISIBILITY);
+        if (inv == null) return false;
+        boolean hasVisibleGear = !le.getMainHandItem().isEmpty() || !le.getOffhandItem().isEmpty()
+            || !le.getItemBySlot(EquipmentSlot.HEAD).isEmpty()
+            || !le.getItemBySlot(EquipmentSlot.CHEST).isEmpty()
+            || !le.getItemBySlot(EquipmentSlot.LEGS).isEmpty()
+            || !le.getItemBySlot(EquipmentSlot.FEET).isEmpty();
+        return !hasVisibleGear && !inv.isVisible();
     }
 
     /**
-     * Symmetric perception update (single authoritative world entity scan).
-     * Never peeks enemy inventory or exact HP; pushes combat cues into PerceptionQueue.
+     * Vanilla 64m All-Object-Penetrating Translucent Nametag Perception:
+     * In vanilla Minecraft client rendering (SEE_THROUGH nameplate), any non-sneaking (!isDiscrete())
+     * and non-invisible (!isInvisible()) player within 64 blocks inside the camera frustum (cone > 0)
+     * displays a visible translucent nametag THROUGH ANY SOLID WALL, MOUNTAIN, OR FLOOR.
+     * Sneaking (holding Shift) immediately disables through-wall nametag visibility!
      */
-    public void tickSense(AgentPlayer bot, @Nullable UUID explicitAttackUuid, AgentBlackboard.HuntMode huntMode, Collection<String> huntTypes) {
+    public static boolean canSeePlayerNametag(AgentPlayer bot, ServerPlayer player) {
+        if (player == null || player == bot || !player.isAlive() || player.level() != bot.level()) return false;
+        if (player.isDiscrete() || player.isInvisible() || player.hasEffect(MobEffects.INVISIBILITY)) return false;
+        if (bot.distanceToSqr(player) > 64.0 * 64.0) return false;
+        Vec3 nameplatePos = player.position().add(0.0, player.getBbHeight() + 0.35, 0.0);
+        return SubjectiveWorldView.classifyVisionCone(bot, nameplatePos) > 0;
+    }
+
+    public static boolean canPerceivePlayerSocialOrVisual(AgentPlayer bot, ServerPlayer player) {
+        return canPerceiveEntityVisually(bot, player) > 0 || canSeePlayerNametag(bot, player);
+    }
+
+    /**
+     * Evaluates direct body visual perception tier (strict collider sightline, used for weapon fire & stealth!):
+     * @return 2 = Foveal clear sight, 1 = Peripheral/particle-faint sight, 0 = Body unseen!
+     */
+    public static int canPerceiveEntityVisually(AgentPlayer bot, LivingEntity le) {
+        Vec3 chest = le.position().add(0.0, le.getBbHeight() * 0.6, 0.0);
+        int cone = SubjectiveWorldView.classifyVisionCone(bot, chest);
+        if (cone == 0) return 0; // Rear blind spot (>105 deg off look axis)!
+
+        if (!SubjectiveWorldView.hasTrueVisualLine(bot, le.getEyePosition())
+            && !SubjectiveWorldView.hasTrueVisualLine(bot, chest)) {
+            return 0; // Blocked by solid wall or half-slab floor!
+        }
+
+        MobEffectInstance inv = le.getEffect(MobEffects.INVISIBILITY);
+        if (inv == null) {
+            return cone;
+        }
+
+        // Invisible entity: check visible held items / armor pieces first
+        boolean hasVisibleGear = !le.getMainHandItem().isEmpty() || !le.getOffhandItem().isEmpty()
+            || !le.getItemBySlot(EquipmentSlot.HEAD).isEmpty()
+            || !le.getItemBySlot(EquipmentSlot.CHEST).isEmpty()
+            || !le.getItemBySlot(EquipmentSlot.LEGS).isEmpty()
+            || !le.getItemBySlot(EquipmentSlot.FEET).isEmpty();
+        double dist = bot.distanceTo(le);
+        if (hasVisibleGear) {
+            return dist <= 20.0 ? cone : 0;
+        }
+
+        // Command-hidden particles & naked -> completely invisible!
+        if (!inv.isVisible()) {
+            return 0;
+        }
+
+        // Potion swirl particles: only noticeable in foveal cone at short range, heavily masked in rain!
+        if (cone < 2) return 0;
+        boolean raining = bot.serverLevel().isRaining();
+        double maxParticleRange = raining ? 4.5 : 9.5;
+        return dist <= maxParticleRange ? 1 : 0;
+    }
+
+    public void tickSense(
+        AgentPlayer bot,
+        @Nullable UUID explicitAttackUuid,
+        AgentBlackboard.HuntMode huntMode,
+        Collection<String> huntTypes
+    ) {
         ServerLevel level = bot.serverLevel();
         long now = System.currentTimeMillis();
-
-        // Drain events that finished perceptual delay
         perceptionQueue.drainReady(now);
 
         Map<UUID, Boolean> prevVisible = new java.util.HashMap<>();
         for (EntityBelief b : beliefs.values()) {
             prevVisible.put(b.uuid, b.visibleNow);
             b.visibleNow = false;
+            b.nametagSeenNow = false;
         }
 
-        double scanRadius = explicitAttackUuid != null ? 64.0 : 48.0;
+        UUID followUuid = bot.getController().getBlackboard().followTargetUuid;
+        double scanRadius = (followUuid != null || explicitAttackUuid != null) ? COMPANION_TETHER_RANGE : 64.0;
         List<LivingEntity> nearby = level.getEntitiesOfClass(
-            LivingEntity.class, bot.getBoundingBox().inflate(scanRadius, 16.0, scanRadius),
+            LivingEntity.class, bot.getBoundingBox().inflate(scanRadius, 24.0, scanRadius),
             e -> e.isAlive() && e != bot
         );
 
@@ -371,77 +687,139 @@ public final class TacticalBlackboard {
             boolean isEnemyMob = le instanceof Enemy;
             boolean isPlayer = le instanceof ServerPlayer;
             boolean inHuntTypes = huntTypes != null && huntTypes.contains(arch);
-            boolean isTracked = beliefs.containsKey(le.getUUID()) || le.getUUID().equals(explicitAttackUuid);
+            boolean isCompanion = le.getUUID().equals(followUuid);
+            boolean isTracked = beliefs.containsKey(le.getUUID()) || isCompanion;
             if (!isEnemyMob && !isPlayer && !inHuntTypes && !isTracked) continue;
 
             double dist = bot.distanceTo(le);
-            if (!isPlayer && !isTracked && !inHuntTypes && dist > 24.0) continue;
+            if (!isPlayer && !isTracked && !inHuntTypes && dist > 26.0) continue;
+            if (isPlayer && !isCompanion && dist > 64.0) continue;
 
-            boolean canSee = bot.hasLineOfSight(le);
-            boolean nametagVisible = isPlayer && !le.isCrouching() && !le.isInvisible()
-                && (dist <= 32.0 || (canSee && dist <= 48.0));
-            boolean audioClue = !canSee && dist <= 8.5 && !le.isCrouching()
-                && (le.getDeltaMovement().horizontalDistanceSqr() > 0.002 || le.isUsingItem() || le.swinging);
+            int visionTier = canPerceiveEntityVisually(bot, le);
+            boolean canSee = visionTier > 0;
+            boolean nametagSeen = !canSee && isPlayer && canSeePlayerNametag(bot, (ServerPlayer) le);
 
-            if (!canSee && !nametagVisible && !audioClue && !le.getUUID().equals(explicitAttackUuid)) continue;
+            // Floor/Ceiling Acoustic Occlusion: sounds separated by >= 2.2m vertical floor slab do NOT trigger direct lock!
+            double absDy = Math.abs(le.getY() - bot.getY());
+            boolean sameFloorAcoustic = absDy < 2.15;
+            boolean makingNoise = !le.isCrouching()
+                && (le.getDeltaMovement().horizontalDistanceSqr() > 0.0025 || le.isUsingItem() || le.swinging);
+            boolean audioClue = !canSee && !nametagSeen && sameFloorAcoustic && dist <= 9.0 && makingNoise;
+
+            // REMOVED 112m wall-penetrating companionTrail GPS lock & explicitAttackUuid wallhack!
+            // Perception strictly flows from direct visual sight, vanilla 64m translucent nametag, or same-floor acoustic clue.
+            if (!canSee && !nametagSeen && !audioClue) continue;
 
             EntityBelief b = getOrCreateBelief(bot, le, now);
             boolean wasVis = Boolean.TRUE.equals(prevVisible.get(b.uuid));
-            boolean frontal = isFrontalToBot(bot, le.getEyePosition());
+            boolean frontal = (visionTier == 2);
 
             if (canSee) {
                 b.visibleNow = true;
+                if (isPlayer) {
+                    witnessedPlayersMs.put(b.uuid, now);
+                    HomesteadManager.recordWitnessedVisitorIfNearBase((ServerPlayer) le);
+                }
+
+                boolean faintParticleOnly = le.hasEffect(MobEffects.INVISIBILITY) && visionTier == 1;
                 b.lastKnownPos = le.position();
                 b.velocityHint = le.getDeltaMovement();
-                b.uncertaintyRadius = 0.0;
+                // Perceptual kinematic lag (~150ms EMA filter): human eyes cannot read instantaneous 1-tick A/D velocity reversals!
+                double kAlpha = frontal ? 0.42 : 0.24;
+                b.laggedPos = b.laggedPos.scale(1.0 - kAlpha).add(le.position().scale(kAlpha));
+                b.laggedVel = b.laggedVel.scale(1.0 - kAlpha).add(le.getDeltaMovement().scale(kAlpha));
+
+                b.lastVisiblePos = b.laggedPos;
+                b.lastVisibleVel = b.laggedVel;
+                b.lastVisibleMs = now;
+                b.uncertaintyRadius = faintParticleOnly ? (level.isRaining() ? 2.4 : 1.1) : 0.0;
                 b.lastObservedMs = now;
                 b.profile = ThreatProfile.infer(le);
                 b.baseArchetype = isPlayer ? 2.2 : b.profile.basePowerRating();
                 b.gearScore = estimateObservableGearScore(le);
                 b.observedArmorTier = estimateObservableArmorTier(le);
-                b.observedAbsorptionHint = le.getAbsorptionAmount() > 0.5f; // golden hearts visual sheen on players
                 ItemStack main = le.getMainHandItem();
                 b.observedHeldItem = main.isEmpty() ? "" : BuiltInRegistries.ITEM.getKey(main.getItem()).getPath();
                 b.observedRanged = b.profile.hasRanged();
 
-                // Observe hurt flash (vanilla red hit animation) to accumulate symmetric observedDamageTaken
-                if (le.hurtTime > 0 && b.prevHurtTime == 0 && (now - b.lastSelfDamageAtMs) > 250L) {
-                    b.observedDamageTaken = Math.min(60.0, b.observedDamageTaken + 3.5);
-                    b.lastHitTimeMs = now;
+                if (le.hurtTime > 0 && b.prevHurtTime == 0) {
+                    if (b.pendingShotVerifyUntilMs > 0L && now <= b.pendingShotVerifyUntilMs) {
+                        b.confirmRangedHit(now);
+                    }
+                    if ((now - b.lastSelfDamageAtMs) > 250L) {
+                        b.observedDamageTaken = Math.min(60.0, b.observedDamageTaken + 3.5);
+                        b.lastHitTimeMs = now;
+                    }
                 }
                 b.prevHurtTime = le.hurtTime;
 
-                // Slowly decay estimated damage when enemy appears to heal/eat or after long pause out of hitstun
                 if (le.isUsingItem() && le.getUseItem().has(DataComponents.FOOD)) {
                     b.observedDamageTaken = Math.max(0.0, b.observedDamageTaken - 0.15);
+                    if (le.getUseItem().is(net.minecraft.world.item.Items.GOLDEN_APPLE)
+                        || le.getUseItem().is(net.minecraft.world.item.Items.ENCHANTED_GOLDEN_APPLE)) {
+                        b.observedAbsorptionHint = true;
+                    }
                 } else if (now - b.lastHitTimeMs > 6_000L && now - b.lastSelfDamageAtMs > 6_000L) {
                     b.observedDamageTaken = Math.max(0.0, b.observedDamageTaken - 0.06);
                 }
 
-                // Feed combat cues into PerceptionQueue
                 if (!wasVis) {
                     perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_ENTER_LOS, b.uuid, le.position(), frontal, 1.0f, now);
+                    b.habits.lastEnterLosMs = now;
                 }
                 boolean aimingRanged = isAimingRanged(le);
                 boolean holdingAxe = main.getItem() instanceof AxeItem;
                 boolean raisingShield = le.isBlocking() || (le.isUsingItem() && le.getUseItem().getItem() instanceof ShieldItem);
+                b.observedHasOffhandShield = le.getOffhandItem().getItem() instanceof ShieldItem
+                    || main.getItem() instanceof ShieldItem;
+                if (raisingShield) {
+                    b.lastShieldRaisedMs = now;
+                    // If opponent visibly raised shield again, disable window clearly ended
+                    b.observedShieldDisabledUntilMs = 0L;
+                }
+
+                // Track opponent bow draw phase for timed pre-release dodge/shield flash!
+                if (main.getItem() instanceof BowItem && le.isUsingItem()) {
+                    b.habits.estimatedBowDrawTicks = Math.min(40, b.habits.estimatedBowDrawTicks + 2);
+                } else {
+                    b.habits.estimatedBowDrawTicks = 0;
+                }
 
                 if (aimingRanged) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_AIM_RANGED, b.uuid, le.position(), frontal, 1.0f, now);
+                    if (!b.habits.prevAimingRanged || now - b.habits.lastAimEventMs >= CUE_KEEPALIVE_MS) {
+                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_AIM_RANGED, b.uuid, le.position(), frontal, 1.0f, now);
+                        b.habits.lastAimEventMs = now;
+                    }
                 } else if (b.habits.prevAimingRanged) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_STOP_ACTION, b.uuid, le.position(), frontal, 0.0f, now);
+                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_STOP_RANGED, b.uuid, le.position(), frontal, 0.0f, now);
+                    b.habits.lastAimEventMs = now;
                 }
                 if (holdingAxe) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_HOLD_AXE, b.uuid, le.position(), frontal, 1.0f, now);
+                    if (!b.habits.prevHeldAxe || now - b.habits.lastAxeEventMs >= CUE_KEEPALIVE_MS) {
+                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_HOLD_AXE, b.uuid, le.position(), frontal, 1.0f, now);
+                        b.habits.lastAxeEventMs = now;
+                    }
+                } else if (b.habits.prevHeldAxe) {
+                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_UNHOLD_AXE, b.uuid, le.position(), frontal, 0.0f, now);
+                    b.habits.lastAxeEventMs = now;
                 }
                 if (raisingShield) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_RAISE_SHIELD, b.uuid, le.position(), frontal, 1.0f, now);
+                    if (!b.habits.prevRaisingShield || now - b.habits.lastShieldEventMs >= CUE_KEEPALIVE_MS) {
+                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_RAISE_SHIELD, b.uuid, le.position(), frontal, 1.0f, now);
+                        b.habits.lastShieldEventMs = now;
+                    }
+                } else if (b.habits.prevRaisingShield) {
+                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_LOWER_SHIELD, b.uuid, le.position(), frontal, 0.0f, now);
+                    b.habits.lastShieldEventMs = now;
                 }
                 if (le.swinging) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_SWING, b.uuid, le.position(), frontal, 1.0f, now);
+                    if (!b.habits.prevSwinging || now - b.habits.lastSwingEventMs >= 250L) {
+                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_SWING, b.uuid, le.position(), frontal, 1.0f, now);
+                        b.habits.lastSwingEventMs = now;
+                    }
                 }
+                b.habits.prevSwinging = le.swinging;
 
-                // Update sliding-window opponent habit profile (only on visible ticks!)
                 updateOpponentProfile(bot, le, b, holdingAxe, raisingShield, aimingRanged);
 
                 if (b.isHostile() && dist <= 22.0) {
@@ -454,51 +832,103 @@ public final class TacticalBlackboard {
                 }
             } else {
                 if (wasVis) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_EXIT_LOS, b.uuid, le.position(), frontal, 0.0f, now);
+                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_EXIT_LOS, b.uuid, b.lastVisiblePos, frontal, 0.0f, now);
+                    if (now - b.habits.lastEnterLosMs <= 2500L) {
+                        b.habits.recordPeek(now);
+                    }
                 }
-                if (nametagVisible) {
+                if (nametagSeen) {
+                    // Vanilla translucent nametag through terrain/walls: reveals coarse direction/presence, NOT exact velocity or attack line!
+                    b.nametagSeenNow = true;
+                    witnessedPlayersMs.put(b.uuid, now);
+                    HomesteadManager.recordWitnessedVisitorIfNearBase((ServerPlayer) le);
                     b.lastKnownPos = le.position();
-                    b.velocityHint = le.getDeltaMovement();
-                    b.uncertaintyRadius = 1.2;
+                    b.laggedPos = b.laggedPos.scale(0.80).add(le.position().scale(0.20));
+                    b.uncertaintyRadius = 2.0;
                     b.lastObservedMs = now;
                 } else if (audioClue) {
-                    b.lastKnownPos = le.position();
+                    // Imprecise acoustic sound circle on same floor (no velocity vector, triggers early-warning head turn!)
+                    double jitterX = (bot.getRandom().nextDouble() - 0.5) * 2.4;
+                    double jitterZ = (bot.getRandom().nextDouble() - 0.5) * 2.4;
+                    b.lastKnownPos = le.position().add(jitterX, 0.0, jitterZ);
                     b.velocityHint = Vec3.ZERO;
-                    b.uncertaintyRadius = Math.min(b.uncertaintyRadius, 3.0);
-                    b.lastObservedMs = Math.max(b.lastObservedMs, now - 1500L);
-                } else if (le.getUUID().equals(explicitAttackUuid)) {
-                    // Track explicit duel target's general area without granting item peeking
-                    b.lastKnownPos = le.position();
-                    b.uncertaintyRadius = Math.min(b.uncertaintyRadius + 0.5, 4.0);
+                    b.uncertaintyRadius = 3.2;
                     b.lastObservedMs = Math.max(b.lastObservedMs, now - 1200L);
+                    if (isEnemyMob && alertLookTarget == null) {
+                        alertLookTarget = b.lastKnownPos.add(0, 1.0, 0);
+                        alertLookExpireMs = now + 1_600L;
+                    }
                 }
             }
 
+            // NEVER promote an unseen mob behind walls/floors to active hostility! Must be seen first!
             if (le.getUUID().equals(explicitAttackUuid)) {
                 b.hostility = 1.0;
                 b.highUrgency = true;
-            } else if (isEnemyMob && huntMode == AgentBlackboard.HuntMode.HOSTILES && dist <= 16.0) {
+            } else if (canSee && isEnemyMob && huntMode == AgentBlackboard.HuntMode.HOSTILES && dist <= 16.0) {
                 b.hostility = Math.max(b.hostility, 0.85);
-            } else if (inHuntTypes && dist <= 18.0) {
+            } else if (canSee && inHuntTypes && dist <= 18.0) {
                 b.hostility = Math.max(b.hostility, 0.70);
             }
         }
 
-        // Decay hostility, expand uncertainty, prune stale entries
         double totalHostilePower = 0.0;
         double blindHostilePower = 0.0;
         detourIgnoredTargets.entrySet().removeIf(e -> e.getValue() < now);
+        witnessedPlayersMs.entrySet().removeIf(e -> now - e.getValue() > 120_000L);
 
         List<UUID> toRemove = new ArrayList<>();
         for (EntityBelief b : beliefs.values()) {
+            b.settleExpiredPendingShot(now);
             long unseenMs = now - b.lastObservedMs;
             if (!b.visibleNow) {
-                b.uncertaintyRadius = Math.min(12.0, 0.6 + (unseenMs / 1000.0) * 1.4);
+                b.uncertaintyRadius = Math.min(14.0, 0.8 + (unseenMs / 1000.0) * 1.5);
             }
             Entity live = level.getEntity(b.uuid);
+            boolean chunkLoaded = level.hasChunkAt(BlockPos.containing(b.lastKnownPos));
+            boolean deadOrDiscarded = (live != null && !live.isAlive()) || (!b.isPlayer && live == null && chunkLoaded);
+            if (deadOrDiscarded) {
+                // Player-symmetric death verification: only instantly confirm death & ranged hit when visually seen
+                // (or when directly inspecting the empty lastKnownPos in clear LOS); never wallhack-confirm behind walls!
+                Vec3 checkSpot = b.lastKnownPos.add(0.0, 0.7, 0.0);
+                boolean canVisuallyVerifySpot = b.visibleNow
+                    || (bot.position().distanceToSqr(checkSpot) <= 26.0 * 26.0
+                        && SubjectiveWorldView.classifyVisionCone(bot, checkSpot) > 0
+                        && SubjectiveWorldView.hasTrueVisualLine(bot, checkSpot));
+                if (canVisuallyVerifySpot) {
+                    if (b.pendingShotVerifyUntilMs > 0L) {
+                        b.confirmRangedHit(now);
+                    }
+                    confirmedDefeatedMs.put(b.name.toLowerCase(), now);
+                    if (b.archetype != null && !b.archetype.isBlank()) {
+                        confirmedDefeatedMs.put(b.archetype.toLowerCase(), now);
+                    }
+                    AgentTelemetryProbe.record("BELIEF", "PURGE_GONE_VERIFIED", 500L, "entity=" + b.name);
+                    toRemove.add(b.uuid);
+                    continue;
+                }
+            }
+            confirmedDefeatedMs.entrySet().removeIf(e -> now - e.getValue() > 60_000L);
+            // Occlusion-Shadow Propagation: seeing empty air at the last corner does NOT mean the opponent
+            // vanished — shift probability mass forward into the occluded shadow behind the corner!
+            if (!b.visibleNow && (now - b.lastVisibleMs) > 650L) {
+                Vec3 checkPt = b.lastKnownPos.add(0.0, 0.7, 0.0);
+                if (bot.position().distanceToSqr(checkPt) <= 20.0 * 20.0
+                    && SubjectiveWorldView.classifyVisionCone(bot, checkPt) >= 2
+                    && SubjectiveWorldView.hasTrueVisualLine(bot, checkPt)) {
+                    Vec3 pushDir = b.lastVisibleVel.horizontalDistanceSqr() > 0.0025
+                        ? new Vec3(b.lastVisibleVel.x, 0.0, b.lastVisibleVel.z).normalize()
+                        : b.lastKnownPos.subtract(bot.position()).multiply(1.0, 0.0, 1.0);
+                    if (pushDir.horizontalDistanceSqr() > 0.01) {
+                        b.lastKnownPos = b.lastKnownPos.add(pushDir.normalize().scale(2.8));
+                    }
+                    b.lastObservedMs -= 700L;
+                    unseenMs = now - b.lastObservedMs;
+                }
+            }
             if (b.isPlayer && !b.uuid.equals(explicitAttackUuid)) {
                 long hitAge = now - b.lastDamagedMeMs;
-                if (live instanceof ServerPlayer sp && sp.isCrouching() && hitAge > 4_000L && b.hostility > 0.0) {
+                if (b.visibleNow && live instanceof ServerPlayer sp && sp.isCrouching() && hitAge > 4_000L && b.hostility > 0.0) {
                     b.hostility = Math.max(-0.35, b.hostility - 0.08);
                     if (b.hostility < HOSTILITY_AGGRO_THRESHOLD) b.highUrgency = false;
                 } else if (hitAge > 12_000L && b.hostility > -0.35) {
@@ -506,7 +936,8 @@ public final class TacticalBlackboard {
                     if (b.hostility < HOSTILITY_AGGRO_THRESHOLD) b.highUrgency = false;
                 }
             }
-            if (unseenMs > 12_000L || (live != null && !live.isAlive())) {
+            long keepMs = b.uuid.equals(followUuid) ? 60_000L : 14_000L;
+            if (unseenMs > keepMs) {
                 toRemove.add(b.uuid);
                 continue;
             }
@@ -538,18 +969,17 @@ public final class TacticalBlackboard {
         double axeSwapped = (holdingAxe && !h.prevHeldAxe) ? 1.0 : 0.0;
         h.axeSwapFreq = h.axeSwapFreq * (1.0 - alpha) + axeSwapped * alpha;
 
-        // Lateral strafe bias relative to line-of-sight vector from bot -> enemy
-        Vec3 toEnemy = le.position().subtract(bot.position());
+        Vec3 toEnemy = b.laggedPos.subtract(bot.position());
         if (toEnemy.horizontalDistanceSqr() > 0.5) {
             Vec3 fwd = new Vec3(toEnemy.x, 0.0, toEnemy.z).normalize();
             Vec3 leftOfBot = new Vec3(-fwd.z, 0.0, fwd.x);
-            double latVel = le.getDeltaMovement().dot(leftOfBot);
+            double latVel = b.laggedVel.dot(leftOfBot);
             if (Math.abs(latVel) > 0.04) {
                 h.strafeLeftBias = h.strafeLeftBias * 0.94 + (latVel > 0 ? 0.06 : 0.0);
             }
         }
         h.prevHeldAxe = holdingAxe;
-        h.prevBlocking = raisingShield;
+        h.prevRaisingShield = raisingShield;
         h.prevAimingRanged = aimingRanged;
         h.samples = Math.min(10000, h.samples + 1);
     }
@@ -575,16 +1005,16 @@ public final class TacticalBlackboard {
                 b.baseArchetype = 2.2;
                 b.hostility = -0.35;
                 b.historyMod = playerHistoryMods.getOrDefault(b.name.toLowerCase(), 1.0);
+                double[] prior = playerHabitPriors.get(b.name.toLowerCase());
+                if (prior != null) applyHabitPrior(b.habits, prior);
             } else {
                 b.baseArchetype = b.profile.basePowerRating();
                 if (b.profile.explosive()) {
                     b.hostility = 0.85;
                 } else if (le instanceof Enemy) {
                     b.hostility = (le instanceof Mob m && m.getTarget() == bot) ? 1.0 : 0.5;
-                } else if (b.profile.favorsVerticalEscape()) {
-                    b.hostility = 0.0; // Heavy neutral brutes (e.g. Iron Golem) stay neutral until provoked
                 } else {
-                    b.hostility = -0.5;
+                    b.hostility = 0.0;
                 }
             }
             b.gearScore = estimateObservableGearScore(le);

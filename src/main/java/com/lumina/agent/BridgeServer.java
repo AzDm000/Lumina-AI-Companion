@@ -35,12 +35,22 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
 
 /**
- * Localhost NDJSON TCP bridge connecting LuminaAgent (body) to the external Node.js DeepSeek-Flash Brain Service.
- * Enforces hard code-level privilege separation via server-issued ephemeral adminTurnIds.
+ * Asynchronous Non-Blocking NDJSON TCP Bridge (v2.0):
+ * - Offloads socket serialization & out.flush() onto a dedicated per-session writer queue so chat/events
+ *   NEVER block the 50ms Minecraft Server Tick Thread!
+ * - Enforces Sensory Fairness:
+ *   1) buildStateSnapshot strictly filters entities & dropped items by true FOV/LOS (no 10m wallhack!).
+ *   2) follow/attack prohibit global PlayerList GPS on unseen strangers (while keeping 112m companion tether).
+ *   3) ride_entity uses Partner-Centric vehicle grounding.
+ *   4) emitDamageEvent hides unseen sniper identity & coordinates.
+ *   5) set_gamemode is locked exclusively to admin-authorized turns.
+ * - Exposes 4D Orthogonal Control Basis (set_directive) and safe 3s-stationary travel_dimension.
  */
 public final class BridgeServer {
     private static final Logger LOGGER = LoggerFactory.getLogger("LuminaAgent");
@@ -52,32 +62,55 @@ public final class BridgeServer {
     private static Thread acceptThread;
 
     private static final List<ClientSession> SESSIONS = new CopyOnWriteArrayList<>();
-    /** Server-issued ephemeral admin turn tokens (token -> expiryMs). Never issued for non-admin chat! */
     private static final Map<String, Long> VALID_ADMIN_TURNS = new ConcurrentHashMap<>();
 
     private static final class ClientSession {
         final Socket socket;
         final BufferedWriter out;
+        final BlockingQueue<String> sendQueue = new LinkedBlockingQueue<>(256);
+        final Thread writerThread;
         volatile boolean authed = false;
+        volatile boolean closed = false;
 
         ClientSession(Socket socket, BufferedWriter out) {
             this.socket = socket;
             this.out = out;
+            this.writerThread = new Thread(this::drainLoop, "LuminaAgent-BridgeWriter");
+            this.writerThread.setDaemon(true);
+            this.writerThread.start();
         }
 
-        synchronized void send(JsonObject obj) {
-            if (!authed || socket.isClosed()) return;
+        private void drainLoop() {
             try {
-                out.write(GSON.toJson(obj));
-                out.newLine();
-                out.flush();
+                while (!closed && !socket.isClosed()) {
+                    String payload = sendQueue.take();
+                    out.write(payload);
+                    out.newLine();
+                    if (sendQueue.isEmpty()) {
+                        out.flush();
+                    }
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
             } catch (IOException e) {
                 closeQuietly();
             }
         }
 
+        void send(JsonObject obj) {
+            if (closed || socket.isClosed()) return;
+            if (!authed && !("auth_ok".equals(getStr(obj, "type", "")))) return;
+            String line = GSON.toJson(obj);
+            if (!sendQueue.offer(line)) {
+                sendQueue.poll(); // Drop oldest if Brain stalled
+                sendQueue.offer(line);
+            }
+        }
+
         void closeQuietly() {
+            closed = true;
             SESSIONS.remove(this);
+            writerThread.interrupt();
             try { socket.close(); } catch (IOException ignored) {}
         }
     }
@@ -164,7 +197,6 @@ public final class BridgeServer {
                     continue;
                 }
 
-                // Dispatch authenticated command onto MC server thread
                 final ClientSession finalSession = session;
                 MinecraftServer srv = serverRef;
                 if (srv != null) {
@@ -179,7 +211,9 @@ public final class BridgeServer {
 
     private static void handleCommand(MinecraftServer server, ClientSession session, String type, JsonObject msg) {
         if ("get_state".equals(type)) {
-            session.send(buildStateSnapshot(server));
+            JsonObject snapshot = buildStateSnapshot(server);
+            if (msg.has("id")) snapshot.add("id", msg.get("id"));
+            session.send(snapshot);
             return;
         }
 
@@ -193,7 +227,7 @@ public final class BridgeServer {
             case "say" -> {
                 String text = getStr(msg, "text", "");
                 if (!text.isBlank()) {
-                    AgentLifecycleManager.broadcastBotChat(server, text);
+                    bot.getController().enqueueOrSpeakChat(server, text);
                     sendCmdResult(session, msg, true, "said");
                 }
             }
@@ -206,17 +240,28 @@ public final class BridgeServer {
                 sendCmdResult(session, msg, true, "moving_to_" + x + "_" + y + "_" + z);
             }
             case "follow" -> {
-                Entity target = resolveEntity(bot, msg);
+                Entity target = resolvePerceivedEntity(bot, msg);
                 if (target == null) {
-                    sendCmdResult(session, msg, false, "target_not_found");
+                    sendCmdResult(session, msg, false, "target_not_in_sight_ask_coordinates");
                     return;
                 }
                 double dist = msg.has("distance") ? msg.get("distance").getAsDouble() : 2.8;
                 bot.getController().setFollow(target.getUUID(), target.getName().getString(), dist, getStr(msg, "reason", "brain_follow"));
                 sendCmdResult(session, msg, true, "following_" + target.getName().getString());
             }
+            case "set_directive" -> {
+                applyCompanionDirective(bot, msg);
+                sendCmdResult(session, msg, true, "directive_applied");
+            }
+            case "travel_dimension" -> {
+                String targetDim = getStr(msg, "dimension", HomeGravityField.OVERWORLD_DIM);
+                String res = bot.getController().requestDimensionTravel(targetDim, false);
+                boolean ok = res.startsWith("casting_") || res.startsWith("already_");
+                sendCmdResult(session, msg, ok, res);
+            }
             case "update_blackboard" -> {
                 AgentBlackboard bb = bot.getController().getBlackboard();
+                TacticalBlackboard tbb = bot.getController().getTacticalBlackboard();
                 if (msg.has("clearFollow") && msg.get("clearFollow").getAsBoolean()) {
                     bb.followTargetName = null;
                     bb.followTargetUuid = null;
@@ -233,12 +278,14 @@ public final class BridgeServer {
                         bb.interactPlayerName = null;
                         bb.suppressSoftFollowUntilMs = System.currentTimeMillis() + 45_000L;
                     } else {
-                        bb.followTargetName = ft;
-                        bb.suppressSoftFollowUntilMs = 0L;
                         ServerPlayer sp = server.getPlayerList().getPlayerByName(ft);
-                        bb.followTargetUuid = sp != null ? sp.getUUID() : null;
-                        if (sp != null) bot.getController().forgiveEntity(sp.getUUID());
-                        if (bot.isPassenger()) bot.stopRiding();
+                        if (sp != null && tbb.isPlayerPerceivedOrTethered(bot, sp, bb.followTargetUuid)) {
+                            bb.followTargetName = ft;
+                            bb.suppressSoftFollowUntilMs = 0L;
+                            bb.followTargetUuid = sp.getUUID();
+                            bot.getController().forgiveEntity(sp.getUUID());
+                            if (bot.isPassenger()) bot.stopRiding();
+                        }
                     }
                 }
                 if (msg.has("followDistance")) {
@@ -262,16 +309,20 @@ public final class BridgeServer {
                 if (msg.has("clearAttack") && msg.get("clearAttack").getAsBoolean()) {
                     bot.getController().forgiveEntity(null);
                 }
+                boolean attackTargetMissing = false;
                 if (msg.has("attackTarget")) {
                     String atkName = getStr(msg, "attackTarget", "");
                     if (!atkName.isBlank()) {
                         ServerPlayer sp = server.getPlayerList().getPlayerByName(atkName);
-                        if (sp != null && sp != bot && sp.isAlive() && sp.level() == bot.level()) {
+                        if (sp != null && sp != bot && sp.isAlive()
+                            && tbb.isPlayerPerceivedOrTethered(bot, sp, bb.followTargetUuid)) {
                             bb.followTargetName = null;
                             bb.followTargetUuid = null;
                             bb.suppressSoftFollowUntilMs = System.currentTimeMillis() + 60_000L;
                             bb.explicitAttackUuid = sp.getUUID();
-                            bot.getController().getTacticalBlackboard().markExplicitHostile(bot, sp);
+                            tbb.markExplicitHostile(bot, sp);
+                        } else {
+                            attackTargetMissing = true;
                         }
                     }
                 }
@@ -282,28 +333,29 @@ public final class BridgeServer {
                         if (sp != null) bot.getController().forgiveEntity(sp.getUUID());
                     }
                 }
-                if (msg.has("riskTolerance")) {
-                    bb.llmRiskTolerance = Math.max(0.2, Math.min(0.95, msg.get("riskTolerance").getAsDouble()));
-                    bb.llmPolicyStartMs = System.currentTimeMillis();
-                    bb.llmPolicyExpireMs = bb.llmPolicyStartMs + 4_000L;
-                }
-                if (msg.has("posture")) {
-                    bb.llmPosture = getStr(msg, "posture", "AUTO").toUpperCase();
-                    bb.llmPolicyStartMs = System.currentTimeMillis();
-                    bb.llmPolicyExpireMs = bb.llmPolicyStartMs + 4_000L;
-                }
-                if (msg.has("gambleTollDiscount")) {
-                    bb.llmGambleDiscount = Math.max(0.3, Math.min(1.0, msg.get("gambleTollDiscount").getAsDouble()));
-                    bb.llmPolicyStartMs = System.currentTimeMillis();
-                    bb.llmPolicyExpireMs = bb.llmPolicyStartMs + 3_000L;
-                }
                 if (msg.has("tactical_intent") && msg.get("tactical_intent").isJsonObject()) {
-                    applyTacticalIntent(bb, msg.getAsJsonObject("tactical_intent"));
+                    applyTacticalIntent(bot, bb, msg.getAsJsonObject("tactical_intent"));
                 }
-                if (msg.has("playerHistoryMod") && msg.has("playerName")) {
-                    bot.getController().getTacticalBlackboard().setPlayerHistoryMod(
-                        getStr(msg, "playerName", ""), msg.get("playerHistoryMod").getAsDouble()
-                    );
+                if (msg.has("playerName")) {
+                    String pName = getStr(msg, "playerName", "");
+                    if (msg.has("playerHistoryMod")) {
+                        tbb.setPlayerHistoryMod(pName, msg.get("playerHistoryMod").getAsDouble());
+                    }
+                    if (msg.has("playerAffinity")) {
+                        tbb.setPlayerAffinity(pName, msg.get("playerAffinity").getAsDouble());
+                    }
+                    if (msg.has("opponentHabits") && msg.get("opponentHabits").isJsonObject()) {
+                        JsonObject habits = msg.getAsJsonObject("opponentHabits");
+                        double shieldRate = habits.has("shieldRate") && !habits.get("shieldRate").isJsonNull()
+                            ? habits.get("shieldRate").getAsDouble() : 0.0;
+                        double rangedRate = habits.has("rangedRate") && !habits.get("rangedRate").isJsonNull()
+                            ? habits.get("rangedRate").getAsDouble() : 0.0;
+                        double axeSwapFreq = habits.has("axeSwapFreq") && !habits.get("axeSwapFreq").isJsonNull()
+                            ? habits.get("axeSwapFreq").getAsDouble() : 0.0;
+                        double strafeLeftBias = habits.has("strafeLeftBias") && !habits.get("strafeLeftBias").isJsonNull()
+                            ? habits.get("strafeLeftBias").getAsDouble() : 0.5;
+                        tbb.seedPlayerHabits(pName, shieldRate, rangedRate, axeSwapFreq, strafeLeftBias);
+                    }
                 }
                 if (msg.has("wSurvival")) bb.wSurvival = clampWeight(msg.get("wSurvival").getAsDouble());
                 if (msg.has("wCombat")) bb.wCombat = clampWeight(msg.get("wCombat").getAsDouble());
@@ -321,7 +373,11 @@ public final class BridgeServer {
                         bb.searchRadius = msg.has("searchRadius") ? Math.max(8.0, Math.min(40.0, msg.get("searchRadius").getAsDouble())) : 24.0;
                     }
                 }
-                sendCmdResult(session, msg, true, "blackboard_updated");
+                if (attackTargetMissing) {
+                    sendCmdResult(session, msg, false, "attack_target_not_in_sight_ask_coordinates");
+                } else {
+                    sendCmdResult(session, msg, true, "blackboard_updated");
+                }
             }
             case "register_goal" -> {
                 GoalContractManager.GoalContract g = new GoalContractManager.GoalContract();
@@ -350,7 +406,7 @@ public final class BridgeServer {
                 String query = getStr(msg, "query", "");
                 int radius = getInt(msg, "radius", 16);
                 int maxResults = getInt(msg, "maxResults", 10);
-                JsonObject scan = BlockScanner.findBlocksByType(bot.serverLevel(), bot.blockPosition(), query, radius, maxResults);
+                JsonObject scan = BlockScanner.findBlocksByType(bot.serverLevel(), bot, bot.blockPosition(), query, radius, maxResults);
                 JsonObject res = new JsonObject();
                 res.addProperty("type", "scan_result");
                 if (msg.has("id")) res.add("id", msg.get("id"));
@@ -360,7 +416,7 @@ public final class BridgeServer {
             }
             case "scan_surface" -> {
                 int radius = getInt(msg, "radius", 8);
-                JsonObject scan = BlockScanner.scanSurfaceArea(bot.serverLevel(), bot.blockPosition(), radius);
+                JsonObject scan = BlockScanner.scanSurfaceArea(bot.serverLevel(), bot, bot.blockPosition(), radius);
                 JsonObject res = new JsonObject();
                 res.addProperty("type", "scan_result");
                 if (msg.has("id")) res.add("id", msg.get("id"));
@@ -369,16 +425,16 @@ public final class BridgeServer {
                 session.send(res);
             }
             case "attack" -> {
-                Entity target = resolveEntity(bot, msg);
+                Entity target = resolvePerceivedEntity(bot, msg);
                 if (target == null || target == bot) {
-                    sendCmdResult(session, msg, false, "attack_target_not_found");
+                    sendCmdResult(session, msg, false, "attack_target_not_in_sight");
                     return;
                 }
                 bot.getController().setAttack(target.getUUID(), getStr(msg, "reason", "brain_attack"));
                 sendCmdResult(session, msg, true, "attacking_" + target.getName().getString());
             }
             case "tactical_intent" -> {
-                applyTacticalIntent(bot.getController().getBlackboard(), msg);
+                applyTacticalIntent(bot, bot.getController().getBlackboard(), msg);
                 sendCmdResult(session, msg, true, "tactical_intent_applied");
             }
             case "stop" -> {
@@ -387,7 +443,8 @@ public final class BridgeServer {
             }
             case "break_block" -> {
                 BlockPos pos = new BlockPos(getInt(msg, "x", 0), getInt(msg, "y", 0), getInt(msg, "z", 0));
-                bot.getController().setBreakBlock(pos, getStr(msg, "reason", "brain_break"));
+                String requester = getStr(msg, "requester", "");
+                bot.getController().setBreakBlock(pos, getStr(msg, "reason", "brain_break"), requester);
                 sendCmdResult(session, msg, true, "breaking_" + pos.toShortString());
             }
             case "place_block" -> {
@@ -420,7 +477,7 @@ public final class BridgeServer {
                     ? new BlockPos(getInt(msg, "x", 0), getInt(msg, "y", 0), getInt(msg, "z", 0))
                     : null;
                 String outcome = bot.getController().useItemByKeyword(item, targetPos, count);
-                boolean ok = outcome.startsWith("used_") || outcome.startsWith("ate_") || outcome.startsWith("approaching_");
+                boolean ok = outcome.startsWith("used_") || outcome.startsWith("eating_") || outcome.startsWith("approaching_");
                 sendCmdResult(session, msg, ok, outcome);
             }
             case "pillar_up" -> {
@@ -430,23 +487,46 @@ public final class BridgeServer {
                 sendCmdResult(session, msg, true, "pillaring_" + height);
             }
             case "ride_entity" -> {
-                Entity vehicle = resolveEntity(bot, msg);
+                Entity partner = bot.getController().resolveCompanionPartner();
+                Entity vehicle = CompanionDirector.selectPartnerCentricVehicle(bot, getStr(msg, "name", ""), partner);
                 boolean ok = vehicle != null && bot.getController().rideEntity(vehicle);
-                sendCmdResult(session, msg, ok, ok ? "riding_" + vehicle.getType().toShortString() : "ride_failed");
+                sendCmdResult(session, msg, ok, ok ? "riding_" + vehicle.getType().toShortString() : "ride_failed_no_visible_vehicle");
             }
             case "dismount" -> {
                 bot.getController().dismount();
                 sendCmdResult(session, msg, true, "dismounted");
             }
+            case "pursue_project" -> {
+                String projectId = getStr(msg, "projectId", getStr(msg, "goal", ""));
+                String res = bot.getController().getAutonomyEngine().selectProjectFromBrain(bot.serverLevel(), bot, projectId);
+                boolean ok = res.startsWith("started:") || res.startsWith("stopped");
+                sendCmdResult(session, msg, ok, res);
+            }
+            case "relocate_homestead" -> {
+                String adminTurnId = getStr(msg, "adminTurnId", "");
+                if (!consumeOrValidateAdminTurn(adminTurnId)) {
+                    sendCmdResult(session, msg, false, "DENIED: only admin can order homestead relocation");
+                    return;
+                }
+                BlockPos hint = (msg.has("x") && msg.has("y") && msg.has("z"))
+                    ? new BlockPos(getInt(msg, "x", 0), getInt(msg, "y", 0), getInt(msg, "z", 0))
+                    : null;
+                String res = HomesteadManager.startRelocation(bot, hint, getStr(msg, "reason", "管理员通知搬家迁址"));
+                sendCmdResult(session, msg, "relocation_started".equals(res), res);
+            }
             case "set_gamemode" -> {
-                // Deepseek is allowed to toggle her own survival/creative mode freely
+                // HARD PRIVILEGE GATE: AI cannot self-toggle Creative mode; strictly requires adminTurnId!
+                String adminTurnId = getStr(msg, "adminTurnId", "");
+                if (!consumeOrValidateAdminTurn(adminTurnId)) {
+                    sendCmdResult(session, msg, false, "DENIED: survival companion cannot self-switch gamemode");
+                    return;
+                }
                 String gmStr = getStr(msg, "mode", "survival");
                 GameType gm = "creative".equalsIgnoreCase(gmStr) ? GameType.CREATIVE : GameType.SURVIVAL;
                 bot.setGameMode(gm);
                 sendCmdResult(session, msg, true, "gamemode_" + gm.getName());
             }
             case "run_command" -> {
-                // HARD PRIVILEGE GATE: strictly requires a valid server-issued adminTurnId!
                 String adminTurnId = getStr(msg, "adminTurnId", "");
                 String cmd = getStr(msg, "command", "").trim();
                 if (!consumeOrValidateAdminTurn(adminTurnId)) {
@@ -478,24 +558,80 @@ public final class BridgeServer {
         }
     }
 
+    private static void applyCompanionDirective(AgentPlayer bot, JsonObject msg) {
+        CompanionDirector cd = bot.getController().getCompanion();
+        AgentBlackboard bb = bot.getController().getBlackboard();
+        try {
+            if (msg.has("spatial")) cd.spatialMode = CompanionDirector.SpatialMode.valueOf(getStr(msg, "spatial", "COMPANION_ORBIT").toUpperCase());
+        } catch (IllegalArgumentException ignored) {}
+        try {
+            if (msg.has("bearing")) cd.bearingPref = CompanionDirector.BearingPref.valueOf(getStr(msg, "bearing", "AUTO_SIDE").toUpperCase());
+        } catch (IllegalArgumentException ignored) {}
+        try {
+            if (msg.has("posture")) cd.postureMode = CompanionDirector.PostureMode.valueOf(getStr(msg, "posture", "MIRROR_PLAYER").toUpperCase());
+        } catch (IllegalArgumentException ignored) {}
+        try {
+            if (msg.has("attention")) cd.attentionMode = CompanionDirector.AttentionMode.valueOf(getStr(msg, "attention", "AUTO_SALIENCY").toUpperCase());
+        } catch (IllegalArgumentException ignored) {}
+        try {
+            if (msg.has("loot")) cd.lootPolicy = CompanionDirector.LootPolicy.valueOf(getStr(msg, "loot", "RESPECT_PLAYER").toUpperCase());
+        } catch (IllegalArgumentException ignored) {}
+        try {
+            if (msg.has("terrain")) {
+                cd.terrainPolicy = CompanionDirector.TerrainPolicy.valueOf(getStr(msg, "terrain", "LEAVE_NO_TRACE").toUpperCase());
+                bb.allowHelperBlocks = cd.terrainPolicy != CompanionDirector.TerrainPolicy.NO_MUTATION;
+            }
+        } catch (IllegalArgumentException ignored) {}
+
+        if (msg.has("minDist")) cd.orbitMinDist = Math.max(1.8, Math.min(16.0, msg.get("minDist").getAsDouble()));
+        if (msg.has("maxDist")) cd.orbitMaxDist = Math.max(cd.orbitMinDist + 1.0, Math.min(24.0, msg.get("maxDist").getAsDouble()));
+        if (msg.has("guardYaw")) cd.guardSectorYaw = (float) msg.get("guardYaw").getAsDouble();
+        if (msg.has("target")) {
+            Entity t = resolvePerceivedEntity(bot, msg);
+            if (t != null && cd.spatialMode == CompanionDirector.SpatialMode.COMPANION_ORBIT) {
+                bot.getController().setFollow(t.getUUID(), t.getName().getString(), cd.orbitMinDist, "directive_companion");
+            }
+        }
+    }
+
+    /**
+     * Non-Omniscient Entity Resolver:
+     * Never uses global PlayerList GPS on unseen strangers! Players must be visually perceived,
+     * within close audible range, or already tethered within 112m as an active companion.
+     */
     @Nullable
-    private static Entity resolveEntity(AgentPlayer bot, JsonObject msg) {
+    private static Entity resolvePerceivedEntity(AgentPlayer bot, JsonObject msg) {
+        TacticalBlackboard tbb = bot.getController().getTacticalBlackboard();
+        AgentBlackboard bb = bot.getController().getBlackboard();
+
         if (msg.has("uuid")) {
             try {
                 UUID id = UUID.fromString(msg.get("uuid").getAsString());
                 Entity e = bot.serverLevel().getEntity(id);
-                if (e != null) return e;
+                if (e instanceof ServerPlayer sp && tbb.isPlayerPerceivedOrTethered(bot, sp, bb.followTargetUuid)) {
+                    return sp;
+                }
+                if (e instanceof LivingEntity le && TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0) {
+                    return le;
+                }
             } catch (Exception ignored) {}
         }
-        String name = getStr(msg, "name", "");
+
+        String name = getStr(msg, "name", getStr(msg, "target", ""));
         if (!name.isBlank()) {
-            // Check players first
             ServerPlayer p = bot.getServer().getPlayerList().getPlayerByName(name);
-            if (p != null && p.level() == bot.level()) return p;
-            // Nearest matching entity within 32 blocks
+            if (p != null && tbb.isPlayerPerceivedOrTethered(bot, p, bb.followTargetUuid)) {
+                return p;
+            }
             List<Entity> nearby = bot.serverLevel().getEntities(bot, bot.getBoundingBox().inflate(32.0),
-                e -> e.isAlive() && (e.getName().getString().equalsIgnoreCase(name)
-                    || BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath().equalsIgnoreCase(name)));
+                e -> {
+                    if (!e.isAlive()) return false;
+                    boolean match = e.getName().getString().equalsIgnoreCase(name)
+                        || BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath().equalsIgnoreCase(name);
+                    if (!match) return false;
+                    if (e instanceof LivingEntity le) return TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0;
+                    return SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.4, 0));
+                });
             Entity best = null;
             double bestDist = Double.MAX_VALUE;
             for (Entity e : nearby) {
@@ -513,54 +649,131 @@ public final class BridgeServer {
     public static void emitChatEvent(ServerPlayer sender, String message, boolean isAdminCommand) {
         if (SESSIONS.isEmpty()) return;
         boolean isAdmin = CompatBridge.isAdmin(sender);
-        JsonObject ev = new JsonObject();
-        ev.addProperty("type", "chat");
-        ev.addProperty("senderName", sender.getGameProfile().getName());
-        ev.addProperty("senderUuid", sender.getUUID().toString());
-        ev.addProperty("isAdmin", isAdmin);
-        ev.addProperty("channel", isAdminCommand ? "admin_cmd" : "public");
-        ev.addProperty("message", message);
+        String adminTurnId = null;
+        if (isAdmin) {
+            pruneExpiredAdminTurns();
+            adminTurnId = UUID.randomUUID().toString();
+            VALID_ADMIN_TURNS.put(adminTurnId, System.currentTimeMillis() + 35_000L);
+        }
 
         AgentPlayer bot = AgentLifecycleManager.getBot();
-        double dist = (bot != null && bot.level() == sender.level()) ? bot.distanceTo(sender) : -1.0;
-        ev.addProperty("distance", Math.round(dist * 10.0) / 10.0);
+        boolean sameLevel = bot != null && bot.level() == sender.level();
+        boolean perceivedNow = sameLevel && TacticalBlackboard.canPerceivePlayerSocialOrVisual(bot, sender);
 
-        // Activate INTERACT_WITH_PLAYER primary intent when a player speaks nearby or addresses Deepseek
-        if (bot != null && (isAdminCommand || (dist >= 0 && dist <= 16.0)
-            || message.toLowerCase().contains("deepseek") || message.contains("肥鱼"))) {
+        if (sameLevel && bot.distanceTo(sender) <= 18.0) {
+            bot.getController().getTacticalBlackboard().onHeardPlayerVoice(bot, sender);
+        }
+
+        String lower = message.toLowerCase();
+        boolean engagingBot = isAdminCommand || lower.contains("deepseek") || message.contains("肥鱼") || message.contains("小鱼");
+        if (bot != null && (engagingBot || perceivedNow)) {
             bot.getController().onPlayerInteracted(sender.getGameProfile().getName());
         }
 
-        // Issue a short-lived adminTurnId ONLY when sender is a verified Admin
-        if (isAdmin) {
-            pruneExpiredAdminTurns();
-            String turnId = UUID.randomUUID().toString();
-            VALID_ADMIN_TURNS.put(turnId, System.currentTimeMillis() + 30_000L);
-            ev.addProperty("adminTurnId", turnId);
+        // Human Look-Around Reflex: when called/addressed while caller is outside current vision cone (>18m or blind rear),
+        // turn around for ~1.2s looking for their body or 64m translucent nametag BEFORE claiming we can't see them!
+        if (bot != null && !perceivedNow && engagingBot && !isAdminCommand && !bot.getController().isInTightMeleeCrisis()) {
+            bot.getController().enqueueCalloutVisualSweep(sender, message, isAdmin, false, adminTurnId);
+            return;
         }
 
+        dispatchResolvedChatEvent(
+            sender, sender.getGameProfile().getName(), sender.getUUID().toString(),
+            isAdmin, message, isAdminCommand, adminTurnId, perceivedNow, false
+        );
+    }
+
+    public static void dispatchResolvedChatEvent(
+        @Nullable ServerPlayer sender, String senderName, String senderUuid,
+        boolean isAdmin, String message, boolean isAdminCommand,
+        @Nullable String adminTurnId, boolean perceivedAfterCheck, boolean didLookAroundSweep
+    ) {
+        if (SESSIONS.isEmpty()) return;
+        AgentPlayer bot = AgentLifecycleManager.getBot();
+        boolean perceived = perceivedAfterCheck;
+        if (!perceived && bot != null && sender != null && bot.level() == sender.level()) {
+            perceived = TacticalBlackboard.canPerceivePlayerSocialOrVisual(bot, sender);
+        }
+        double dist = (perceived && bot != null && sender != null && bot.level() == sender.level()
+            && TacticalBlackboard.canPerceiveEntityVisually(bot, sender) > 0)
+            ? Math.round(bot.distanceTo(sender) * 10.0) / 10.0
+            : -1.0;
+
+        JsonObject ev = new JsonObject();
+        ev.addProperty("type", "chat");
+        ev.addProperty("senderName", senderName);
+        ev.addProperty("senderUuid", senderUuid);
+        ev.addProperty("isAdmin", isAdmin);
+        ev.addProperty("channel", isAdminCommand ? "admin_cmd" : "public");
+        ev.addProperty("message", message);
+        ev.addProperty("distance", dist);
+        if (didLookAroundSweep) {
+            ev.addProperty("lookedAround", true);
+            ev.addProperty("spottedBySweep", perceived);
+        }
+        if (adminTurnId != null) {
+            ev.addProperty("adminTurnId", adminTurnId);
+        }
         if (bot != null) {
-            ev.add("state", buildStateSnapshot(sender.getServer()));
+            ev.add("state", buildStateSnapshot(bot.getServer()));
         }
         broadcast(ev);
     }
 
-    public static void emitDamageEvent(AgentPlayer bot, @Nullable Entity attacker, String damageType, float amount, @Nullable PlayerSabotageTracker.WorldEdit indirectCulprit) {
+    public static void emitIdleReflectionEvent(AgentPlayer bot, JsonObject reflectionPayload) {
+        if (SESSIONS.isEmpty()) return;
+        JsonObject ev = new JsonObject();
+        ev.addProperty("type", "idle_reflection");
+        ev.add("data", reflectionPayload);
+        ev.add("state", buildStateSnapshot(bot.getServer()));
+        broadcast(ev);
+    }
+
+    /**
+     * Non-Omniscient Damage Event:
+     * Hides sniper name/UUID when shot from outside FOV, and only names trap culprits if witnessed!
+     */
+    public static void emitDamageEvent(
+        AgentPlayer bot, @Nullable Entity attacker, String damageType, float amount,
+        @Nullable PlayerSabotageTracker.WorldEdit indirectCulprit
+    ) {
         if (SESSIONS.isEmpty()) return;
         JsonObject ev = new JsonObject();
         ev.addProperty("type", "damage");
         ev.addProperty("damageType", damageType);
         ev.addProperty("amount", amount);
         ev.addProperty("hp", bot.getHealth());
-        if (attacker != null) {
+
+        boolean attackerIdentified = false;
+        if (attacker instanceof LivingEntity le) {
+            attackerIdentified = TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0
+                || (bot.distanceTo(le) <= 2.4 && !TacticalBlackboard.isCommandInvisibleNaked(le));
+        }
+        if (attacker != null && attackerIdentified) {
             ev.addProperty("attackerName", attacker.getName().getString());
             ev.addProperty("attackerUuid", attacker.getUUID().toString());
             ev.addProperty("attackerType", BuiltInRegistries.ENTITY_TYPE.getKey(attacker.getType()).getPath());
-        } else if (indirectCulprit != null) {
+        } else if (indirectCulprit != null && indirectCulprit.witnessed() && !indirectCulprit.playerName().isBlank()) {
             ev.addProperty("indirectCulpritName", indirectCulprit.playerName());
-            ev.addProperty("indirectCulpritUuid", indirectCulprit.playerUuid().toString());
+            if (indirectCulprit.playerUuid() != null) {
+                ev.addProperty("indirectCulpritUuid", indirectCulprit.playerUuid().toString());
+            }
             ev.addProperty("indirectAction", indirectCulprit.action() + ":" + indirectCulprit.detail());
+        } else {
+            ev.addProperty("attackerName", "视野外/未知偷袭者");
+            ev.addProperty("unseenAttack", true);
         }
+        ev.add("state", buildStateSnapshot(bot.getServer()));
+        broadcast(ev);
+    }
+
+    public static void emitTacticalShiftEvent(AgentPlayer bot, String reason, @Nullable String targetName) {
+        if (SESSIONS.isEmpty()) return;
+        JsonObject ev = new JsonObject();
+        ev.addProperty("type", "tactical_shift");
+        ev.addProperty("reason", reason);
+        if (targetName != null && !targetName.isBlank()) ev.addProperty("targetName", targetName);
+        ev.add("state", buildStateSnapshot(bot.getServer()));
         broadcast(ev);
     }
 
@@ -574,6 +787,7 @@ public final class BridgeServer {
         ev.addProperty("x", pos.getX());
         ev.addProperty("y", pos.getY());
         ev.addProperty("z", pos.getZ());
+        ev.add("state", buildStateSnapshot(bot.getServer()));
         broadcast(ev);
     }
 
@@ -582,9 +796,10 @@ public final class BridgeServer {
         JsonObject ev = new JsonObject();
         ev.addProperty("type", "death");
         ev.addProperty("damageType", damageType);
-        if (killer != null) {
+        if (killer != null && !(killer instanceof LivingEntity le && TacticalBlackboard.isCommandInvisibleNaked(le))) {
             ev.addProperty("killerName", killer.getName().getString());
         }
+        ev.add("state", buildStateSnapshot(bot.getServer()));
         broadcast(ev);
     }
 
@@ -668,11 +883,22 @@ public final class BridgeServer {
         root.addProperty("followTarget", bb.followTargetName != null ? bb.followTargetName : "");
         root.addProperty("huntMode", bb.huntMode.name());
         root.addProperty("primaryIntent", bb.primaryIntent.name());
+        root.addProperty("mood", Math.round(bot.getController().getCompanion().getMoodWanderlust() * 100.0) / 100.0);
         root.add("activeGoals", bot.getController().getGoalContracts().toJsonSummary());
         root.addProperty("solidBlocks", bot.getController().countSolidBlocksInHotbar());
         root.addProperty("hasFood", bot.getController().findEdibleSlot() >= 0);
+        root.addProperty("homestead", HomesteadManager.describeStatus());
+        root.addProperty("activeProject", bot.getController().getAutonomyEngine().describeActiveProject());
+        if (HomesteadManager.hasHomestead() && !HomesteadManager.getBelievedStockSnapshot().isEmpty()) {
+            JsonObject l3Obj = new JsonObject();
+            int count = 0;
+            for (var e : HomesteadManager.getBelievedStockSnapshot().entrySet()) {
+                l3Obj.addProperty(e.getKey(), e.getValue());
+                if (++count >= 16) break;
+            }
+            root.add("believedHomeChest", l3Obj);
+        }
 
-        // Hotbar summary
         JsonArray hotbar = new JsonArray();
         for (int i = 0; i < 9; i++) {
             ItemStack st = bot.getInventory().getItem(i);
@@ -686,22 +912,28 @@ public final class BridgeServer {
         }
         root.add("hotbar", hotbar);
 
-        // Compact full inventory + armor summary so Brain sees everything Deepseek carries
         JsonObject allInv = new JsonObject();
         for (var entry : InventoryManager.summarizeAllItems(bot).entrySet()) {
             allInv.addProperty(entry.getKey(), entry.getValue());
         }
         root.add("inventory", allInv);
 
-        // Nearby visible entities (no X-ray through solid buildings/caves!)
+        // FOV/LOS Entity Filter + Vanilla 64m All-Object-Penetrating Nametag for Non-Sneaking Players!
         JsonArray entities = new JsonArray();
-        List<Entity> nearby = bot.serverLevel().getEntities(bot, bot.getBoundingBox().inflate(24.0, 10.0, 24.0),
+        List<Entity> nearby = bot.serverLevel().getEntities(bot, bot.getBoundingBox().inflate(64.0, 24.0, 64.0),
             e -> {
                 if (!e.isAlive()) return false;
-                if (!(e instanceof LivingEntity || e instanceof AbstractBoat || e instanceof AbstractMinecart)) return false;
-                double d = bot.distanceTo(e);
-                if (e instanceof ServerPlayer) return d <= 10.0 || bot.hasLineOfSight(e);
-                return d <= 5.0 || bot.hasLineOfSight(e);
+                if (e instanceof ServerPlayer sp) {
+                    return TacticalBlackboard.canPerceivePlayerSocialOrVisual(bot, sp);
+                }
+                if (bot.distanceToSqr(e) > 28.0 * 28.0) return false;
+                if (e instanceof LivingEntity le) {
+                    return TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0;
+                }
+                if (e instanceof AbstractBoat || e instanceof AbstractMinecart) {
+                    return SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.4, 0));
+                }
+                return false;
             });
         nearby.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
         int limit = Math.min(nearby.size(), 16);
@@ -711,16 +943,26 @@ public final class BridgeServer {
             eo.addProperty("uuid", e.getUUID().toString());
             eo.addProperty("name", e.getName().getString());
             eo.addProperty("type", BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath());
+
+            boolean nametagOnly = (e instanceof ServerPlayer sp)
+                && TacticalBlackboard.canPerceiveEntityVisually(bot, sp) == 0;
+            if (e instanceof ServerPlayer sp) {
+                eo.addProperty("isPlayer", true);
+                eo.addProperty("isAdmin", CompatBridge.isAdmin(sp));
+                if (nametagOnly) {
+                    eo.addProperty("nametagThroughWall", true);
+                    eo.addProperty("sector", coarseDirectionSector(e.getX() - bot.getX(), e.getZ() - bot.getZ()));
+                    entities.add(eo);
+                    continue;
+                }
+            }
+
             eo.addProperty("dist", Math.round(bot.distanceTo(e) * 10.0) / 10.0);
             eo.addProperty("x", Math.round(e.getX()));
             eo.addProperty("y", Math.round(e.getY()));
             eo.addProperty("z", Math.round(e.getZ()));
-            if (e instanceof ServerPlayer sp) {
-                eo.addProperty("isPlayer", true);
-                eo.addProperty("isAdmin", CompatBridge.isAdmin(sp));
-            }
+
             if (e instanceof LivingEntity le) {
-                // Symmetric info: emit observed hpBand ("healthy"/"hurt"/"critical") + opponent habits, NEVER raw le.getHealth()!
                 TacticalBlackboard.EntityBelief belief = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
                 if (belief != null) {
                     eo.addProperty("hpBand", belief.estimatedHpBand());
@@ -742,15 +984,11 @@ public final class BridgeServer {
                 if (le.isPassenger() && le.getVehicle() != null) {
                     eo.addProperty("riding", BuiltInRegistries.ENTITY_TYPE.getKey(le.getVehicle().getType()).getPath());
                 }
-                // Check if entity is looking roughly at Deepseek
                 Vec3 look = le.getLookAngle();
                 Vec3 toBot = bot.getEyePosition().subtract(le.getEyePosition());
                 double len = toBot.length();
                 if (len > 0.2 && len < 16.0 && look.dot(toBot.scale(1.0 / len)) > 0.88) {
                     eo.addProperty("lookingAtMe", true);
-                }
-                if (le instanceof Mob mob && mob.getTarget() != null) {
-                    eo.addProperty("targeting", mob.getTarget().getName().getString());
                 }
                 if (le instanceof Creeper creeper && creeper.getSwellDir() > 0) {
                     eo.addProperty("creeperSwelling", true);
@@ -763,11 +1001,12 @@ public final class BridgeServer {
         }
         root.add("nearby", entities);
 
-        // Nearby dropped items (ItemEntity within 16 blocks, up to 10 nearest)
+        // STRICT LOS Dropped Items (no cellar/underground X-ray!)
         JsonArray dropped = new JsonArray();
         List<ItemEntity> items = bot.serverLevel().getEntitiesOfClass(
-            ItemEntity.class, bot.getBoundingBox().inflate(16.0),
+            ItemEntity.class, bot.getBoundingBox().inflate(14.0),
             e -> e.isAlive() && !e.getItem().isEmpty()
+                && SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.25, 0))
         );
         items.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
         int itemLimit = Math.min(items.size(), 10);
@@ -784,7 +1023,6 @@ public final class BridgeServer {
         }
         root.add("droppedItems", dropped);
 
-        // Compact 11x11 Egocentric Spatial Grid + Offhand + Combat Stance/Intent + Macro 1vN Tactical Views
         root.addProperty("offhand", bot.getOffhandItem().isEmpty()
             ? "none"
             : BuiltInRegistries.ITEM.getKey(bot.getOffhandItem().getItem()).getPath());
@@ -794,11 +1032,18 @@ public final class BridgeServer {
         root.addProperty("blindRatio", Math.round(bot.getController().getTacticalBlackboard().getBlindRatio() * 100.0) / 100.0);
         root.addProperty("weakestDir", bot.getController().getTacticalCombat().getWeakestDirectionName());
         root.addProperty("llmPosture", bb.effectivePosture());
-        root.addProperty("egocentricGrid", TacticalCombatSystem.buildEgocentricGrid(bot, bot.getController().getActiveCombatEntity()));
+        // Only compute 11x11 egocentric grid when in active combat/flee/seek (eliminates 121-column scan on casual chat!)
+        ActiveCheck: {
+            AgentController.ActiveBehavior ab = bot.getController().getActiveBehavior();
+            if (ab == AgentController.ActiveBehavior.COMBAT || ab == AgentController.ActiveBehavior.FLEE
+                || ab == AgentController.ActiveBehavior.SEEK_LOS) {
+                root.addProperty("egocentricGrid", TacticalCombatSystem.buildEgocentricGrid(bot, bot.getController().getActiveCombatEntity()));
+            }
+        }
         return root;
     }
 
-    private static void applyTacticalIntent(AgentBlackboard bb, JsonObject obj) {
+    private static void applyTacticalIntent(AgentPlayer bot, AgentBlackboard bb, JsonObject obj) {
         long now = System.currentTimeMillis();
         long ttlMs = obj.has("ttlMs") ? Math.max(1500L, Math.min(5500L, obj.get("ttlMs").getAsLong())) : 4000L;
         if (obj.has("posture")) {
@@ -813,11 +1058,12 @@ public final class BridgeServer {
         if (obj.has("gambleTollDiscount")) {
             bb.llmGambleDiscount = Math.max(0.3, Math.min(1.0, obj.get("gambleTollDiscount").getAsDouble()));
         }
-        if (obj.has("anchorDx")) {
-            bb.llmAnchorDx = Math.max(-12.0, Math.min(12.0, obj.get("anchorDx").getAsDouble()));
-        }
-        if (obj.has("anchorDz")) {
-            bb.llmAnchorDz = Math.max(-12.0, Math.min(12.0, obj.get("anchorDz").getAsDouble()));
+        if (obj.has("anchorDx") || obj.has("anchorDz")) {
+            double dx = obj.has("anchorDx") ? Math.max(-12.0, Math.min(12.0, obj.get("anchorDx").getAsDouble())) : 0.0;
+            double dz = obj.has("anchorDz") ? Math.max(-12.0, Math.min(12.0, obj.get("anchorDz").getAsDouble())) : 0.0;
+            bb.llmAnchorDx = dx;
+            bb.llmAnchorDz = dz;
+            bb.llmAnchorWorldPos = (Math.hypot(dx, dz) > 0.25) ? bot.position().add(dx, 0.0, dz) : null;
         }
         if (obj.has("anchorWeight")) {
             bb.llmAnchorWeight = Math.max(0.0, Math.min(1.5, obj.get("anchorWeight").getAsDouble()));
@@ -835,15 +1081,20 @@ public final class BridgeServer {
         bb.llmPolicyExpireMs = now + ttlMs;
     }
 
+    private static String coarseDirectionSector(double dx, double dz) {
+        if (Math.hypot(dx, dz) < 1.0) return "NEAR";
+        // MC coordinates: -Z = N, +X = E, +Z = S, -X = W
+        double deg = Math.toDegrees(Math.atan2(dx, -dz));
+        if (deg < 0) deg += 360.0;
+        String[] sectors = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+        return sectors[(int) Math.round(deg / 45.0) % 8];
+    }
+
     private static boolean consumeOrValidateAdminTurn(String turnId) {
         if (turnId == null || turnId.isBlank()) return false;
-        Long expiry = VALID_ADMIN_TURNS.get(turnId);
+        Long expiry = VALID_ADMIN_TURNS.remove(turnId);
         if (expiry == null) return false;
-        if (System.currentTimeMillis() > expiry) {
-            VALID_ADMIN_TURNS.remove(turnId);
-            return false;
-        }
-        return true;
+        return System.currentTimeMillis() <= expiry;
     }
 
     private static void pruneExpiredAdminTurns() {
@@ -886,6 +1137,7 @@ public final class BridgeServer {
         p.valueStr = getStr(o, "valueStr", "");
         if (o.has("radius") && !o.get("radius").isJsonNull()) p.radius = o.get("radius").getAsDouble();
         if (o.has("value") && !o.get("value").isJsonNull()) p.value = o.get("value").getAsDouble();
+        if (o.has("minValue") && !o.get("minValue").isJsonNull()) p.minValue = o.get("minValue").getAsDouble();
         p.x = getInt(o, "x", 0);
         p.y = getInt(o, "y", 0);
         p.z = getInt(o, "z", 0);

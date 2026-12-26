@@ -1,6 +1,7 @@
 package com.lumina.agent;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collections;
@@ -21,7 +22,7 @@ public final class AgentBlackboard {
     }
 
     public enum PrimaryIntent {
-        WANDER_EXPLORE,       // Default autonomous elastic wandering around homeAnchor
+        WANDER_EXPLORE,       // Default autonomous wandering biased by the home gravity field
         INTERACT_WITH_PLAYER, // Engaged in conversation/company with a specific player
         EXECUTE_TASK          // Focused on an explicit multi-step or farming/block task
     }
@@ -67,8 +68,10 @@ public final class AgentBlackboard {
     public String llmPosture = "AUTO";        // AUTO / PRESS / KITE / BREAKOUT / FEINT / HOLD
     public double llmRiskTolerance = 0.55;    // [0.2, 0.9]
     public double llmGambleDiscount = 1.0;    // [0.3, 1.0] TransitToll discount for risky backline dive
-    public double llmAnchorDx = 0.0;          // Relative spatial anchor offset X
-    public double llmAnchorDz = 0.0;          // Relative spatial anchor offset Z
+    public double llmAnchorDx = 0.0;          // Relative spatial anchor offset X (debug / legacy)
+    public double llmAnchorDz = 0.0;          // Relative spatial anchor offset Z (debug / legacy)
+    /** Frozen world-space anchor received from the Brain; null when no anchor is active. */
+    @Nullable public Vec3 llmAnchorWorldPos = null;
     public double llmAnchorWeight = 0.0;      // [0.0, 1.5]
     public double llmAggression = 0.5;        // [0.0, 1.0] smooth modulation for offensive stance utility
     public double llmSpacingBias = 0.0;       // [-2.0, +4.0] shift to desired engagement distance

@@ -155,6 +155,23 @@ public final class WeaponArsenal {
     private WeaponMode lastSelectedMode = WeaponMode.MELEE;
     private int lastSwitchTick = -100;
 
+    // Virtual Capability Space: L2 Cache-Miss Demand Fetch signal for LoadoutPrepPlanner
+    private int demandFetchBackpackSlot = -1;
+    private long demandFetchUntilMs = 0L;
+
+    public int peekDemandFetchSlot() {
+        if (demandFetchBackpackSlot < 9 || System.currentTimeMillis() > demandFetchUntilMs) {
+            demandFetchBackpackSlot = -1;
+            return -1;
+        }
+        return demandFetchBackpackSlot;
+    }
+
+    public void clearDemandFetchSlot() {
+        demandFetchBackpackSlot = -1;
+        demandFetchUntilMs = 0L;
+    }
+
     public void refreshIfNeeded(Inventory inv) {
         long fp = computeInventoryWeaponFingerprint(inv);
         if (fp == cachedFingerprint) return;
@@ -242,11 +259,12 @@ public final class WeaponArsenal {
 
         long now = System.currentTimeMillis();
         TacticalBlackboard.EntityBelief belief = tbb != null ? tbb.getBelief(target.getUUID()) : null;
-        double shieldBias = belief != null ? belief.habits.shieldRate : 0.0;
         boolean perceivedBlocking = tbb != null
-            ? tbb.perceptionQueue.isPerceivedRaisingShield(target.getUUID(), now)
-            : target.isBlocking();
-        if (perceivedBlocking) shieldBias = Math.max(shieldBias, 0.95);
+            && tbb.perceptionQueue.isPerceivedRaisingShield(target.getUUID(), now);
+        // Continuous game-theoretic shield threat probability p_s in [0, 1] (0.0 during 5s axe-disabled window!)
+        double pShield = belief != null
+            ? belief.predictShieldProbability(now, perceivedBlocking)
+            : (perceivedBlocking ? 0.95 : (target.getOffhandItem().getItem() instanceof net.minecraft.world.item.ShieldItem ? 0.35 : 0.0));
 
         boolean creative = bot.gameMode.getGameModeForPlayer() == GameType.CREATIVE;
         int arrows = creative ? 64 : countArrows(inv);
@@ -258,30 +276,18 @@ public final class WeaponArsenal {
         boolean targetAquatic = target.getType().is(EntityTypeTags.SENSITIVE_TO_IMPALING) || target.isInWaterOrRain();
         boolean isExplosive = belief != null && belief.profile.explosive();
         boolean isThunder = bot.serverLevel().isThundering() && bot.serverLevel().canSeeSky(target.blockPosition());
-
-        // Hard Rule 1: Perceived active shield in melee range -> instant Axe shield-break
-        if (perceivedBlocking && reachDist <= 3.9) {
-            WeaponEntry bestAxe = null;
-            double bestAxeScore = -1.0;
-            for (WeaponEntry e : entries) {
-                if (e.kind == WeaponKind.AXE) {
-                    double s = (e.baseDamage + e.sharpness) * e.durabilityMultiplier();
-                    if (s > bestAxeScore) {
-                        bestAxeScore = s;
-                        bestAxe = e;
-                    }
-                }
-            }
-            if (bestAxe != null) {
-                int hotbarSlot = ensureInHotbar(inv, bestAxe.slot, 0);
-                lastSelectedSlot = hotbarSlot;
-                lastSelectedMode = WeaponMode.SHIELD_BREAK;
-                lastSwitchTick = bot.tickCount;
-                return new WeaponChoice(hotbarSlot, WeaponMode.SHIELD_BREAK, bestAxe, 1.0, true);
+        double arrowFluidFactor = MovementPhysics.arrowFluidTransmissionFactor(bot.serverLevel(), bot, target);
+        double empiricalHitFactor = belief != null ? (0.35 + 0.65 * belief.empiricalRangedHitRate) : 1.0;
+        boolean rangedSuppressed = belief != null && belief.isRangedSuppressed(now);
+        boolean hasHotbarMelee = false;
+        for (WeaponEntry x : entries) {
+            if (x.slot < 9 && isMeleeKind(x.kind)) {
+                hasHotbarMelee = true;
+                break;
             }
         }
 
-        // Hard Rule 2: Close-range emergency melee override (unless holding an already-loaded crossbow)
+        // Unified Expected-Value Payoff Evaluation (NO zero-hysteresis Hard Rule 1/2 Sword<->Axe ping-pong!)
         boolean holdingPreloadedNow = false;
         if (lastSelectedSlot >= 0 && lastSelectedSlot < 9) {
             ItemStack curSt = inv.getItem(lastSelectedSlot);
@@ -289,27 +295,9 @@ public final class WeaponArsenal {
                 holdingPreloadedNow = true;
             }
         }
-        if (reachDist <= 4.2 && !airborneOrHigh && !holdingPreloadedNow) {
-            WeaponEntry bestMelee = null;
-            double bestMeleeU = -1.0;
-            for (WeaponEntry e : entries) {
-                if (isMeleeKind(e.kind)) {
-                    double u = utilityMelee(e, reachDist, false, safelyPillared, targetUndead, targetArthropod,
-                        targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount, bot.fallDistance, shieldBias);
-                    if (u > bestMeleeU) {
-                        bestMeleeU = u;
-                        bestMelee = e;
-                    }
-                }
-            }
-            if (bestMelee != null) {
-                int hotbarSlot = ensureInHotbar(inv, bestMelee.slot, 0);
-                lastSelectedSlot = hotbarSlot;
-                lastSelectedMode = WeaponMode.MELEE;
-                lastSwitchTick = bot.tickCount;
-                return new WeaponChoice(hotbarSlot, WeaponMode.MELEE, bestMelee, Math.min(1.0, bestMeleeU + 0.15), true);
-            }
-        }
+        double curCharge = bot.getAttackStrengthScale(0.0f);
+        int ticksSinceSwitch = Math.max(0, bot.tickCount - lastSwitchTick);
+        boolean forceMeleeRange = reachDist <= 4.2 && !airborneOrHigh && !holdingPreloadedNow;
 
         WeaponEntry bestEntry = null;
         WeaponMode bestMode = WeaponMode.MELEE;
@@ -317,56 +305,109 @@ public final class WeaponArsenal {
         WeaponEntry currentEntry = null;
         double currentU = -1.0;
 
+        // Track best L2 (backpack 9..35) capability for Cache-Miss Demand-Driven Fetch (never 0-tick executed!)
+        WeaponEntry bestL2Entry = null;
+        double bestL2U = -1.0;
+
         for (WeaponEntry e : entries) {
+            boolean isL2 = e.slot >= 9;
+            // Swap-cooldown opportunity cost for L1 slots: switching hotbar resets attackStrengthScale to 0.0!
+            boolean isCurrentSlot = (!isL2 && e.slot == lastSelectedSlot);
+            double swapOpportunityPenalty = isCurrentSlot ? 1.0
+                : (1.0 / (1.0 + curCharge * 0.38 + (ticksSinceSwitch < 18 ? (18 - ticksSinceSwitch) * 0.022 : 0.0)));
+
             if (isMeleeKind(e.kind)) {
-                double u = utilityMelee(e, reachDist, airborneOrHigh, safelyPillared, targetUndead, targetArthropod,
-                    targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount, bot.fallDistance, shieldBias);
-                if (e.slot == lastSelectedSlot && lastSelectedMode == WeaponMode.MELEE) {
-                    currentEntry = e;
-                    currentU = u;
-                }
-                if (u > bestU) {
-                    bestU = u;
-                    bestEntry = e;
-                    bestMode = WeaponMode.MELEE;
+                double rawU = utilityMelee(e, reachDist, airborneOrHigh && !forceMeleeRange, safelyPillared, targetUndead, targetArthropod,
+                    targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount, bot.fallDistance, pShield);
+                if (isL2) {
+                    if (rawU > bestL2U) {
+                        bestL2U = rawU;
+                        bestL2Entry = e;
+                    }
+                } else {
+                    double u = rawU * swapOpportunityPenalty;
+                    WeaponMode m = (e.kind == WeaponKind.AXE && pShield >= 0.45) ? WeaponMode.SHIELD_BREAK : WeaponMode.MELEE;
+                    if (isCurrentSlot && (lastSelectedMode == WeaponMode.MELEE || lastSelectedMode == WeaponMode.SHIELD_BREAK)) {
+                        currentEntry = e;
+                        currentU = u;
+                    }
+                    if (u > bestU) {
+                        bestU = u;
+                        bestEntry = e;
+                        bestMode = m;
+                    }
                 }
             }
+            if (forceMeleeRange) continue;
             if (e.canThrowTrident() && !tridentReturnLocked && reachDist > 3.6) {
-                double u = utilityTridentThrow(e, reachDist, airborneOrHigh, targetAquatic, isThunder);
-                if (e.slot == lastSelectedSlot && lastSelectedMode == WeaponMode.THROW_TRIDENT) {
-                    currentEntry = e;
-                    currentU = u;
-                }
-                if (u > bestU) {
-                    bestU = u;
-                    bestEntry = e;
-                    bestMode = WeaponMode.THROW_TRIDENT;
+                if (rangedSuppressed && !airborneOrHigh && hasHotbarMelee) continue;
+                double u = utilityTridentThrow(e, reachDist, airborneOrHigh, targetAquatic, isThunder) * empiricalHitFactor;
+                if (isL2) {
+                    if (u > bestL2U) {
+                        bestL2U = u;
+                        bestL2Entry = e;
+                    }
+                } else {
+                    if (isCurrentSlot && lastSelectedMode == WeaponMode.THROW_TRIDENT) {
+                        currentEntry = e;
+                        currentU = u;
+                    }
+                    if (u > bestU) {
+                        bestU = u;
+                        bestEntry = e;
+                        bestMode = WeaponMode.THROW_TRIDENT;
+                    }
                 }
             }
             if (e.kind == WeaponKind.BOW && arrows > 0) {
-                double u = utilityBow(e, reachDist, airborneOrHigh, arrows, targetFireImmune);
-                if (e.slot == lastSelectedSlot && lastSelectedMode == WeaponMode.SHOOT_BOW) {
-                    currentEntry = e;
-                    currentU = u;
-                }
-                if (u > bestU) {
-                    bestU = u;
-                    bestEntry = e;
-                    bestMode = WeaponMode.SHOOT_BOW;
+                if ((rangedSuppressed || arrowFluidFactor < 0.24) && !airborneOrHigh && hasHotbarMelee) continue;
+                double u = utilityBow(e, reachDist, airborneOrHigh, arrows, targetFireImmune)
+                    * arrowFluidFactor * empiricalHitFactor;
+                if (isL2) {
+                    if (u > bestL2U) {
+                        bestL2U = u;
+                        bestL2Entry = e;
+                    }
+                } else {
+                    if (isCurrentSlot && lastSelectedMode == WeaponMode.SHOOT_BOW) {
+                        currentEntry = e;
+                        currentU = u;
+                    }
+                    if (u > bestU) {
+                        bestU = u;
+                        bestEntry = e;
+                        bestMode = WeaponMode.SHOOT_BOW;
+                    }
                 }
             }
             if (e.kind == WeaponKind.CROSSBOW && (e.charged || arrows > 0)) {
-                double u = utilityCrossbow(e, reachDist, airborneOrHigh, shieldBias, nearbyEnemyCount, safelyPillared);
-                if (e.slot == lastSelectedSlot && lastSelectedMode == WeaponMode.SHOOT_CROSSBOW) {
-                    currentEntry = e;
-                    currentU = u;
-                }
-                if (u > bestU) {
-                    bestU = u;
-                    bestEntry = e;
-                    bestMode = WeaponMode.SHOOT_CROSSBOW;
+                if ((rangedSuppressed || arrowFluidFactor < 0.24) && !airborneOrHigh && hasHotbarMelee) continue;
+                double u = utilityCrossbow(e, reachDist, airborneOrHigh, pShield, nearbyEnemyCount, safelyPillared)
+                    * arrowFluidFactor * empiricalHitFactor;
+                if (isL2) {
+                    if (u > bestL2U) {
+                        bestL2U = u;
+                        bestL2Entry = e;
+                    }
+                } else {
+                    if (isCurrentSlot && lastSelectedMode == WeaponMode.SHOOT_CROSSBOW) {
+                        currentEntry = e;
+                        currentU = u;
+                    }
+                    if (u > bestU) {
+                        bestU = u;
+                        bestEntry = e;
+                        bestMode = WeaponMode.SHOOT_CROSSBOW;
+                    }
                 }
             }
+        }
+
+        // Virtual Capability Cache-Miss Signal:
+        // Deepseek KNOWS she owns a superior weapon in L2 (e.g. Bow at Slot 22) and flags it for safe-window GUI fetch!
+        if (bestL2Entry != null && (bestEntry == null || bestL2U > bestU + 0.08)) {
+            demandFetchBackpackSlot = bestL2Entry.slot;
+            demandFetchUntilMs = now + 15_000L;
         }
 
         if (bestEntry == null) {
@@ -374,26 +415,76 @@ public final class WeaponArsenal {
         }
 
         boolean emergencyModeFlip = (airborneOrHigh && lastSelectedMode == WeaponMode.MELEE && bestMode != WeaponMode.MELEE)
-            || (reachDist <= 3.3 && lastSelectedMode != WeaponMode.MELEE && bestMode == WeaponMode.MELEE);
+            || (reachDist <= 3.3 && lastSelectedMode != WeaponMode.MELEE && lastSelectedMode != WeaponMode.SHIELD_BREAK
+                && (bestMode == WeaponMode.MELEE || bestMode == WeaponMode.SHIELD_BREAK))
+            || ((rangedSuppressed || arrowFluidFactor < 0.24) && lastSelectedMode != WeaponMode.MELEE && bestMode == WeaponMode.MELEE);
 
         if (!emergencyModeFlip && currentEntry != null
             && (bestEntry.slot != currentEntry.slot || bestMode != lastSelectedMode)) {
-            int ticksSinceSwitch = bot.tickCount - lastSwitchTick;
-            if (ticksSinceSwitch < 15 || bestU < currentU + 0.08) {
+            if (ticksSinceSwitch < 14 || bestU < currentU + 0.06) {
                 bestEntry = currentEntry;
-                bestMode = lastSelectedMode;
+                bestMode = (currentEntry.kind == WeaponKind.AXE && pShield >= 0.45) ? WeaponMode.SHIELD_BREAK : lastSelectedMode;
                 bestU = currentU;
             }
         }
 
-        int preferredHotbar = (bestMode == WeaponMode.MELEE) ? 0 : 1;
-        int hotbarSlot = ensureInHotbar(inv, bestEntry.slot, preferredHotbar);
+        int hotbarSlot = bestEntry.slot;
         if (hotbarSlot != lastSelectedSlot || bestMode != lastSelectedMode) {
             lastSelectedSlot = hotbarSlot;
             lastSelectedMode = bestMode;
             lastSwitchTick = bot.tickCount;
         }
         return new WeaponChoice(hotbarSlot, bestMode, bestEntry, bestU, emergencyModeFlip);
+    }
+
+    /**
+     * Forced melee selection for A6 corner-push. Picks the best actual melee weapon without the
+     * ranged-vs-melee softmax, moving it into the hotbar if necessary.
+     */
+    public WeaponChoice selectBestMeleeForTarget(
+        AgentPlayer bot,
+        LivingEntity target,
+        double reachDist,
+        boolean safelyPillared,
+        int nearbyEnemyCount,
+        int nearbyAllyCount,
+        boolean tridentReturnLocked,
+        @Nullable TacticalBlackboard tbb
+    ) {
+        Inventory inv = bot.getInventory();
+        refreshIfNeeded(inv);
+        long now = System.currentTimeMillis();
+        TacticalBlackboard.EntityBelief belief = tbb != null ? tbb.getBelief(target.getUUID()) : null;
+        double shieldBias = belief != null ? belief.habits.shieldRate : 0.0;
+        boolean perceivedBlocking = tbb != null
+            && tbb.perceptionQueue.isPerceivedRaisingShield(target.getUUID(), now);
+        if (perceivedBlocking) shieldBias = Math.max(shieldBias, 0.95);
+
+        boolean targetFireImmune = target.fireImmune() || target.isInWaterOrRain();
+        boolean targetUndead = target.getType().is(EntityTypeTags.SENSITIVE_TO_SMITE);
+        boolean targetArthropod = target.getType().is(EntityTypeTags.SENSITIVE_TO_BANE_OF_ARTHROPODS);
+        boolean targetAquatic = target.getType().is(EntityTypeTags.SENSITIVE_TO_IMPALING) || target.isInWaterOrRain();
+        boolean isExplosive = belief != null && belief.profile.explosive();
+
+        WeaponEntry best = null;
+        double bestU = -1.0;
+        for (WeaponEntry e : entries) {
+            if (e.slot >= 9 || !isMeleeKind(e.kind)) continue;
+            double u = utilityMelee(e, reachDist, false, safelyPillared, targetUndead, targetArthropod,
+                targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount,
+                bot.fallDistance, shieldBias);
+            if (u > bestU) {
+                bestU = u;
+                best = e;
+            }
+        }
+        if (best == null) {
+            return new WeaponChoice(inv.selected, WeaponMode.MELEE, null, 0.0, false);
+        }
+        lastSelectedSlot = best.slot;
+        lastSelectedMode = WeaponMode.MELEE;
+        lastSwitchTick = bot.tickCount;
+        return new WeaponChoice(best.slot, WeaponMode.MELEE, best, Math.min(1.0, bestU + 0.15), true);
     }
 
     /** Evaluates best non-weapon tactical utility item (wind charge / ender pearl / snowball / cobweb / splash potion / gapple). */
@@ -446,10 +537,21 @@ public final class WeaponArsenal {
             dps *= (1.0 + 0.25 * e.sweeping * Math.min(nearbyEnemies - 1, 3));
         }
 
-        double dpsFactor = UtilityCurves.logistic(dps, 11.0, 0.22);
+        // Game-Theoretic Expected Payoff under Opponent Shield Probability pShield:
+        // - Sword deals 0 damage if blocked (no shield disable).
+        // - Axe deals heavy single-hit spacing burst if unblocked AND disables shield for 5.0s if blocked!
+        double expectedEv;
+        if (e.kind == WeaponKind.AXE) {
+            double unblockedTradeEv = dps * 0.92 + dmg * 0.34;
+            double shieldDisableValue = 16.5 + dmg * 0.45;
+            expectedEv = (1.0 - shieldBias) * unblockedTradeEv + shieldBias * shieldDisableValue;
+        } else {
+            expectedEv = (1.0 - shieldBias * 0.92) * dps;
+        }
+
+        double dpsFactor = UtilityCurves.logistic(expectedEv, 11.0, 0.22);
         double rangeFactor = airborneOrHigh ? 0.12 : UtilityCurves.logistic(dist, 5.8, -0.55);
-        double tacticFactor = 0.72;
-        if (e.kind == WeaponKind.AXE && shieldBias > 0.25) tacticFactor += 0.26 * shieldBias;
+        double tacticFactor = 0.78;
         if (e.knockback > 0) {
             if (isExplosive) tacticFactor += 0.14 * Math.min(2, e.knockback);
             else if (safelyPillared) tacticFactor -= 0.12 * Math.min(2, e.knockback);
@@ -471,13 +573,15 @@ public final class WeaponArsenal {
 
     private double utilityBow(WeaponEntry e, double dist, boolean airborneOrHigh, int arrows, boolean fireImmune) {
         double mult = e.power > 0 ? (1.0 + 0.25 * (e.power + 1)) : 1.0;
-        double dmg = 9.0 * mult + (!fireImmune && e.flame > 0 ? 4.5 : 0.0);
-        double powerFactor = UtilityCurves.logistic(dmg, 11.0, 0.20);
-        double rangeFactor = UtilityCurves.logistic(dist, 6.2, 0.50);
-        if (airborneOrHigh) rangeFactor = Math.max(rangeFactor, 0.88);
-        double ammoFactor = e.infinity > 0 ? 1.0 : UtilityCurves.linear(arrows, 0.0, 8.0) * 0.65 + 0.35;
-        double kiteBonus = (e.punch > 0 && dist < 9.0) ? 0.12 : 0.0;
-        return UtilityCurves.combine(powerFactor, rangeFactor, ammoFactor, e.durabilityMultiplier(), UtilityCurves.clamp01(0.85 + kiteBonus));
+        double dmg = 9.2 * mult + (!fireImmune && e.flame > 0 ? 4.5 : 0.0);
+        // Dimensionally aligned with utilityMelee / utilityTridentThrow (3 core IAUS factors, no flat 0.85 penalty!)
+        double powerFactor = UtilityCurves.logistic(dmg, 8.8, 0.24);
+        double rangeFactor = UtilityCurves.logistic(dist, 5.8, 0.55);
+        if (airborneOrHigh) rangeFactor = Math.max(rangeFactor, 0.92);
+        double ammoFactor = e.infinity > 0 ? 1.0 : UtilityCurves.linear(arrows, 0.0, 6.0) * 0.55 + 0.45;
+        double punchBonus = (e.punch > 0 && dist < 10.0) ? 1.10 : 1.0;
+        double readinessFactor = UtilityCurves.clamp01(ammoFactor * e.durabilityMultiplier() * punchBonus);
+        return UtilityCurves.combine(powerFactor, rangeFactor, readinessFactor);
     }
 
     private double utilityCrossbow(WeaponEntry e, double dist, boolean airborneOrHigh, double shieldBias, int nearbyEnemies, boolean safelyPillared) {

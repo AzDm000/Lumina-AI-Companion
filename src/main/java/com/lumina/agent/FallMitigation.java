@@ -1,0 +1,377 @@
+package com.lumina.agent;
+
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.vehicle.AbstractBoat;
+import net.minecraft.world.item.BoatItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.List;
+
+/**
+ * Capability-driven, 100% vanilla-fair fall mitigation planner & executor.
+ * - Protects building areas: checks Flan permissions & nearby water-fragile blocks (redstone, carpets,
+ *   torches, rails, crops) so she prefers Boat / Powder Snow / Slime / Hay / Wind Charge over flooding redstone!
+ * - Uses GazeController smooth high-urgency flicks instead of 1-tick teleport head snaps.
+ * - Registers placed soft blocks / fluids into EphemeralBlockTracker for Leave-No-Trace cleanup.
+ */
+public final class FallMitigation {
+
+    public enum Strategy {
+        NONE,
+        NATURAL_SAFE,
+        WATER_BUCKET,
+        POWDER_SNOW_BUCKET,
+        BOAT_CLUTCH,
+        SOFT_BLOCK_CLUTCH,
+        WIND_CHARGE
+    }
+
+    public record Plan(Strategy strategy, double expectedDamage, double extraTickCost, int hotbarSlot) {
+        public boolean isViable() {
+            return strategy != Strategy.NONE;
+        }
+    }
+
+    private Strategy activeStrategy = Strategy.NONE;
+    private BlockPos placedBlockPos = null;
+    private int pickupWaitTicks = 0;
+    private int boatDismountTicks = 0;
+    private int lastWindChargeTick = -100;
+
+    public static Plan selectBestPlan(
+        ServerLevel level,
+        @Nullable AgentPlayer bot,
+        double dropBlocks,
+        BlockPos landingAirPos,
+        double maxAcceptableDamage,
+        boolean allowMlgTools
+    ) {
+        double naturalDmg = MovementPhysics.predictFallDamage(level, bot, dropBlocks, landingAirPos);
+        if (naturalDmg <= maxAcceptableDamage) {
+            return new Plan(Strategy.NATURAL_SAFE, naturalDmg, naturalDmg * 2.5, -1);
+        }
+        if (!allowMlgTools || bot == null) {
+            return new Plan(Strategy.NONE, naturalDmg, Double.POSITIVE_INFINITY, -1);
+        }
+
+        Inventory inv = bot.getInventory();
+        boolean ultraWarm = level.dimensionType().ultraWarm();
+        boolean canPlaceClaim = CompatBridge.canPlaceInClaim(bot, landingAirPos);
+        boolean canBucketClaim = CompatBridge.canUseBucketInClaim(bot, landingAirPos);
+        boolean canPlaceAtLanding = canPlaceClaim
+            && level.getBlockState(landingAirPos).canBeReplaced()
+            && Pathfinder.isFullSolidTop(level, landingAirPos.below());
+
+        // Check if water at landingAirPos would destroy redstone, carpets, torches, or crops within 2 blocks!
+        boolean waterWouldGriefFragile = MovementPhysics.hasWaterFragileNearby(level, landingAirPos, 2);
+
+        // 1. If water is completely clean & legal, prefer Water Bucket first in Overworld/End
+        if (!ultraWarm && canPlaceAtLanding && canBucketClaim && !waterWouldGriefFragile) {
+            int slot = findHotbarItem(inv, Items.WATER_BUCKET);
+            if (slot >= 0) {
+                return new Plan(Strategy.WATER_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY, slot);
+            }
+        }
+
+        // 2. Powder Snow Bucket (zero water flood, works in Nether & redstone rooms!)
+        if (canPlaceAtLanding && canBucketClaim) {
+            int slot = findHotbarItem(inv, Items.POWDER_SNOW_BUCKET);
+            if (slot >= 0) {
+                return new Plan(Strategy.POWDER_SNOW_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY + 2.0, slot);
+            }
+        }
+
+        // 3. Slime Block or Cobweb (zero water flood, safe around redstone/carpets!)
+        if (canPlaceAtLanding) {
+            int slime = findHotbarItem(inv, Items.SLIME_BLOCK);
+            if (slime >= 0) {
+                return new Plan(Strategy.SOFT_BLOCK_CLUTCH, 0.0, MovementPhysics.MLG_RISK_PENALTY + 3.0, slime);
+            }
+            int cobweb = findHotbarItem(inv, Items.COBWEB);
+            if (cobweb >= 0) {
+                return new Plan(Strategy.SOFT_BLOCK_CLUTCH, 0.0, MovementPhysics.MLG_RISK_PENALTY + 6.0, cobweb);
+            }
+        }
+
+        // 4. Boat Clutch (zero block mutation, safe inside claims where boat is allowed & redstone rooms!)
+        if (hasBoatLandingClearance(level, landingAirPos)) {
+            int boatSlot = findHotbarBoat(inv);
+            if (boatSlot >= 0) {
+                return new Plan(Strategy.BOAT_CLUTCH, 0.0, MovementPhysics.MLG_RISK_PENALTY + 4.5, boatSlot);
+            }
+        }
+
+        // 5. Wind Charge (zero block placement, works even inside strict no-build claims!)
+        int windSlot = findHotbarItem(inv, Items.WIND_CHARGE);
+        if (windSlot >= 0 && !bot.getCooldowns().isOnCooldown(inv.getItem(windSlot))) {
+            return new Plan(Strategy.WIND_CHARGE, 0.0, MovementPhysics.MLG_RISK_PENALTY + 6.5, windSlot);
+        }
+
+        // 6. Hay Bale (80% reduction)
+        if (canPlaceAtLanding) {
+            int hay = findHotbarItem(inv, Items.HAY_BLOCK);
+            if (hay >= 0) {
+                double residualDmg = naturalDmg * 0.20;
+                if (residualDmg <= Math.max(maxAcceptableDamage, bot.getHealth() * 0.25)) {
+                    return new Plan(Strategy.SOFT_BLOCK_CLUTCH, residualDmg,
+                        MovementPhysics.MLG_RISK_PENALTY + 4.0 + residualDmg * 2.0, hay);
+                }
+            }
+        }
+
+        // 7. Emergency life-saving fallback: only allow water near fragile fixtures if fall is LETHAL and no other tool exists!
+        if (!ultraWarm && canPlaceAtLanding && canBucketClaim && waterWouldGriefFragile && naturalDmg >= bot.getHealth() - 1.0f) {
+            int slot = findHotbarItem(inv, Items.WATER_BUCKET);
+            if (slot >= 0) {
+                return new Plan(Strategy.WATER_BUCKET, 0.0, MovementPhysics.MLG_RISK_PENALTY + 90.0, slot);
+            }
+        }
+
+        return new Plan(Strategy.NONE, naturalDmg, Double.POSITIVE_INFINITY, -1);
+    }
+
+    public static boolean hasBoatLandingClearance(ServerLevel level, BlockPos landingAirPos) {
+        if (!Pathfinder.isFullSolidTop(level, landingAirPos.below())) return false;
+        double cx = landingAirPos.getX() + 0.5;
+        double cy = landingAirPos.getY();
+        double cz = landingAirPos.getZ() + 0.5;
+        double half = MovementPhysics.BOAT_WIDTH * 0.5 + 0.05;
+        AABB boatBox = new AABB(cx - half, cy + 0.02, cz - half, cx + half, cy + MovementPhysics.BOAT_HEIGHT + 0.2, cz + half);
+        if (!level.noCollision(boatBox)) return false;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (Pathfinder.isHazard(level, landingAirPos.offset(dx, 0, dz))) return false;
+            }
+        }
+        return true;
+    }
+
+    public boolean isBusy() {
+        return placedBlockPos != null || boatDismountTicks > 0;
+    }
+
+    public void reset() {
+        activeStrategy = Strategy.NONE;
+        placedBlockPos = null;
+        pickupWaitTicks = 0;
+        boatDismountTicks = 0;
+    }
+
+    public boolean tick(AgentPlayer bot, ChannelArbiter arbiter, GazeController gaze) {
+        ServerLevel level = bot.serverLevel();
+
+        // Phase A: Post-landing Boat dismount
+        if (boatDismountTicks > 0) {
+            boatDismountTicks--;
+            if (bot.isPassenger() && bot.getVehicle() instanceof AbstractBoat boat) {
+                if (boat.onGround() || boatDismountTicks == 0) {
+                    bot.stopRiding();
+                    boatDismountTicks = 0;
+                }
+            } else {
+                boatDismountTicks = 0;
+            }
+        }
+
+        // Phase B: Immediate post-landing Water / Powder Snow bucket recovery
+        if (placedBlockPos != null) {
+            if (pickupWaitTicks > 0) {
+                pickupWaitTicks--;
+                return false;
+            }
+            if (bot.onGround() || bot.isInWater() || bot.isInPowderSnow) {
+                BlockState state = level.getBlockState(placedBlockPos);
+                boolean isRecoverable = state.is(Blocks.WATER) || state.is(Blocks.POWDER_SNOW);
+                double distSq = bot.position().distanceToSqr(Vec3.atCenterOf(placedBlockPos));
+                if (isRecoverable && distSq <= MovementPhysics.BLOCK_INTERACT_REACH * MovementPhysics.BLOCK_INTERACT_REACH) {
+                    int emptySlot = findHotbarItem(bot.getInventory(), Items.BUCKET);
+                    if (emptySlot >= 0) {
+                        BlockPos target = placedBlockPos;
+                        arbiter.submit(ChannelArbiter.Channel.LOOK, 92, 2, "mlg_pickup",
+                            () -> gaze.trackPoint(bot, Vec3.atCenterOf(target), 1.45f, false));
+                        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 92, 2, "mlg_pickup", true, () -> {
+                            if (!GazeController.isLookAligned(bot, Vec3.atCenterOf(target), 28.0f)) {
+                                return;
+                            }
+                            bot.getInventory().selected = emptySlot;
+                            if (state.is(Blocks.WATER)) {
+                                bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
+                            } else {
+                                BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(target), Direction.UP, target, false);
+                                bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
+                            }
+                            EphemeralBlockTracker.markRemoved(level, target);
+                            placedBlockPos = null;
+                            activeStrategy = Strategy.NONE;
+                        });
+                        return true;
+                    }
+                }
+                if (!isRecoverable || distSq > 25.0) {
+                    placedBlockPos = null;
+                    activeStrategy = Strategy.NONE;
+                }
+            }
+            return false;
+        }
+
+        // Phase C: Midair Fall Detection & Pre-Aiming + Clutch Execution
+        if (bot.gameMode.getGameModeForPlayer() == GameType.CREATIVE) return false;
+        if (bot.onGround() || bot.isInWater() || bot.isPassenger() || bot.isFallFlying() || bot.isNoGravity()) {
+            return false;
+        }
+        double vy = bot.getDeltaMovement().y;
+        if (vy >= -0.35) return false;
+
+        double leadDist = MovementPhysics.mlgTriggerLeadDistance(vy);
+        // Pre-orient gaze downward 2-3 ticks early while falling fast so no 1-tick teleport snap is needed!
+        Vec3 eyePos = bot.getEyePosition();
+        Vec3 endPos = eyePos.add(0.0, -(bot.getEyeHeight() + leadDist + 4.5), 0.0);
+        BlockHitResult ray = level.clip(new ClipContext(eyePos, endPos, ClipContext.Block.COLLIDER, ClipContext.Fluid.ANY, bot));
+        if (ray.getType() != HitResult.Type.BLOCK) return false;
+
+        double distFeetToGround = bot.getY() - ray.getLocation().y;
+        if (distFeetToGround < 0.0) return false;
+
+        double projectedFall = bot.fallDistance + distFeetToGround;
+        BlockPos groundBlock = ray.getBlockPos();
+        BlockPos landingAir = groundBlock.above();
+        Plan plan = selectBestPlan(level, bot, projectedFall, landingAir, 2.0, true);
+        if (!plan.isViable() || plan.strategy() == Strategy.NATURAL_SAFE) {
+            return false;
+        }
+
+        Vec3 hitVec = new Vec3(groundBlock.getX() + 0.5, groundBlock.getY() + 1.0, groundBlock.getZ() + 0.5);
+        if (distFeetToGround > leadDist) {
+            // Early pre-aim phase during descent: smoothly pitch down toward landing spot!
+            arbiter.submit(ChannelArbiter.Channel.LOOK, 91, 1, "mlg_preaim",
+                () -> gaze.trackPoint(bot, hitVec, 1.45f, false));
+            return false;
+        }
+
+        return executePlan(bot, level, arbiter, gaze, plan, groundBlock, landingAir, hitVec, distFeetToGround);
+    }
+
+    private boolean executePlan(
+        AgentPlayer bot,
+        ServerLevel level,
+        ChannelArbiter arbiter,
+        GazeController gaze,
+        Plan plan,
+        BlockPos groundBlock,
+        BlockPos landingAir,
+        Vec3 hitVec,
+        double distFeetToGround
+    ) {
+        double reachSq = bot.getEyePosition().distanceToSqr(hitVec);
+        if (reachSq > MovementPhysics.BLOCK_INTERACT_REACH * MovementPhysics.BLOCK_INTERACT_REACH) {
+            arbiter.submit(ChannelArbiter.Channel.LOOK, 94, 1, "mlg_preaim",
+                () -> gaze.trackPoint(bot, hitVec, 1.55f, false));
+            return false;
+        }
+
+        switch (plan.strategy()) {
+            case WATER_BUCKET, POWDER_SNOW_BUCKET, SOFT_BLOCK_CLUTCH -> {
+                arbiter.submit(ChannelArbiter.Channel.LOOK, 96, 2, "mlg_catch", () -> {
+                    gaze.trackPoint(bot, hitVec, 1.60f, false);
+                    bot.setSprinting(false);
+                });
+                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 96, 2, "mlg_catch", true, () -> {
+                    if (!GazeController.isLookAligned(bot, hitVec, 28.0f)) {
+                        return; // Physical gaze gate: must pitch down onto landing spot before placing MLG block/water
+                    }
+                    bot.getInventory().selected = plan.hotbarSlot();
+                    BlockHitResult hit = new BlockHitResult(hitVec, Direction.UP, groundBlock, false);
+                    InteractionResult res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
+                    if (!res.consumesAction() && plan.strategy() == Strategy.WATER_BUCKET) {
+                        bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
+                    }
+                    BlockState after = level.getBlockState(landingAir);
+                    if (!after.isAir()) {
+                        EphemeralBlockTracker.recordPlacedBlock(level, landingAir, after, "mlg_save");
+                    }
+                    if (plan.strategy() == Strategy.WATER_BUCKET || plan.strategy() == Strategy.POWDER_SNOW_BUCKET) {
+                        this.placedBlockPos = landingAir;
+                        this.activeStrategy = plan.strategy();
+                        this.pickupWaitTicks = 3;
+                    }
+                });
+                return true;
+            }
+            case BOAT_CLUTCH -> {
+                if (distFeetToGround > 3.2) {
+                    arbiter.submit(ChannelArbiter.Channel.LOOK, 94, 1, "mlg_boat_aim",
+                        () -> gaze.trackPoint(bot, hitVec, 1.55f, false));
+                    return false;
+                }
+                arbiter.submit(ChannelArbiter.Channel.LOOK, 96, 2, "mlg_boat",
+                    () -> gaze.trackPoint(bot, hitVec, 1.60f, false));
+                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 96, 2, "mlg_boat", true, () -> {
+                    if (!GazeController.isLookAligned(bot, hitVec, 30.0f)) {
+                        return;
+                    }
+                    bot.getInventory().selected = plan.hotbarSlot();
+                    bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
+                    List<AbstractBoat> boats = level.getEntitiesOfClass(
+                        AbstractBoat.class,
+                        bot.getBoundingBox().inflate(2.4, 3.2, 2.4),
+                        b -> b.isAlive() && b.getPassengers().isEmpty()
+                    );
+                    if (!boats.isEmpty()) {
+                        // Vanilla right-click interaction on the placed boat
+                        bot.interactOn(boats.get(0), InteractionHand.MAIN_HAND);
+                        this.boatDismountTicks = 6;
+                        this.activeStrategy = Strategy.BOAT_CLUTCH;
+                    }
+                });
+                return true;
+            }
+            case WIND_CHARGE -> {
+                if (distFeetToGround > 3.2 || bot.tickCount - lastWindChargeTick < 12) return false;
+                arbiter.submit(ChannelArbiter.Channel.LOOK, 96, 2, "mlg_wind",
+                    () -> gaze.trackAngles(bot, bot.getYRot(), 88.5f, 1.60f, false, 2.0f));
+                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 96, 2, "mlg_wind", true, () -> {
+                    if (bot.getXRot() < 60.0f) {
+                        return; // Must actually look downward before firing wind charge at feet
+                    }
+                    bot.getInventory().selected = plan.hotbarSlot();
+                    bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
+                    this.lastWindChargeTick = bot.tickCount;
+                });
+                return true;
+            }
+            default -> {
+                return false;
+            }
+        }
+    }
+
+    public static int findHotbarItem(Inventory inv, Item target) {
+        for (int i = 0; i < 9; i++) {
+            if (inv.getItem(i).is(target)) return i;
+        }
+        return -1;
+    }
+
+    public static int findHotbarBoat(Inventory inv) {
+        for (int i = 0; i < 9; i++) {
+            if (inv.getItem(i).getItem() instanceof BoatItem) return i;
+        }
+        return -1;
+    }
+}

@@ -28,9 +28,16 @@ public final class PerceptionQueue {
         ENEMY_HOLD_AXE,
         ENEMY_RAISE_SHIELD,
         ENEMY_SWING,
+        /** Legacy generic stop: kept for compatibility, no longer emitted by TacticalBlackboard. */
         ENEMY_STOP_ACTION,
-        TOOK_DAMAGE
+        ENEMY_STOP_RANGED,
+        ENEMY_LOWER_SHIELD,
+        ENEMY_UNHOLD_AXE,
+        TOOK_DAMAGE,
+        FISHING_BOBBER_BITE
     }
+
+    private static final long STATE_EXPIRY_MS = 2500L;
 
     public record PerceivedEvent(
         EventType type,
@@ -48,6 +55,11 @@ public final class PerceptionQueue {
     private final Map<UUID, Long> lastAxeSeenMs = new java.util.HashMap<>();
     private final Map<UUID, Long> lastShieldSeenMs = new java.util.HashMap<>();
     private final Map<UUID, Long> lastSwingSeenMs = new java.util.HashMap<>();
+    // Observation-time high-water marks prevent an old, delayed stop event from clearing a newer start event.
+    private final Map<UUID, Long> lastAimStartObservedMs = new java.util.HashMap<>();
+    private final Map<UUID, Long> lastAxeStartObservedMs = new java.util.HashMap<>();
+    private final Map<UUID, Long> lastShieldStartObservedMs = new java.util.HashMap<>();
+    private long lastBobberBiteDeliveredMs = 0L;
     private final Random rng = new Random();
 
     public void observe(EventType type, UUID entityUuid, Vec3 pos, boolean frontal, float value, long nowMs) {
@@ -81,57 +93,86 @@ public final class PerceptionQueue {
         return ready == null ? List.of() : ready;
     }
 
+    private static void clearIfNotNewer(
+        Map<EventType, Boolean> map,
+        PerceivedEvent ev,
+        EventType type,
+        Map<UUID, Long> startObservedMs
+    ) {
+        long started = startObservedMs.getOrDefault(ev.entityUuid(), Long.MIN_VALUE);
+        if (ev.observedAtMs() >= started) {
+            map.put(type, false);
+        }
+    }
+
     private void applyEvent(PerceivedEvent ev) {
         Map<EventType, Boolean> map = activeStates.computeIfAbsent(ev.entityUuid(), k -> new EnumMap<>(EventType.class));
         switch (ev.type()) {
             case ENEMY_AIM_RANGED -> {
                 map.put(EventType.ENEMY_AIM_RANGED, true);
                 lastAimSeenMs.put(ev.entityUuid(), ev.deliverAtMs());
+                lastAimStartObservedMs.merge(ev.entityUuid(), ev.observedAtMs(), Math::max);
             }
             case ENEMY_HOLD_AXE -> {
                 map.put(EventType.ENEMY_HOLD_AXE, true);
                 lastAxeSeenMs.put(ev.entityUuid(), ev.deliverAtMs());
+                lastAxeStartObservedMs.merge(ev.entityUuid(), ev.observedAtMs(), Math::max);
             }
             case ENEMY_RAISE_SHIELD -> {
                 map.put(EventType.ENEMY_RAISE_SHIELD, true);
                 lastShieldSeenMs.put(ev.entityUuid(), ev.deliverAtMs());
+                lastShieldStartObservedMs.merge(ev.entityUuid(), ev.observedAtMs(), Math::max);
             }
             case ENEMY_SWING -> {
                 map.put(EventType.ENEMY_SWING, true);
                 lastSwingSeenMs.put(ev.entityUuid(), ev.deliverAtMs());
             }
             case ENEMY_STOP_ACTION -> {
-                map.put(EventType.ENEMY_AIM_RANGED, false);
-                map.put(EventType.ENEMY_RAISE_SHIELD, false);
-                map.put(EventType.ENEMY_HOLD_AXE, false);
+                // Legacy event: clear only states whose latest start was observed before this stop.
+                clearIfNotNewer(map, ev, EventType.ENEMY_AIM_RANGED, lastAimStartObservedMs);
+                clearIfNotNewer(map, ev, EventType.ENEMY_RAISE_SHIELD, lastShieldStartObservedMs);
+                clearIfNotNewer(map, ev, EventType.ENEMY_HOLD_AXE, lastAxeStartObservedMs);
             }
+            case ENEMY_STOP_RANGED -> clearIfNotNewer(map, ev, EventType.ENEMY_AIM_RANGED, lastAimStartObservedMs);
+            case ENEMY_LOWER_SHIELD -> clearIfNotNewer(map, ev, EventType.ENEMY_RAISE_SHIELD, lastShieldStartObservedMs);
+            case ENEMY_UNHOLD_AXE -> clearIfNotNewer(map, ev, EventType.ENEMY_HOLD_AXE, lastAxeStartObservedMs);
             case ENEMY_EXIT_LOS -> {
                 map.put(EventType.ENEMY_ENTER_LOS, false);
-                map.put(EventType.ENEMY_AIM_RANGED, false);
+                clearIfNotNewer(map, ev, EventType.ENEMY_AIM_RANGED, lastAimStartObservedMs);
             }
             case ENEMY_ENTER_LOS -> map.put(EventType.ENEMY_ENTER_LOS, true);
             case TOOK_DAMAGE -> {}
+            case FISHING_BOBBER_BITE -> lastBobberBiteDeliveredMs = Math.max(lastBobberBiteDeliveredMs, ev.deliverAtMs());
         }
+    }
+
+    /** Consumes a perceptually delayed fishing bobber plunge event once latency has elapsed. */
+    public boolean consumePerceivedBobberBite(long nowMs, long maxAgeMs) {
+        if (lastBobberBiteDeliveredMs > 0L && (nowMs - lastBobberBiteDeliveredMs) <= maxAgeMs) {
+            lastBobberBiteDeliveredMs = 0L;
+            return true;
+        }
+        return false;
     }
 
     public boolean isPerceivedAimingRanged(@Nullable UUID uuid, long nowMs) {
         if (uuid == null) return false;
         Long ts = lastAimSeenMs.get(uuid);
-        if (ts == null || nowMs - ts > 650L) return false;
+        if (ts == null || nowMs - ts > STATE_EXPIRY_MS) return false;
         return Boolean.TRUE.equals(activeStates.getOrDefault(uuid, Map.of()).get(EventType.ENEMY_AIM_RANGED));
     }
 
     public boolean isPerceivedHoldingAxe(@Nullable UUID uuid, long nowMs) {
         if (uuid == null) return false;
         Long ts = lastAxeSeenMs.get(uuid);
-        if (ts == null || nowMs - ts > 650L) return false;
+        if (ts == null || nowMs - ts > STATE_EXPIRY_MS) return false;
         return Boolean.TRUE.equals(activeStates.getOrDefault(uuid, Map.of()).get(EventType.ENEMY_HOLD_AXE));
     }
 
     public boolean isPerceivedRaisingShield(@Nullable UUID uuid, long nowMs) {
         if (uuid == null) return false;
         Long ts = lastShieldSeenMs.get(uuid);
-        if (ts == null || nowMs - ts > 650L) return false;
+        if (ts == null || nowMs - ts > STATE_EXPIRY_MS) return false;
         return Boolean.TRUE.equals(activeStates.getOrDefault(uuid, Map.of()).get(EventType.ENEMY_RAISE_SHIELD));
     }
 
@@ -147,6 +188,9 @@ public final class PerceptionQueue {
         lastAxeSeenMs.remove(uuid);
         lastShieldSeenMs.remove(uuid);
         lastSwingSeenMs.remove(uuid);
+        lastAimStartObservedMs.remove(uuid);
+        lastAxeStartObservedMs.remove(uuid);
+        lastShieldStartObservedMs.remove(uuid);
     }
 
     public void clear() {
@@ -156,5 +200,9 @@ public final class PerceptionQueue {
         lastAxeSeenMs.clear();
         lastShieldSeenMs.clear();
         lastSwingSeenMs.clear();
+        lastAimStartObservedMs.clear();
+        lastAxeStartObservedMs.clear();
+        lastShieldStartObservedMs.clear();
+        lastBobberBiteDeliveredMs = 0L;
     }
 }

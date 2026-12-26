@@ -5,7 +5,9 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.ChatType;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.PlayerChatMessage;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
@@ -43,6 +45,7 @@ public final class AgentLifecycleManager {
     private static int wakeCountdownTicks = -1;
     private static int sleepCountdownTicks = -1;
     private static int modelRebindTicks = -1;
+    private static final java.util.Deque<Long> RECENT_DEATH_TIMESTAMPS = new java.util.ArrayDeque<>();
 
     private AgentLifecycleManager() {}
 
@@ -317,57 +320,70 @@ public final class AgentLifecycleManager {
         if (activeBot == null) return;
         AgentPlayer bot = activeBot;
 
-        ServerLevel targetLevel = bot.serverLevel();
+        long now = System.currentTimeMillis();
+        RECENT_DEATH_TIMESTAMPS.addLast(now);
+        while (!RECENT_DEATH_TIMESTAMPS.isEmpty() && now - RECENT_DEATH_TIMESTAMPS.peekFirst() > 120_000L) {
+            RECENT_DEATH_TIMESTAMPS.removeFirst();
+        }
+        int recentDeathStreak = RECENT_DEATH_TIMESTAMPS.size();
+
+        boolean agreedSpar = bot.getController().getGoalContracts().hasActiveSparGoal();
+        ServerLevel overworld = server.overworld();
+        java.util.List<AgentConfig.HomeNode> owHomes = HomeGravityField.list(HomeGravityField.OVERWORLD_DIM);
+
+        ServerLevel targetLevel = overworld;
         double rx, ry, rz;
 
-        // If killed by a player, respawn 12..16 blocks away on safe surface so she isn't spawn-camped!
-        if (killer instanceof ServerPlayer kp && kp.level() == targetLevel) {
+        // Progressive anti-spawn-camp radius expansion when dying >= 3 times within 120s!
+        double scatterRadius = recentDeathStreak >= 4 ? 56.0 : (recentDeathStreak == 3 ? 32.0 : 14.0);
+
+        if (agreedSpar && killer instanceof ServerPlayer kp && kp.level() == bot.serverLevel() && recentDeathStreak < 5) {
+            targetLevel = bot.serverLevel();
             double angle = bot.getRandom().nextDouble() * Math.PI * 2.0;
-            int candX = (int) Math.round(kp.getX() + Math.cos(angle) * 14.0);
-            int candZ = (int) Math.round(kp.getZ() + Math.sin(angle) * 14.0);
+            int candX = (int) Math.round(kp.getX() + Math.cos(angle) * scatterRadius);
+            int candZ = (int) Math.round(kp.getZ() + Math.sin(angle) * scatterRadius);
             int safeY = targetLevel.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, candX, candZ);
             rx = candX + 0.5;
             ry = Math.max(targetLevel.getMinY() + 2, safeY + 1.0);
             rz = candZ + 0.5;
+        } else if (!owHomes.isEmpty()) {
+            // Normal survival death -> respawn at her Overworld Home (with escalating scatter if spawn-camped at home!)
+            AgentConfig.HomeNode home = owHomes.get(0);
+            BlockPos base = new BlockPos(home.x, home.y, home.z);
+            if (recentDeathStreak >= 3) {
+                double angle = bot.getRandom().nextDouble() * Math.PI * 2.0;
+                int cx = (int) Math.round(home.x + Math.cos(angle) * scatterRadius);
+                int cz = (int) Math.round(home.z + Math.sin(angle) * scatterRadius);
+                int sy = overworld.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, cx, cz);
+                base = new BlockPos(cx, Math.max(overworld.getMinY() + 2, sy + 1), cz);
+            }
+            BlockPos safe = findSafeStandableNear(overworld, base, 5);
+            rx = (safe != null ? safe.getX() : base.getX()) + 0.5;
+            ry = safe != null ? safe.getY() : base.getY();
+            rz = (safe != null ? safe.getZ() : base.getZ()) + 0.5;
         } else {
-            ServerPlayer anchor = null;
-            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
-                if (!(p instanceof AgentPlayer)) {
-                    anchor = p;
-                    break;
-                }
+            // Homeless fallback -> Overworld shared spawn (with escalating scatter on 3+ consecutive deaths)
+            BlockPos sp = overworld.getSharedSpawnPos();
+            if (recentDeathStreak >= 3) {
+                double angle = bot.getRandom().nextDouble() * Math.PI * 2.0;
+                int cx = (int) Math.round(sp.getX() + Math.cos(angle) * scatterRadius);
+                int cz = (int) Math.round(sp.getZ() + Math.sin(angle) * scatterRadius);
+                int sy = overworld.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, cx, cz);
+                sp = new BlockPos(cx, Math.max(overworld.getMinY() + 2, sy + 1), cz);
             }
-            if (anchor != null) {
-                targetLevel = anchor.serverLevel();
-                BlockPos safe = findSafeStandableNear(targetLevel, anchor.blockPosition(), 4);
-                if (safe != null) {
-                    rx = safe.getX() + 0.5;
-                    ry = safe.getY();
-                    rz = safe.getZ() + 0.5;
-                } else if (anchor.onGround()) {
-                    rx = anchor.getX();
-                    ry = anchor.getY();
-                    rz = anchor.getZ();
-                } else {
-                    BlockPos sp = targetLevel.getSharedSpawnPos();
-                    BlockPos spSafe = findSafeStandableNear(targetLevel, sp, 6);
-                    rx = (spSafe != null ? spSafe.getX() : sp.getX()) + 0.5;
-                    ry = spSafe != null ? spSafe.getY() : Math.max(targetLevel.getMinY() + 2, sp.getY() + 1.0);
-                    rz = (spSafe != null ? spSafe.getZ() : sp.getZ()) + 0.5;
-                }
-            } else {
-                targetLevel = server.overworld();
-                BlockPos sp = targetLevel.getSharedSpawnPos();
-                int safeY = targetLevel.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, sp.getX(), sp.getZ());
-                rx = sp.getX() + 0.5;
-                ry = Math.max(safeY + 1.0, sp.getY() + 1.0);
-                rz = sp.getZ() + 0.5;
-            }
+            BlockPos spSafe = findSafeStandableNear(overworld, sp, 6);
+            int safeY = overworld.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, sp.getX(), sp.getZ());
+            rx = (spSafe != null ? spSafe.getX() : sp.getX()) + 0.5;
+            ry = spSafe != null ? spSafe.getY() : Math.max(safeY + 1.0, sp.getY() + 1.0);
+            rz = (spSafe != null ? spSafe.getZ() : sp.getZ()) + 0.5;
         }
 
-        // True in-place respawn: NO leave/join spam!
+        // True in-place respawn: NO leave/join spam and NO redundant LuminaModels NBT reload on clients!
+        boolean changedDim = (bot.serverLevel() != targetLevel);
         bot.performInPlaceRespawn(targetLevel, rx, ry, rz);
-        CompatBridge.bindLuminaModel(server, bot, AgentConfig.get().modelKey);
+        if (changedDim) {
+            CompatBridge.bindLuminaModel(server, bot, AgentConfig.get().modelKey);
+        }
         saveState(bot);
         LOGGER.info("[LuminaAgent] Respawned {} in-place at {} ({}, {}, {})",
             bot.getGameProfile().getName(), targetLevel.dimension().location(), Math.round(rx), Math.round(ry), Math.round(rz));
@@ -422,6 +438,14 @@ public final class AgentLifecycleManager {
 
     public static void broadcastBotChat(MinecraftServer server, String message) {
         if (message == null || message.isBlank()) return;
+        AgentPlayer bot = activeBot;
+        if (bot != null && !bot.isRemoved()) {
+            // Send via authentic vanilla PlayerChatMessage channel (bound to AgentPlayer's real GameProfile & UUID)
+            // so clients & client mods treat Deepseek identically to a real player without regex-scraping SystemChat!
+            PlayerChatMessage chatMsg = PlayerChatMessage.unsigned(bot.getUUID(), message);
+            server.getPlayerList().broadcastChatMessage(chatMsg, bot, ChatType.bind(ChatType.CHAT, bot));
+            return;
+        }
         String name = AgentConfig.get().botName;
         Component formatted = Component.literal("<" + name + "> ")
             .withStyle(ChatFormatting.AQUA)

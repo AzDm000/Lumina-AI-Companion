@@ -1,0 +1,557 @@
+package com.lumina.agent;
+
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.ArmorItem;
+import net.minecraft.world.item.ArrowItem;
+import net.minecraft.world.item.AxeItem;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.BoatItem;
+import net.minecraft.world.item.BowItem;
+import net.minecraft.world.item.CrossbowItem;
+import net.minecraft.world.item.FishingRodItem;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.PickaxeItem;
+import net.minecraft.world.item.ShieldItem;
+import net.minecraft.world.item.SwordItem;
+import net.minecraft.world.item.TippedArrowItem;
+import net.minecraft.world.item.TridentItem;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Context-Adaptive L1 Working-Set Optimizer & Opportunity-Window Inventory GUI Batch Swapper (v2.2):
+ * - Abolishes superhuman 0-tick mid-combat swaps from main backpack (slots 9..35).
+ * - Evaluates tactical Safe Window T_safe vs human GUI latency (b_open + k_slot * dx).
+ * - Replaces static checklist with Context-Adaptive L1 Residency scoring across anticipated regimes:
+ *   COMBAT / WORK / LEISURE — ensuring Sword, Shield-Breaker Axe, Ranged Bow/Crossbow, Food, MLG Water,
+ *   and contextual tools (Pickaxe / Torches / Fishing Rod) cleanly inhabit hotbar 0..8 while L2-transparent
+ *   items (regular/spectral arrows, duplicate buckets, clutter) yield L1 back to L2!
+ * - Responds to Virtual Capability Space Cache-Miss Demand Fetches emitted by WeaponArsenal (e.g., Bow in Slot 22)
+ *   during tactical cover/standoff safe windows, and consolidates partial L2 stacks during calm GUI opens.
+ */
+public final class LoadoutPrepPlanner {
+
+    public enum L1Regime {
+        COMBAT,
+        WORK,
+        LEISURE
+    }
+
+    private static final int GUI_BASE_OPEN_TICKS = 8;
+    private static final int GUI_PER_SWAP_TICKS = 4;
+
+    private record SlotAction(int fromSlot, int toHotbarOrSpecial) {} // toSlot: 0..8 hotbar, 40 = offhand, 100..103 = armor
+
+    private int guiBusyTicksRemaining = 0;
+    private final List<SlotAction> pendingBatch = new ArrayList<>();
+    private boolean consolidateL2OnFinish = false;
+    private int scanCooldown = 0;
+
+    // Out-of-combat tipped-arrow crossbow preloading sub-state
+    private boolean loadingTippedCrossbow = false;
+    private int crossbowDrawTicks = 0;
+
+    public boolean isGuiOpen() {
+        return guiBusyTicksRemaining > 0;
+    }
+
+    public void cancelGuiIfHit() {
+        if (guiBusyTicksRemaining > 0) {
+            guiBusyTicksRemaining = 0;
+            pendingBatch.clear();
+            consolidateL2OnFinish = false;
+        }
+    }
+
+    /**
+     * Infers Deepseek's anticipated operating regime so her 9-slot L1 Hotbar adapts seamlessly between
+     * PvP/night combat readiness, underground/homestead work, and daytime leisure/fishing.
+     */
+    public static L1Regime inferRegime(AgentPlayer bot, TacticalBlackboard tbb) {
+        var ctrl = bot.getController();
+        var active = ctrl.getActiveBehavior();
+        if (active == AgentController.ActiveBehavior.COMBAT
+            || active == AgentController.ActiveBehavior.FLEE
+            || bot.hurtTime > 0
+            || ctrl.getBlackboard().explicitAttackUuid != null) {
+            return L1Regime.COMBAT;
+        }
+        long now = System.currentTimeMillis();
+        for (TacticalBlackboard.EntityBelief b : tbb.getAllBeliefs()) {
+            if (b.isHostile() && bot.position().distanceTo(b.predictedPos(now)) <= 24.0) {
+                return L1Regime.COMBAT;
+            }
+        }
+        if (ctrl.getAutonomyEngine().hasActiveProject()) {
+            String proj = ctrl.getAutonomyEngine().describeActiveProject();
+            if (proj.contains("fishing") || proj.contains("sleep")) {
+                return L1Regime.LEISURE;
+            }
+            return L1Regime.WORK;
+        }
+        boolean underground = !bot.serverLevel().canSeeSky(bot.blockPosition()) && bot.blockPosition().getY() < 56;
+        if (underground || bot.serverLevel().isNight()) {
+            return L1Regime.COMBAT;
+        }
+        return L1Regime.LEISURE;
+    }
+
+    /**
+     * Fast emergency 1-tick 'F'-key swap ONLY from hotbar (0..8) -> Offhand when critically endangered in tight melee!
+     * Never reaches into backpack 9..35 without opening GUI, and strictly arbitrates through ChannelArbiter.
+     */
+    private static void submitEmergencyHotbarFKeyTotem(AgentPlayer bot, ChannelArbiter arbiter) {
+        if (bot.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) return;
+        if (bot.getHealth() > 8.5f && bot.fallDistance <= 5.0f) return;
+        Inventory inv = bot.getInventory();
+        int totemSlot = -1;
+        for (int hot = 0; hot < 9; hot++) {
+            if (inv.getItem(hot).is(Items.TOTEM_OF_UNDYING)) {
+                totemSlot = hot;
+                break;
+            }
+        }
+        if (totemSlot < 0) return;
+        final int slot = totemSlot;
+        arbiter.submit(ChannelArbiter.Channel.OFFHAND, 95, 2, "emergency_totem_fkey", false, () -> {
+            if (bot.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) return;
+            if (!inv.getItem(slot).is(Items.TOTEM_OF_UNDYING)) return;
+            ItemStack off = bot.getOffhandItem().copy();
+            bot.setItemSlot(EquipmentSlot.OFFHAND, inv.getItem(slot).copy());
+            inv.setItem(slot, off);
+        });
+    }
+
+    /**
+     * Estimates available safe window (in ticks) before any hostile entity can land an attack.
+     */
+    public static int estimateSafeWindowTicks(AgentPlayer bot, TacticalBlackboard tbb) {
+        long now = System.currentTimeMillis();
+        int minContactTicks = 999;
+        for (TacticalBlackboard.EntityBelief b : tbb.getAllBeliefs()) {
+            if (!b.isHostile()) continue;
+            double dist = bot.position().distanceTo(b.predictedPos(now));
+            if (b.observedRanged && b.visibleNow && dist <= 26.0) {
+                minContactTicks = Math.min(minContactTicks, 6);
+            } else {
+                double speedPerTick = Math.max(0.18, b.profile.speed() * 1.25);
+                double effectiveDist = Math.max(0.0, dist - b.profile.effectiveReach());
+                int eta = (int) (effectiveDist / speedPerTick) + (b.visibleNow ? 0 : 14);
+                minContactTicks = Math.min(minContactTicks, eta);
+            }
+        }
+        return minContactTicks;
+    }
+
+    /**
+     * Runs at 20Hz; submits high-priority MOVE/MAINHAND pause while GUI is open or charging tipped crossbow.
+     */
+    public boolean tick(AgentPlayer bot, TacticalBlackboard tbb, WeaponArsenal arsenal, ChannelArbiter arbiter) {
+        // Never interrupt active item consumption (eating food / drawing bow) unless critically saving with Totem!
+        if (bot.isUsingItem() && !loadingTippedCrossbow && bot.getHealth() > 6.5f && bot.fallDistance <= 5.0f) {
+            return false;
+        }
+        // 1. Instant hotbar 'F'-key reflex (100% legal vanilla keybind, arbitrated via ChannelArbiter.OFFHAND)
+        submitEmergencyHotbarFKeyTotem(bot, arbiter);
+
+        int safeTicks = estimateSafeWindowTicks(bot, tbb);
+
+        // 2. Active GUI Batch Countdown: stand still (no sprint, no attack) until batch finishes, then apply swaps!
+        if (guiBusyTicksRemaining > 0) {
+            if (safeTicks < 7 || bot.hurtTime > 0) {
+                cancelGuiIfHit();
+                return false;
+            }
+            guiBusyTicksRemaining--;
+            arbiter.submit(ChannelArbiter.Channel.MOVE, 83, 1, "inv_gui_pause", () -> {
+                bot.zza = 0.0f;
+                bot.xxa = 0.0f;
+                bot.setSprinting(false);
+            });
+            if (guiBusyTicksRemaining == 0) {
+                applyQueuedSwaps(bot, arsenal);
+            }
+            return true;
+        }
+
+        // 3. Out-of-combat Crossbow + Optional Tipped-Arrow Offhand Preload
+        if (safeTicks >= 70 && !bot.isPassenger() && !bot.isInWater()) {
+            if (tickCrossbowPreload(bot, arsenal, arbiter)) {
+                return true;
+            }
+        } else if (loadingTippedCrossbow) {
+            loadingTippedCrossbow = false;
+            crossbowDrawTicks = 0;
+        }
+
+        // 4. Periodically evaluate desired L1 working-set delta dx vs available safe window T_safe
+        int demandSlot = arsenal.peekDemandFetchSlot();
+        if (demandSlot < 9 && --scanCooldown > 0) return false;
+        scanCooldown = demandSlot >= 9 ? 4 : 16;
+
+        L1Regime regime = inferRegime(bot, tbb);
+        List<SlotAction> desired = planAdaptiveSwaps(bot, arsenal, regime, demandSlot);
+        boolean needConsolidate = safeTicks >= 60 && hasConsolidatablePartialStacksInL2(bot.getInventory());
+        if (desired.isEmpty() && !needConsolidate) return false;
+
+        int costTicks = GUI_BASE_OPEN_TICKS + GUI_PER_SWAP_TICKS * Math.max(1, desired.size());
+        // Demand-driven weapon fetch (e.g. pulling Bow from Slot 22 behind cover/at range) uses tighter safe margin
+        int minSafeNeeded = demandSlot >= 9 ? (costTicks + 4) : Math.max(34, costTicks + 12);
+        if (bot.hurtTime == 0 && safeTicks >= minSafeNeeded) {
+            pendingBatch.clear();
+            pendingBatch.addAll(desired);
+            consolidateL2OnFinish = needConsolidate;
+            guiBusyTicksRemaining = costTicks;
+            return true;
+        }
+        return false;
+    }
+
+    private boolean tickCrossbowPreload(AgentPlayer bot, WeaponArsenal arsenal, ChannelArbiter arbiter) {
+        Inventory inv = bot.getInventory();
+        arsenal.refreshIfNeeded(inv);
+        WeaponArsenal.WeaponEntry uncharged = arsenal.findUnchargedCrossbow();
+        if (uncharged == null || uncharged.slot() >= 9) {
+            loadingTippedCrossbow = false;
+            crossbowDrawTicks = 0;
+            return false;
+        }
+        int arrows = WeaponArsenal.countArrows(inv);
+        if (arrows <= 0) return false;
+
+        int tippedHotbar = findHotbarTippedArrow(inv);
+        if (tippedHotbar >= 0 && !(bot.getOffhandItem().getItem() instanceof TippedArrowItem)) {
+            final int arrowSlot = tippedHotbar;
+            arbiter.submit(ChannelArbiter.Channel.OFFHAND, 52, 2, "prep_crossbow_arrow", false, () -> {
+                if (inv.getItem(arrowSlot).getItem() instanceof TippedArrowItem) {
+                    ItemStack prevOff = bot.getOffhandItem().copy();
+                    bot.setItemSlot(EquipmentSlot.OFFHAND, inv.getItem(arrowSlot).copy());
+                    inv.setItem(arrowSlot, prevOff);
+                }
+            });
+        }
+
+        loadingTippedCrossbow = true;
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 52, 2, "prep_crossbow", true, () -> {
+            inv.selected = uncharged.slot();
+            ItemStack st = bot.getMainHandItem();
+            if (!(st.getItem() instanceof CrossbowItem) || CrossbowItem.isCharged(st)) {
+                loadingTippedCrossbow = false;
+                crossbowDrawTicks = 0;
+                return;
+            }
+            if (!bot.isUsingItem()) {
+                bot.startUsingItem(InteractionHand.MAIN_HAND);
+                crossbowDrawTicks = 1;
+            } else {
+                crossbowDrawTicks++;
+                int needed = Math.max(6, CrossbowItem.getChargeDuration(st, bot));
+                if (crossbowDrawTicks >= needed + 1) {
+                    bot.releaseUsingItem();
+                    loadingTippedCrossbow = false;
+                    crossbowDrawTicks = 0;
+                    scanCooldown = 1;
+                }
+            }
+        });
+        return true;
+    }
+
+    private static int findHotbarTippedArrow(Inventory inv) {
+        for (int i = 0; i < 9; i++) {
+            if (inv.getItem(i).getItem() instanceof TippedArrowItem) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * Context-Adaptive L1 Working-Set Planner:
+     * Scores all 36 main slots for L1 residency under the current anticipated regime, promotes high-value L2 items
+     * (including Bow/Crossbow/Axe/Pickaxe/Demand-Fetched weapons) into the lowest-value hotbar victim slots,
+     * and naturally moves L2-transparent ammo (regular/spectral arrows) and duplicate buckets out of L1!
+     */
+    private List<SlotAction> planAdaptiveSwaps(
+        AgentPlayer bot, WeaponArsenal arsenal, L1Regime regime, int demandFetchSlot
+    ) {
+        Inventory inv = bot.getInventory();
+        List<SlotAction> plan = new ArrayList<>(6);
+
+        // A. Empty armor slots filled from inventory
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!st.isEmpty() && st.getItem() instanceof ArmorItem) {
+                EquipmentSlot eq = bot.getEquipmentSlotForItem(st);
+                if (eq.isArmor() && bot.getItemBySlot(eq).isEmpty()) {
+                    plan.add(new SlotAction(i, 100 + eq.getIndex()));
+                    if (plan.size() >= 4) return plan;
+                }
+            }
+        }
+
+        // B. Offhand Totem (HP <= 10) or Shield (HP > 10)
+        ItemStack off = bot.getOffhandItem();
+        boolean wantTotem = bot.getHealth() <= 10.0f;
+        if (wantTotem && !off.is(Items.TOTEM_OF_UNDYING)) {
+            int totem = findInAll(inv, st -> st.is(Items.TOTEM_OF_UNDYING));
+            if (totem >= 0) plan.add(new SlotAction(totem, 40));
+        } else if (!wantTotem && !(off.getItem() instanceof ShieldItem) && !off.is(Items.TOTEM_OF_UNDYING)) {
+            int shield = findInAll(inv, st -> st.getItem() instanceof ShieldItem && (st.getMaxDamage() - st.getDamageValue()) > 5);
+            if (shield >= 0) plan.add(new SlotAction(shield, 40));
+        } else if (bot.getHealth() >= 15.5f && off.is(Items.TOTEM_OF_UNDYING)) {
+            int shield = findInAll(inv, st -> st.getItem() instanceof ShieldItem && (st.getMaxDamage() - st.getDamageValue()) > 5);
+            if (shield >= 0) plan.add(new SlotAction(shield, 40));
+        }
+
+        // C. Compute Context-Adaptive L1 Residency Scores across all 36 main slots
+        double[] scores = computeAllL1ResidencyScores(bot, regime, demandFetchSlot);
+
+        // Identify L2 candidates that belong in L1 vs lowest-value L1 victim slots
+        List<Integer> l2Candidates = new ArrayList<>();
+        for (int i = 9; i < 36; i++) {
+            if (!inv.getItem(i).isEmpty() && scores[i] >= 55.0) {
+                l2Candidates.add(i);
+            }
+        }
+        l2Candidates.sort(Comparator.comparingDouble((Integer idx) -> scores[idx]).reversed());
+
+        Set<Integer> claimedHotbar = new HashSet<>();
+        for (int fromL2 : l2Candidates) {
+            if (plan.size() >= 5) break;
+            int victim = -1;
+            double lowestHotScore = Double.MAX_VALUE;
+            for (int h = 0; h < 9; h++) {
+                if (claimedHotbar.contains(h)) continue;
+                double hs = inv.getItem(h).isEmpty() ? -1.0 : scores[h];
+                if (hs < lowestHotScore) {
+                    lowestHotScore = hs;
+                    victim = h;
+                }
+            }
+            // Hysteresis margin (+15.0) prevents hotbar thrashing while guaranteeing demand-fetch (105) & Bow (82-94) swap cleanly!
+            if (victim >= 0 && scores[fromL2] > lowestHotScore + 15.0) {
+                plan.add(new SlotAction(fromL2, victim));
+                claimedHotbar.add(victim);
+            }
+        }
+
+        return plan.size() > 5 ? plan.subList(0, 5) : plan;
+    }
+
+    /**
+     * Unified L1 Hotbar Victim Selector for HomesteadManager / AutonomyEngine / InventoryManager:
+     * Picks an empty hotbar slot first, otherwise the slot with the lowest L1 Residency score under the current regime
+     * so temporary blocks/saplings/torches NEVER clobber primary combat weapons (Sword / Axe / Bow / Water Bucket)!
+     */
+    public static int selectHotbarVictimSlot(AgentPlayer bot) {
+        Inventory inv = bot.getInventory();
+        for (int i = 0; i < 9; i++) {
+            if (inv.getItem(i).isEmpty()) return i;
+        }
+        L1Regime regime = inferRegime(bot, bot.getController().getTacticalBlackboard());
+        double[] scores = computeAllL1ResidencyScores(bot, regime, -1);
+        int victim = 8;
+        double lowest = Double.MAX_VALUE;
+        for (int i = 0; i < 9; i++) {
+            if (scores[i] < lowest) {
+                lowest = scores[i];
+                victim = i;
+            }
+        }
+        return victim;
+    }
+
+    /**
+     * Assigns each slot 0..35 a context-adaptive L1 Residency Score in [0, 105].
+     * Unique role winners prevent duplicates (e.g., 2nd water bucket, 7 stacks of arrows) from crowding L1.
+     */
+    public static double[] computeAllL1ResidencyScores(AgentPlayer bot, L1Regime regime, int demandFetchSlot) {
+        Inventory inv = bot.getInventory();
+        double[] scores = new double[36];
+        int totalArrows = WeaponArsenal.countArrows(inv);
+        boolean underground = !bot.serverLevel().canSeeSky(bot.blockPosition()) && bot.blockPosition().getY() < 56;
+
+        int bestSword = -1, bestAxe = -1, bestRanged = -1, bestTrident = -1, bestPick = -1;
+        int bestFood = -1, fallbackRawFood = -1, bestGapple = -1, bestWater = -1, bestBlock = -1, bestTorch = -1;
+        int bestRod = -1, bestBoat = -1, bestTotem = -1, bestMobility = -1;
+        double swordSc = -1, axeSc = -1, rangedSc = -1, tridentSc = -1, pickSc = -1;
+        double foodSc = -1, rawFoodSc = -1, blockSc = -1;
+
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty()) continue;
+            var item = st.getItem();
+
+            if (item instanceof SwordItem) {
+                double sc = WeaponArsenal.staticWeaponScore(st) + (i < 9 ? 0.5 : 0.0);
+                if (sc > swordSc) { swordSc = sc; bestSword = i; }
+            } else if (item instanceof AxeItem) {
+                double sc = WeaponArsenal.staticWeaponScore(st) + (i < 9 ? 0.5 : 0.0);
+                if (sc > axeSc) { axeSc = sc; bestAxe = i; }
+            } else if (item instanceof TridentItem) {
+                double sc = WeaponArsenal.staticWeaponScore(st) + (i < 9 ? 0.5 : 0.0);
+                if (sc > tridentSc) { tridentSc = sc; bestTrident = i; }
+            } else if (item instanceof BowItem || item instanceof CrossbowItem) {
+                if (totalArrows > 0 || (item instanceof CrossbowItem && CrossbowItem.isCharged(st))) {
+                    double sc = (item instanceof BowItem ? 10.0 : 9.5)
+                        + (st.isEnchanted() ? 5.0 : 0.0)
+                        + (i < 9 ? 0.5 : 0.0);
+                    if (sc > rangedSc) { rangedSc = sc; bestRanged = i; }
+                }
+            } else if (item instanceof PickaxeItem) {
+                double sc = HomesteadManager.toolTierScore(st) + (i < 9 ? 0.1 : 0.0);
+                if (sc > pickSc) { pickSc = sc; bestPick = i; }
+            } else if (st.is(Items.ENCHANTED_GOLDEN_APPLE) || st.is(Items.GOLDEN_APPLE)) {
+                if (bestGapple < 0 || (st.is(Items.ENCHANTED_GOLDEN_APPLE) && !inv.getItem(bestGapple).is(Items.ENCHANTED_GOLDEN_APPLE))) {
+                    bestGapple = i;
+                }
+            } else if (HomesteadManager.isSafeQualityFood(bot.serverLevel(), st)) {
+                var fp = st.get(DataComponents.FOOD);
+                double sc = (fp != null ? fp.nutrition() * 2.0 + fp.saturation() : 1.0) + Math.min(32, st.getCount()) * 0.05;
+                if (sc > foodSc) { foodSc = sc; bestFood = i; }
+            } else if (HomesteadManager.isCookableRawFood(bot.serverLevel(), st) && !st.is(Items.CHICKEN)) {
+                var fp = st.get(DataComponents.FOOD);
+                double sc = (fp != null ? fp.nutrition() : 1.0) + Math.min(32, st.getCount()) * 0.05;
+                if (sc > rawFoodSc) { rawFoodSc = sc; fallbackRawFood = i; }
+            } else if (st.is(Items.WATER_BUCKET) || st.is(Items.POWDER_SNOW_BUCKET)) {
+                if (bestWater < 0 || (i < 9 && bestWater >= 9)) bestWater = i;
+            } else if (st.is(Items.TORCH)) {
+                if (bestTorch < 0 || st.getCount() > inv.getItem(bestTorch).getCount()) bestTorch = i;
+            } else if (item instanceof FishingRodItem) {
+                if (bestRod < 0 || (i < 9 && bestRod >= 9)) bestRod = i;
+            } else if (item instanceof BoatItem) {
+                if (bestBoat < 0 || (i < 9 && bestBoat >= 9)) bestBoat = i;
+            } else if (st.is(Items.TOTEM_OF_UNDYING)) {
+                if (bestTotem < 0 && !bot.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) bestTotem = i;
+            } else if (st.is(Items.WIND_CHARGE) || st.is(Items.ENDER_PEARL)) {
+                if (bestMobility < 0 || (st.is(Items.ENDER_PEARL) && !inv.getItem(bestMobility).is(Items.ENDER_PEARL))) {
+                    bestMobility = i;
+                }
+            } else if (item instanceof BlockItem bi && bi.getBlock().defaultBlockState().isSolidRender()
+                && !st.is(ItemTags.SAPLINGS)) {
+                double cheapBonus = (st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)
+                    || st.is(Items.DIRT) || st.is(ItemTags.PLANKS)) ? 10.0 : 2.0;
+                double sc = cheapBonus + Math.min(64, st.getCount()) * 0.1;
+                if (sc > blockSc) { blockSc = sc; bestBlock = i; }
+            }
+
+            // Default baseline scores for non-winner slots:
+            // L2-transparent arrows score 2.0 so they yield hotbar cleanly to Bow/Axe/Tools!
+            if (item instanceof ArrowItem && !(item instanceof TippedArrowItem)) {
+                scores[i] = 2.0;
+            } else if (HomesteadManager.isLowValueClutter(st)) {
+                scores[i] = 1.0;
+            } else {
+                scores[i] = 8.0;
+            }
+        }
+
+        if (bestFood < 0 && fallbackRawFood >= 0) bestFood = fallbackRawFood;
+        // Assign context-adaptive residency scores to unique role winners
+        if (bestSword >= 0) scores[bestSword] = switch (regime) { case COMBAT -> 98.0; case WORK -> 88.0; case LEISURE -> 90.0; };
+        if (bestAxe >= 0) scores[bestAxe] = switch (regime) { case COMBAT -> 92.0; case WORK -> 87.0; case LEISURE -> 82.0; };
+        if (bestRanged >= 0) scores[bestRanged] = switch (regime) { case COMBAT -> 95.0; case WORK -> 78.0; case LEISURE -> 86.0; };
+        if (bestWater >= 0) scores[bestWater] = switch (regime) { case COMBAT -> 91.0; case WORK -> 85.0; case LEISURE -> 85.0; };
+        if (bestFood >= 0) scores[bestFood] = switch (regime) { case COMBAT -> 90.0; case WORK -> 84.0; case LEISURE -> 86.0; };
+        if (bestGapple >= 0) scores[bestGapple] = switch (regime) { case COMBAT -> 89.0; case WORK -> 72.0; case LEISURE -> 76.0; };
+        if (bestBlock >= 0) scores[bestBlock] = switch (regime) { case COMBAT -> 80.0; case WORK -> 86.0; case LEISURE -> 74.0; };
+        if (bestTrident >= 0) scores[bestTrident] = switch (regime) { case COMBAT -> 84.0; case WORK -> 60.0; case LEISURE -> 72.0; };
+        if (bestMobility >= 0) scores[bestMobility] = switch (regime) { case COMBAT -> 82.0; case WORK -> 52.0; case LEISURE -> 64.0; };
+        if (bestTotem >= 0) scores[bestTotem] = switch (regime) { case COMBAT -> 86.0; case WORK -> 50.0; case LEISURE -> 54.0; };
+        if (bestPick >= 0) scores[bestPick] = switch (regime) { case COMBAT -> 32.0; case WORK -> 93.0; case LEISURE -> 55.0; };
+        if (bestTorch >= 0) scores[bestTorch] = underground ? 88.0 : switch (regime) { case COMBAT -> 28.0; case WORK -> 82.0; case LEISURE -> 52.0; };
+        if (bestRod >= 0) {
+            boolean fishing = bot.getController().getAutonomyEngine().describeActiveProject().contains("fishing");
+            scores[bestRod] = fishing ? 92.0 : switch (regime) { case COMBAT -> 12.0; case WORK -> 14.0; case LEISURE -> 68.0; };
+        }
+        if (bestBoat >= 0) scores[bestBoat] = switch (regime) { case COMBAT -> 24.0; case WORK -> 24.0; case LEISURE -> 62.0; };
+
+        // Cache-miss demand fetch from WeaponArsenal overrides everything!
+        if (demandFetchSlot >= 9 && demandFetchSlot < 36 && !inv.getItem(demandFetchSlot).isEmpty()) {
+            scores[demandFetchSlot] = 105.0;
+        }
+        return scores;
+    }
+
+    private void applyQueuedSwaps(AgentPlayer bot, WeaponArsenal arsenal) {
+        Inventory inv = bot.getInventory();
+        for (SlotAction act : pendingBatch) {
+            if (act.fromSlot < 0 || act.fromSlot >= 36) continue;
+            ItemStack src = inv.getItem(act.fromSlot);
+            if (src.isEmpty()) continue;
+
+            if (act.toHotbarOrSpecial == 40) {
+                ItemStack prevOff = bot.getOffhandItem().copy();
+                bot.setItemSlot(EquipmentSlot.OFFHAND, src.copy());
+                inv.setItem(act.fromSlot, prevOff);
+            } else if (act.toHotbarOrSpecial >= 100) {
+                EquipmentSlot eq = bot.getEquipmentSlotForItem(src);
+                if (eq.isArmor() && bot.getItemBySlot(eq).isEmpty()) {
+                    bot.setItemSlot(eq, src.copy());
+                    inv.setItem(act.fromSlot, ItemStack.EMPTY);
+                }
+            } else if (act.toHotbarOrSpecial >= 0 && act.toHotbarOrSpecial < 9 && act.fromSlot != act.toHotbarOrSpecial) {
+                ItemStack tmp = inv.getItem(act.toHotbarOrSpecial).copy();
+                inv.setItem(act.toHotbarOrSpecial, src.copy());
+                inv.setItem(act.fromSlot, tmp);
+            }
+        }
+        if (consolidateL2OnFinish) {
+            consolidatePartialStacksInL2(inv);
+            consolidateL2OnFinish = false;
+        }
+        arsenal.clearDemandFetchSlot();
+        pendingBatch.clear();
+    }
+
+    private static boolean hasConsolidatablePartialStacksInL2(Inventory inv) {
+        Map<String, Integer> partialSeen = new HashMap<>();
+        for (int i = 9; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty() || st.getMaxStackSize() <= 1 || st.getCount() >= st.getMaxStackSize()) continue;
+            String key = st.getItem().toString() + ":" + st.getComponents().hashCode();
+            if (partialSeen.put(key, i) != null) return true;
+        }
+        return false;
+    }
+
+    /** Merges partial identical stacks inside L2 backpack (9..35) during calm GUI pauses to eliminate slot fragmentation. */
+    private static void consolidatePartialStacksInL2(Inventory inv) {
+        for (int i = 9; i < 36; i++) {
+            ItemStack dst = inv.getItem(i);
+            if (dst.isEmpty() || dst.getCount() >= dst.getMaxStackSize()) continue;
+            for (int j = i + 1; j < 36 && dst.getCount() < dst.getMaxStackSize(); j++) {
+                ItemStack src = inv.getItem(j);
+                if (src.isEmpty() || !ItemStack.isSameItemSameComponents(dst, src)) continue;
+                int move = Math.min(dst.getMaxStackSize() - dst.getCount(), src.getCount());
+                if (move > 0) {
+                    dst.grow(move);
+                    src.shrink(move);
+                    if (src.isEmpty()) inv.setItem(j, ItemStack.EMPTY);
+                }
+            }
+        }
+    }
+
+    private interface Pred {
+        boolean test(ItemStack st);
+    }
+
+    private static int findInAll(Inventory inv, Pred p) {
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!st.isEmpty() && p.test(st)) return i;
+        }
+        return -1;
+    }
+}

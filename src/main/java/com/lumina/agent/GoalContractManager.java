@@ -19,9 +19,11 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * v4.0 Declarative Goal Contract + 20Hz Condition Watcher Engine.
- * Evaluates concurrent multi-goal success/abort predicates every tick at 0 token cost,
- * performs instant 50ms safe cleanup on resolution, and fires a P0 callback to LuminaBrain.
+ * Fair Sensory-Gated Declarative Goal Contract & Satisficing Watcher Engine (v2.0):
+ * - All entity/player predicates (SPOTTED_ENTITY, NEAR_VISIBLE, PLAYER_MOVED, PLAYER_HOLDING, NO_HOSTILES_NEAR)
+ *   strictly pass through TacticalBlackboard / SubjectiveWorldView FOV+LOS checks (zero wallhack triggers!).
+ * - ITEM_COUNT supports Herbert Simon Satisficing Decay: if minValue > 0 is specified (or inferred at ~40% of value),
+ *   as elapsed time approaches maxSec, the aspiration threshold decays smoothly from ideal -> minValue!
  */
 public final class GoalContractManager {
     public static final class PredicateSpec {
@@ -31,6 +33,7 @@ public final class GoalContractManager {
         public String valueStr = "";
         public double radius = 3.0;
         public double value = 0.0;
+        public double minValue = 0.0;
         public int x = 0, y = 0, z = 0;
     }
 
@@ -45,7 +48,7 @@ public final class GoalContractManager {
         public String onSuccessHint = "";
         public String onAbortHint = "";
         public long createdAtMs = System.currentTimeMillis();
-        @Nullable public Vec3 playerStartPos = null; // Baseline for PLAYER_MOVED
+        @Nullable public Vec3 playerStartPos = null;
     }
 
     private final List<GoalContract> activeGoals = new CopyOnWriteArrayList<>();
@@ -54,12 +57,11 @@ public final class GoalContractManager {
         if (contract == null || contract.id == null || contract.id.isBlank()) return;
         activeGoals.removeIf(g -> g.id.equalsIgnoreCase(contract.id));
 
-        // Snapshot baseline player position if success/abort uses PLAYER_MOVED
         if (contract.successWhen != null && "PLAYER_MOVED".equalsIgnoreCase(contract.successWhen.type)) {
-            Entity t = findTargetEntity(bot, contract.successWhen.target);
+            Entity t = findPerceivedTargetEntity(bot, contract.successWhen.target);
             if (t != null) contract.playerStartPos = t.position();
         } else if (contract.abortWhen != null && "PLAYER_MOVED".equalsIgnoreCase(contract.abortWhen.type)) {
-            Entity t = findTargetEntity(bot, contract.abortWhen.target);
+            Entity t = findPerceivedTargetEntity(bot, contract.abortWhen.target);
             if (t != null) contract.playerStartPos = t.position();
         }
 
@@ -83,6 +85,16 @@ public final class GoalContractManager {
         activeGoals.clear();
     }
 
+    public boolean hasActiveSparGoal() {
+        for (GoalContract g : activeGoals) {
+            String low = (g.id + " " + g.desc).toLowerCase();
+            if (low.contains("spar") || low.contains("pvp") || low.contains("切磋") || low.contains("duel")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public JsonArray toJsonSummary() {
         JsonArray arr = new JsonArray();
         long now = System.currentTimeMillis();
@@ -103,17 +115,14 @@ public final class GoalContractManager {
         long now = System.currentTimeMillis();
 
         for (GoalContract g : activeGoals) {
-            // 1. Check success condition
-            if (g.successWhen != null && evaluatePredicate(bot, g, g.successWhen)) {
+            if (g.successWhen != null && evaluatePredicate(bot, g, g.successWhen, now)) {
                 resolve(bot, g, "ACHIEVED", "condition_met:" + g.successWhen.type, g.onSuccessHint);
                 continue;
             }
-            // 2. Check explicit abort condition
-            if (g.abortWhen != null && evaluatePredicate(bot, g, g.abortWhen)) {
+            if (g.abortWhen != null && evaluatePredicate(bot, g, g.abortWhen, now)) {
                 resolve(bot, g, "ABORTED", "abort_triggered:" + g.abortWhen.type, g.onAbortHint);
                 continue;
             }
-            // 3. Check universal timeout guard
             if (g.maxSec > 0 && (now - g.createdAtMs) >= g.maxSec * 1000L) {
                 resolve(bot, g, "ABORTED", "timeout_" + g.maxSec + "s", g.onAbortHint);
             }
@@ -125,62 +134,78 @@ public final class GoalContractManager {
         if (g.autoStopOnResolve) {
             AgentController ctrl = bot.getController();
             AgentBlackboard bb = ctrl.getBlackboard();
-            bb.searchActive = false;
-            bb.gotoPos = null;
-            bb.followTargetName = null;
-            bb.followTargetUuid = null;
-            bb.huntTypes.clear();
-            ctrl.forgiveEntity(null);
-            // Face the target entity if one was referenced so the wrap-up looks natural!
+            String predType = g.successWhen != null && g.successWhen.type != null
+                ? g.successWhen.type.trim().toUpperCase() : "";
             String targetName = g.successWhen != null && !g.successWhen.target.isBlank() ? g.successWhen.target : "";
-            Entity target = findTargetEntity(bot, targetName);
-            if (target != null && target.level() == bot.level()) {
-                ctrl.facePosition(target.getEyePosition());
+
+            // Scope cleanup strictly to the contract's own predicate instead of wiping unrelated global state!
+            switch (predType) {
+                case "SPOTTED_ENTITY", "NEAR_VISIBLE" -> bb.searchActive = false;
+                case "REACH_POS", "REACHED_POS" -> bb.gotoPos = null;
+                case "ENTITY_DEFEATED", "HP_BELOW" -> {
+                    if (!targetName.isBlank()) {
+                        Entity target = findPerceivedTargetEntity(bot, targetName);
+                        if (target != null) {
+                            ctrl.forgiveEntity(target.getUUID());
+                        }
+                        bb.huntTypes.remove(targetName.toLowerCase());
+                    }
+                }
+                default -> {
+                    bb.searchActive = false;
+                    bb.gotoPos = null;
+                }
+            }
+            if (!targetName.isBlank()) {
+                TacticalBlackboard.EntityBelief belief = findPerceivedBelief(bot, targetName);
+                if (belief != null && (belief.visibleNow || belief.nametagSeenNow)) {
+                    ctrl.facePosition(belief.laggedPos.add(0.0, 1.5, 0.0));
+                }
             }
         }
         BridgeServer.emitGoalResolvedEvent(bot, g.id, g.desc, status, reason, hint);
     }
 
-    private boolean evaluatePredicate(AgentPlayer bot, GoalContract contract, PredicateSpec p) {
+    private boolean evaluatePredicate(AgentPlayer bot, GoalContract contract, PredicateSpec p, long nowMs) {
         if (p == null || p.type == null) return false;
         String type = p.type.trim().toUpperCase();
         ServerLevel level = bot.serverLevel();
 
         return switch (type) {
             case "SPOTTED_ENTITY" -> {
-                Entity e = findTargetEntity(bot, p.target);
-                if (e == null || !e.isAlive() || e.level() != level) yield false;
+                Entity e = findTargetEntityRaw(bot, p.target);
+                if (!(e instanceof LivingEntity le) || !le.isAlive() || le.level() != level) yield false;
                 double maxDist = p.radius > 0 ? p.radius : 14.0;
-                if (bot.distanceTo(e) > maxDist) yield false;
-                if (!bot.hasLineOfSight(e)) yield false;
-                // Genuine eyesight cone check (must be looking roughly toward the entity, not behind back!)
-                Vec3 look = bot.getLookAngle();
-                Vec3 toTarget = e.getEyePosition().subtract(bot.getEyePosition()).normalize();
-                yield look.dot(toTarget) > 0.30;
+                yield bot.distanceTo(le) <= maxDist && TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0;
             }
             case "NEAR_VISIBLE" -> {
-                Entity e = findTargetEntity(bot, p.target);
-                if (e == null || !e.isAlive() || e.level() != level) yield false;
+                Entity e = findTargetEntityRaw(bot, p.target);
+                if (!(e instanceof LivingEntity le) || !le.isAlive() || le.level() != level) yield false;
                 double r = p.radius > 0 ? p.radius : 3.2;
-                yield bot.distanceTo(e) <= r && bot.hasLineOfSight(e);
+                yield bot.distanceTo(le) <= r && TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0;
             }
-            case "REACH_POS" -> {
+            case "HEARD_SOUND" -> {
+                yield bot.getController().getWorldView().isInAcousticSuspicionZone(bot.blockPosition())
+                    || bot.getController().getTacticalBlackboard().sampleAlertLookTarget(bot, nowMs) != null;
+            }
+            case "REACH_POS", "REACHED_POS" -> {
                 double r = p.radius > 0 ? p.radius : 2.5;
                 yield bot.position().distanceTo(Vec3.atBottomCenterOf(new BlockPos(p.x, p.y, p.z))) <= r;
             }
-            case "PLAYER_MOVED" -> {
-                Entity e = findTargetEntity(bot, p.target);
-                if (e == null || !e.isAlive() || e.level() != level) yield false;
+            case "PLAYER_MOVED", "PLAYER_STARTED_MOVING" -> {
+                TacticalBlackboard.EntityBelief b = findPerceivedBelief(bot, p.target);
+                if (b == null || (!b.visibleNow && !b.nametagSeenNow)) yield false;
                 if (contract.playerStartPos == null) {
-                    contract.playerStartPos = e.position();
+                    contract.playerStartPos = b.laggedPos;
                     yield false;
                 }
                 double threshold = p.radius > 0 ? p.radius : 1.0;
-                yield e.position().distanceTo(contract.playerStartPos) >= threshold;
+                yield b.laggedPos.distanceTo(contract.playerStartPos) >= threshold;
             }
-            case "PLAYER_HOLDING" -> {
-                Entity e = findTargetEntity(bot, p.target);
+            case "PLAYER_HOLDING", "PLAYER_HOLDING_VISIBLE" -> {
+                Entity e = findPerceivedTargetEntity(bot, p.target);
                 if (!(e instanceof LivingEntity le) || !le.isAlive() || le.level() != level) yield false;
+                if (TacticalBlackboard.canPerceiveEntityVisually(bot, le) == 0) yield false; // Strictly requires visual sight!
                 ItemStack main = le.getMainHandItem();
                 if (main.isEmpty()) yield false;
                 String id = BuiltInRegistries.ITEM.getKey(main.getItem()).getPath().toLowerCase();
@@ -192,31 +217,36 @@ public final class GoalContractManager {
                 if (p.target == null || p.target.isBlank() || "self".equalsIgnoreCase(p.target) || "deepseek".equalsIgnoreCase(p.target)) {
                     yield bot.getHealth() <= threshold;
                 }
-                Entity e = findTargetEntity(bot, p.target);
+                Entity e = findPerceivedTargetEntity(bot, p.target);
                 if (e instanceof LivingEntity le && le.isAlive()) {
                     TacticalBlackboard.EntityBelief b = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
                     if (b != null) {
                         double estHp = b.estimatedHpRatio() * 20.0;
                         yield estHp <= threshold;
                     }
-                    yield false;
                 }
                 yield false;
             }
             case "ENTITY_DEFEATED" -> {
-                Entity e = findTargetEntity(bot, p.target);
-                yield e == null || !e.isAlive();
+                // Zero-wallhack defeat confirmation: only resolves once TacticalBlackboard visually confirmed defeat!
+                yield bot.getController().getTacticalBlackboard().wasRecentlyConfirmedDefeated(p.target, contract.createdAtMs);
             }
-            case "NO_HOSTILES_NEAR" -> {
+            case "NO_HOSTILES_NEAR", "NO_VISIBLE_HOSTILES" -> {
                 double r = p.radius > 0 ? p.radius : 14.0;
                 List<LivingEntity> hostiles = level.getEntitiesOfClass(
                     LivingEntity.class, bot.getBoundingBox().inflate(r, 6.0, r),
-                    e -> e.isAlive() && e instanceof Enemy && bot.hasLineOfSight(e)
+                    e -> e.isAlive() && e instanceof Enemy && TacticalBlackboard.canPerceiveEntityVisually(bot, e) > 0
                 );
                 yield hostiles.isEmpty();
             }
-            case "ITEM_COUNT" -> {
-                int needed = (int) Math.max(1, p.value);
+            case "ITEM_COUNT", "INVENTORY_COUNT" -> {
+                double ideal = Math.max(1.0, p.value);
+                double floor = p.minValue > 0 ? Math.min(ideal, p.minValue) : Math.max(1.0, Math.floor(ideal * 0.45));
+                // Satisficing Aspiration Decay: as time & fatigue accumulate past 50% of maxSec, threshold decays smoothly toward floor!
+                double elapsedRatio = contract.maxSec > 0 ? Math.min(1.0, (nowMs - contract.createdAtMs) / (contract.maxSec * 1000.0)) : 0.0;
+                double fatigue = UtilityCurves.clamp01(Math.max(0.0, elapsedRatio - 0.45) / 0.50 + (1.0 - bot.getHealth() / 20.0) * 0.35);
+                int satisfiedCount = (int) Math.ceil(ideal - fatigue * (ideal - floor));
+
                 String wanted = p.item.trim().toLowerCase().replace("minecraft:", "");
                 int total = 0;
                 for (Map.Entry<String, Integer> entry : InventoryManager.summarizeAllItems(bot).entrySet()) {
@@ -224,23 +254,57 @@ public final class GoalContractManager {
                         total += entry.getValue();
                     }
                 }
-                yield total >= needed;
+                yield total >= satisfiedCount;
             }
-            case "TIME_OF_DAY" -> {
+            case "TIME_OF_DAY", "WEATHER_OR_TIME" -> {
+                if ("rain".equalsIgnoreCase(p.valueStr)) yield level.isRaining();
                 long dayTime = level.getDayTime() % 24000L;
                 if ("night".equalsIgnoreCase(p.valueStr)) yield dayTime >= 12500L && dayTime <= 23500L;
                 yield dayTime < 12500L || dayTime > 23500L;
             }
             case "DIM_MISMATCH" -> {
+                // Avoid instant wallhack trigger: require target to have disappeared from local perception for >= 6s
+                TacticalBlackboard.EntityBelief b = findPerceivedBelief(bot, p.target);
+                if (b != null && (b.visibleNow || b.nametagSeenNow || (nowMs - b.lastObservedMs) < 6_000L)) {
+                    yield false;
+                }
                 ServerPlayer sp = bot.getServer().getPlayerList().getPlayerByName(p.target);
-                yield sp != null && sp.level() != bot.level();
+                yield sp != null && sp.level() != bot.level() && (nowMs - contract.createdAtMs) >= 6_000L;
             }
             default -> false;
         };
     }
 
     @Nullable
-    private Entity findTargetEntity(AgentPlayer bot, String name) {
+    private TacticalBlackboard.EntityBelief findPerceivedBelief(AgentPlayer bot, String name) {
+        if (name == null || name.isBlank()) return null;
+        String needle = name.trim().toLowerCase();
+        long now = System.currentTimeMillis();
+        for (TacticalBlackboard.EntityBelief b : bot.getController().getTacticalBlackboard().getAllBeliefs()) {
+            if (b.name.equalsIgnoreCase(needle)
+                || (b.archetype != null && b.archetype.equalsIgnoreCase(needle))) {
+                if (b.visibleNow || b.nametagSeenNow || (now - b.lastObservedMs) <= 6_000L) {
+                    return b;
+                }
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private Entity findPerceivedTargetEntity(AgentPlayer bot, String name) {
+        Entity raw = findTargetEntityRaw(bot, name);
+        if (raw instanceof LivingEntity le) {
+            if (TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0) return le;
+            TacticalBlackboard.EntityBelief b = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
+            if (b != null && (b.visibleNow || System.currentTimeMillis() - b.lastObservedMs <= 6_000L)) return le;
+            return null;
+        }
+        return raw;
+    }
+
+    @Nullable
+    private Entity findTargetEntityRaw(AgentPlayer bot, String name) {
         if (name == null || name.isBlank()) return null;
         ServerPlayer sp = bot.getServer().getPlayerList().getPlayerByName(name);
         if (sp != null) return sp;

@@ -8,6 +8,8 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -16,21 +18,27 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Bounded, token-efficient block perception with two explicit modes:
- * 1. findBlocksByType: active search by block name/keyword with hard result truncation.
- * 2. scanSurfaceArea: active area scan returning ONLY exposed surface blocks (adjacent to air/water).
+ * Non-Omniscient Exposed-Surface Block Scanner (v2.0):
+ * - Completely abolishes underground X-Ray scanning of sealed ores, caves, and hidden player chests!
+ * - Only returns blocks that are BOTH exposed on an air/water cavity surface AND inside SubjectiveWorldView's
+ *   observed/open-sky region (or directly within visual line-of-sight).
  */
 public final class BlockScanner {
     private BlockScanner() {}
 
-    /**
-     * Mode 1: Find blocks matching a type keyword (e.g. "iron_ore", "door", "chest", "nether_portal")
-     * within bounded radius, sorted by distance and strictly truncated at maxResults.
-     */
-    public static JsonObject findBlocksByType(ServerLevel level, BlockPos center, String query, int radius, int maxResults) {
+    public static JsonObject findBlocksByType(
+        ServerLevel level, BlockPos center, String query, int radius, int maxResults
+    ) {
+        return findBlocksByType(level, null, center, query, radius, maxResults);
+    }
+
+    public static JsonObject findBlocksByType(
+        ServerLevel level, @Nullable AgentPlayer bot, BlockPos center, String query, int radius, int maxResults
+    ) {
         int r = Math.max(2, Math.min(radius, 20));
         int cap = Math.max(1, Math.min(maxResults, 12));
         String needle = query == null ? "" : query.trim().toLowerCase().replace("minecraft:", "");
+        SubjectiveWorldView wv = bot != null ? bot.getController().getWorldView() : null;
 
         List<BlockPos> matches = new ArrayList<>();
         int totalFound = 0;
@@ -39,12 +47,20 @@ public final class BlockScanner {
             for (int dy = -Math.min(r, 8); dy <= Math.min(r, 8); dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
-                    BlockState st = level.getBlockState(p);
+                    // Anti-X-Ray Gate 1: Must be an exposed surface block (never solid-buried underground ore/bunker!)
+                    if (!isExposedSurface(level, p)) continue;
+                    // Anti-X-Ray Gate 2: Must be in an already-observed sector, open sky, or direct visual LOS!
+                    if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
+                        && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
+                        continue;
+                    }
+
+                    BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
                     if (st.isAir()) continue;
                     String path = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
                     if (path.equals(needle) || path.contains(needle)) {
                         totalFound++;
-                        matches.add(p);
+                        matches.add(p.immutable());
                     }
                 }
             }
@@ -57,8 +73,9 @@ public final class BlockScanner {
         JsonArray arr = new JsonArray();
         for (int i = 0; i < limit; i++) {
             BlockPos p = matches.get(i);
+            BlockState believed = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
             JsonObject o = new JsonObject();
-            o.addProperty("block", BuiltInRegistries.BLOCK.getKey(level.getBlockState(p).getBlock()).getPath());
+            o.addProperty("block", BuiltInRegistries.BLOCK.getKey(believed.getBlock()).getPath());
             o.addProperty("x", p.getX());
             o.addProperty("y", p.getY());
             o.addProperty("z", p.getZ());
@@ -69,18 +86,26 @@ public final class BlockScanner {
         JsonObject res = new JsonObject();
         res.addProperty("query", needle);
         res.addProperty("radius", r);
+        res.addProperty("exposedOnly", true);
         res.addProperty("totalFound", totalFound);
         res.addProperty("truncated", truncated);
         res.add("blocks", arr);
         return res;
     }
 
-    /**
-     * Mode 2: Scan an area and return ONLY exposed surface blocks (blocks with at least one face
-     * touching air/water), grouped by block type with count and nearest sample coordinates.
-     */
     public static JsonObject scanSurfaceArea(ServerLevel level, BlockPos center, int radius) {
+        return scanSurfaceArea(level, null, center, radius);
+    }
+
+    public static JsonObject scanSurfaceArea(ServerLevel level, @Nullable AgentPlayer bot, int radius) {
+        return scanSurfaceArea(level, bot, bot != null ? bot.blockPosition() : BlockPos.ZERO, radius);
+    }
+
+    public static JsonObject scanSurfaceArea(
+        ServerLevel level, @Nullable AgentPlayer bot, BlockPos center, int radius
+    ) {
         int r = Math.max(2, Math.min(radius, 10));
+        SubjectiveWorldView wv = bot != null ? bot.getController().getWorldView() : null;
         Map<String, Integer> counts = new HashMap<>();
         Map<String, BlockPos> nearest = new HashMap<>();
 
@@ -88,15 +113,17 @@ public final class BlockScanner {
             for (int dy = -4; dy <= 5; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
-                    BlockState st = level.getBlockState(p);
-                    if (st.isAir()) continue;
                     if (!isExposedSurface(level, p)) continue;
+                    if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())) continue;
+
+                    BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
+                    if (st.isAir()) continue;
 
                     String name = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
                     counts.merge(name, 1, Integer::sum);
                     BlockPos prev = nearest.get(name);
                     if (prev == null || p.distSqr(center) < prev.distSqr(center)) {
-                        nearest.put(name, p);
+                        nearest.put(name, p.immutable());
                     }
                 }
             }
@@ -131,19 +158,29 @@ public final class BlockScanner {
     }
 
     public static BlockPos findNearestPortal(ServerLevel level, BlockPos center, int radius) {
+        return findNearestPortal(level, null, center, radius);
+    }
+
+    public static BlockPos findNearestPortal(ServerLevel level, @Nullable AgentPlayer bot, BlockPos center, int radius) {
         BlockPos best = null;
         double bestDistSq = Double.MAX_VALUE;
         int r = Math.max(4, Math.min(radius, 32));
+        SubjectiveWorldView wv = bot != null ? bot.getController().getWorldView() : null;
         for (int dx = -r; dx <= r; dx++) {
             for (int dy = -8; dy <= 8; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
-                    BlockState st = level.getBlockState(p);
+                    if (!isExposedSurface(level, p)) continue;
+                    if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
+                        && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
+                        continue;
+                    }
+                    BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
                     if (st.is(Blocks.NETHER_PORTAL) || st.is(Blocks.END_PORTAL)) {
                         double d = p.distSqr(center);
                         if (d < bestDistSq) {
                             bestDistSq = d;
-                            best = p;
+                            best = p.immutable();
                         }
                     }
                 }
@@ -152,7 +189,7 @@ public final class BlockScanner {
         return best;
     }
 
-    private static boolean isExposedSurface(ServerLevel level, BlockPos pos) {
+    public static boolean isExposedSurface(ServerLevel level, BlockPos pos) {
         for (Direction d : Direction.values()) {
             BlockState adj = level.getBlockState(pos.relative(d));
             if (adj.isAir() || adj.is(Blocks.WATER) || !adj.canOcclude()) {
