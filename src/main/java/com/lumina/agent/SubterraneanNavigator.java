@@ -101,6 +101,9 @@ public final class SubterraneanNavigator {
     private boolean realProgressMadeSincePoll = false;
     private int consecutiveStairResetsSameSpot = 0;
     @Nullable private BlockPos lastExcavateOrigin = null;
+    @Nullable private BlockPos lastBrokenValuablePos = null;
+    private boolean escapeTriggeredByExcavation = false;
+    private boolean escapeJustFinishedFromExcavation = false;
 
     // Escalation tracking
     private int repositionAttempts = 0;
@@ -123,6 +126,29 @@ public final class SubterraneanNavigator {
         boolean v = realProgressMadeSincePoll;
         realProgressMadeSincePoll = false;
         return v;
+    }
+
+    @Nullable
+    public BlockPos consumeLastBrokenValuablePos() {
+        BlockPos p = lastBrokenValuablePos;
+        lastBrokenValuablePos = null;
+        return p;
+    }
+
+    public boolean consumeEscapeFinishedFromExcavation() {
+        boolean v = escapeJustFinishedFromExcavation;
+        escapeJustFinishedFromExcavation = false;
+        return v;
+    }
+
+    private static boolean isValuableMineBlock(BlockState st, @Nullable TechTreePlanner.MineResource wanted) {
+        if (st.is(BlockTags.IRON_ORES) || st.is(BlockTags.COAL_ORES) || st.is(BlockTags.DIAMOND_ORES)
+            || st.is(BlockTags.GOLD_ORES) || st.is(BlockTags.EMERALD_ORES) || st.is(BlockTags.LAPIS_ORES)
+            || st.is(BlockTags.REDSTONE_ORES) || st.is(BlockTags.COPPER_ORES)) {
+            return true;
+        }
+        return wanted == TechTreePlanner.MineResource.COBBLESTONE
+            && (st.is(Blocks.STONE) || st.is(Blocks.DEEPSLATE) || st.is(Blocks.COBBLESTONE));
     }
 
     public void onMiningIntrusionAt(AgentPlayer bot, BlockPos breachedPos) {
@@ -422,6 +448,9 @@ public final class SubterraneanNavigator {
             if (level.getBlockState(toBreak).isAir()) {
                 phaseTicks = 0;
                 realProgressMadeSincePoll = true;
+                if (isValuableMineBlock(st, excavateTarget)) {
+                    lastBrokenValuablePos = toBreak.immutable();
+                }
                 if (hasExposedFluidAdjacent(level, toBreak, true, false)) {
                     reactivelyPlugLavaBreach(level, bot, toBreak);
                     blockedHeadings.add(activeHeading);
@@ -516,6 +545,8 @@ public final class SubterraneanNavigator {
         waterQuenchPlacedPos = null;
         waterQuenchTicks = 0;
         distressSentThisEpisode = false;
+        escapeTriggeredByExcavation = reason != null && reason.startsWith("excavation_");
+        escapeJustFinishedFromExcavation = false;
 
         AgentTelemetryProbe.record("AUTONOMY", "SUBTERRANEAN_ESCAPE_START", 0L,
             "phase=GREEDY_CAVE_CLIMB pos=" + bot.blockPosition().toShortString() + " reason=" + reason);
@@ -531,6 +562,10 @@ public final class SubterraneanNavigator {
         if (isOnTrueOpenSurface(level, feet)) {
             AgentTelemetryProbe.record("AUTONOMY", "SUBTERRANEAN_ESCAPE_SUCCESS", 0L,
                 "pos=" + feet.toShortString() + " phase=" + escapePhase.name() + " steps=" + stepsTaken);
+            if (escapeTriggeredByExcavation) {
+                escapeJustFinishedFromExcavation = true;
+                escapeTriggeredByExcavation = false;
+            }
             reset();
             return false;
         }

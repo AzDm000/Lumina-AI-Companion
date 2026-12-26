@@ -132,6 +132,7 @@ public final class AutonomyEngine {
     // Natural Cave Exploration, Geological Prior & 5-Level Subterranean Escape Sub-State
     private final SubterraneanNavigator subNav = new SubterraneanNavigator();
     private final Map<BlockPos, Long> failedTreeCooldowns = new HashMap<>();
+    private final Map<BlockPos, Long> abandonedShaftRegions = new HashMap<>();
     @Nullable private BlockPos activeOreOrRockPos = null;
     private double oreApproachBestDist = Double.MAX_VALUE;
     private int oreApproachNoProgressTicks = 0;
@@ -360,6 +361,18 @@ public final class AutonomyEngine {
             if (subNav.tickEscapeToSurface(level, bot, moveExec, fallMit, gaze, arbiter)) {
                 if (!subNav.isEscapeExhausted()) markProgress();
                 return;
+            }
+            if (subNav.consumeEscapeFinishedFromExcavation()) {
+                // Record the abandoned shaft exit for 5 minutes and finish/cooldown this mining attempt
+                // so she NEVER immediately plunges back down the exact same dead-end tunnel!
+                abandonedShaftRegions.put(bot.blockPosition().immutable(), System.currentTimeMillis() + 300_000L);
+                caveWaypointPos = null;
+                activeOreOrRockPos = null;
+                if (activeProject != null && (activeProject.kind() == ProjectKind.CAVE_EXPEDITION
+                    || activeProject.kind() == ProjectKind.CRAFT_TARGET)) {
+                    abortCurrentProject(bot, "shaft_blocked_returned_surface", true);
+                    return;
+                }
             }
         }
 
@@ -1305,7 +1318,10 @@ public final class AutonomyEngine {
             }
             return false;
         }
-        allOwnDrops.sort(Comparator.comparingDouble(bot::distanceToSqr));
+        allOwnDrops.sort((a, b) -> {
+            int valCmp = Double.compare(HomesteadManager.itemRarityValue(b.getItem()), HomesteadManager.itemRarityValue(a.getItem()));
+            return valCmp != 0 ? valCmp : Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b));
+        });
         ItemEntity nearest = allOwnDrops.get(0);
         if (!canInventoryAccept(bot.getInventory(), nearest.getItem())) {
             if (!HomesteadManager.ensureL2CapacityFor(bot, nearest.getItem())) {
@@ -1446,7 +1462,7 @@ public final class AutonomyEngine {
                             if (!hasNaturalCanopy) continue;
                             if (!CompatBridge.canEditClaim(bot, logPos)) continue;
                             double anthro = wv.sampleAnthropicPotential(level, logPos);
-                            if (anthro >= 0.25) continue;
+                            if (anthro >= 0.36) continue;
 
                             double depletion = wv.getHarvestDepletion(logPos);
                             double dist = Math.sqrt(logPos.distSqr(origin));
@@ -1533,6 +1549,10 @@ public final class AutonomyEngine {
         // CRITICAL: Only refresh markProgress() on REAL block break / step advancement (never hide zero-progress sand loops!)
         if (subNav.getMode() == SubterraneanNavigator.Mode.STAIR_DOWN_EXCAVATE) {
             if (subNav.tickGeologicalExcavation(level, bot, moveExec, fallMit, gaze, arbiter)) {
+                BlockPos minedValuable = subNav.consumeLastBrokenValuablePos();
+                if (minedValuable != null) {
+                    recordSelfHarvestSpot(minedValuable, 6.5, 45);
+                }
                 if (subNav.consumeRealProgress()) {
                     markProgress();
                 }
@@ -1558,8 +1578,8 @@ public final class AutonomyEngine {
         }
 
         // 4. Spatial Geological Prior (Zero X-Ray & Gravity-Safe):
-        //    Only excavate downward on stable solid dirt/rock (never beach sand / underwater!)
-        if (subNav.beginGeologicalExcavation(level, bot, wanted)) {
+        //    Only excavate downward on stable solid dirt/rock away from recently abandoned dead-end shafts!
+        if (!isNearAbandonedShaft(bot.blockPosition()) && subNav.beginGeologicalExcavation(level, bot, wanted)) {
             return;
         }
 
@@ -1655,6 +1675,17 @@ public final class AutonomyEngine {
         return best;
     }
 
+    private boolean isNearAbandonedShaft(BlockPos pos) {
+        long now = System.currentTimeMillis();
+        abandonedShaftRegions.entrySet().removeIf(e -> e.getValue() <= now);
+        for (BlockPos bad : abandonedShaftRegions.keySet()) {
+            double dx = pos.getX() - bad.getX();
+            double dz = pos.getZ() - bad.getZ();
+            if (dx * dx + dz * dz <= 24.0 * 24.0) return true;
+        }
+        return false;
+    }
+
     @Nullable
     private BlockPos findNaturalCaveWaypoint(ServerLevel level, AgentPlayer bot, int radius) {
         BlockPos origin = bot.blockPosition();
@@ -1669,6 +1700,7 @@ public final class AutonomyEngine {
             for (int dy = 2; dy >= -14; dy -= 2) {
                 BlockPos p = origin.offset(dx, dy, dz);
                 if (!level.hasChunkAt(p)) continue;
+                if (isNearAbandonedShaft(p)) continue;
                 // Strictly require SubjectiveWorldView known sector or direct visual line (NO X-Ray to unseen y=50 caves!)
                 if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
                     && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
