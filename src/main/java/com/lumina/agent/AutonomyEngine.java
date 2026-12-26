@@ -103,6 +103,18 @@ public final class AutonomyEngine {
 
     // Active Autonomous Project State
     @Nullable private FrontierOption activeProject = null;
+    @Nullable private HomesteadManager boundHomestead = null;
+
+    public void bindHomestead(HomesteadManager hm) {
+        this.boundHomestead = hm;
+    }
+
+    private HomesteadManager homesteadOf(AgentPlayer bot) {
+        if (boundHomestead != null) return boundHomestead;
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        boundHomestead = hm;
+        return hm;
+    }
     private long projectStartedAtMs = 0L;
     private long lastProgressAtMs = 0L;
     private int stepActionCooldown = 0;
@@ -220,8 +232,8 @@ public final class AutonomyEngine {
     }
 
     public String describeActiveProject() {
-        if (HomesteadManager.isRelocating()) {
-            return "relocate:" + HomesteadManager.getRelocatePhase().name();
+        if (boundHomestead != null && boundHomestead.isRelocating()) {
+            return "relocate:" + boundHomestead.getRelocatePhase().name();
         }
         return activeProject != null ? activeProject.id() : "none";
     }
@@ -274,13 +286,14 @@ public final class AutonomyEngine {
     // =========================================================================
 
     public double evaluateAutonomyUtility(ServerLevel level, AgentPlayer bot, boolean hasExplicitCompanionFollow) {
+        HomesteadManager hm = homesteadOf(bot);
         tickTimersAndSatiation();
-        HomesteadManager.tickDecay();
-        HomesteadManager.checkVisualBaseIntegrity(bot);
+        hm.tickDecay();
+        hm.checkVisualBaseIntegrity(bot);
 
-        // Relocation (admin-ordered or post-theft insecurity migration) runs reliably during calm survival
-        if (HomesteadManager.isRelocating()) {
-            return 0.53;
+        // Relocation (only when explicitly ordered by System 2 or admin) uses continuous UtilityCurves priority
+        if (hm.isRelocating()) {
+            return UtilityCurves.clamp01(0.48 + 0.06 * UtilityCurves.clamp01(hm.getSiteInsecurity()));
         }
 
         // Wake up cleanly if sleeping during daytime or threat
@@ -351,8 +364,9 @@ public final class AutonomyEngine {
         ServerLevel level = bot.serverLevel();
 
         // 1. Relocation state machine overrides standard idle projects
-        if (HomesteadManager.isRelocating()) {
-            HomesteadManager.tickRelocation(bot, moveExec, fallMit, arbiter);
+        HomesteadManager hm = homesteadOf(bot);
+        if (hm.isRelocating()) {
+            hm.tickRelocation(bot, moveExec, fallMit, arbiter);
             return;
         }
 
@@ -420,7 +434,8 @@ public final class AutonomyEngine {
         TechTreePlanner.ensureIndexed(level);
         Inventory inv = bot.getInventory();
         long now = System.currentTimeMillis();
-        boolean inOverworld = HomeGravityField.OVERWORLD_DIM.equals(level.dimension().location().toString());
+        HomesteadManager hm = homesteadOf(bot);
+        boolean inOverworld = HomeGravityField.primaryHomeDim().equals(level.dimension().location().toString());
         double wanderlust = bot.getController().getCompanion().getMoodWanderlust();
 
         List<FrontierOption> candidates = new ArrayList<>();
@@ -439,13 +454,13 @@ public final class AutonomyEngine {
         } else if (bestPickTier < 2.0) {
             scoreCraftCandidate(level, bot, candidates, now, "craft_stone_pickaxe", "升级石镐",
                 Items.STONE_PICKAXE, 1, 0.88, "已有木镐，升级石镐方可开采铁矿");
-        } else if (bestPickTier < 3.0 && totalKnownIronEquivalent(inv) >= 3) {
+        } else if (bestPickTier < 3.0 && totalKnownIronEquivalent(hm, inv) >= 3) {
             scoreCraftCandidate(level, bot, candidates, now, "craft_iron_pickaxe", "锻造铁镐",
                 Items.IRON_PICKAXE, 1, 0.85, "已有铁资源，锻造铁镐提升采集能力");
         }
 
         // 2. Core Combat & Survival Kit (Capped at Iron Tier; Opportunistic Diamond if owned!)
-        int diamondsKnown = TechTreePlanner.countCarried(inv, Items.DIAMOND) + HomesteadManager.getBelievedItemCount(Items.DIAMOND);
+        int diamondsKnown = TechTreePlanner.countCarried(inv, Items.DIAMOND) + hm.getBelievedItemCount(Items.DIAMOND);
         boolean hasShield = HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof ShieldItem) >= 0
             || inv.offhand.get(0).getItem() instanceof ShieldItem;
         if (!hasShield) {
@@ -455,7 +470,7 @@ public final class AutonomyEngine {
 
         boolean hasBucket = TechTreePlanner.countCarried(inv, Items.WATER_BUCKET) > 0
             || TechTreePlanner.countCarried(inv, Items.BUCKET) > 0;
-        if (!hasBucket && totalKnownIronEquivalent(inv) >= 3) {
+        if (!hasBucket && totalKnownIronEquivalent(hm, inv) >= 3) {
             scoreCraftCandidate(level, bot, candidates, now, "craft_bucket", "打造铁桶装水防摔/灭火",
                 Items.BUCKET, 1, 0.78, "打造铁桶解锁落地水 MLG 与灭火能力");
         }
@@ -466,7 +481,7 @@ public final class AutonomyEngine {
             scoreCraftCandidate(level, bot, candidates, now, "craft_diamond_sword", "用偶遇的钻石打造钻石剑",
                 Items.DIAMOND_SWORD, 1, 0.90, "手头正好有偶遇的钻石，打造钻石剑！");
         } else if (bestSwordTier < 3.0) {
-            Item swordTarget = totalKnownIronEquivalent(inv) >= 2 ? Items.IRON_SWORD : (bestSwordTier < 2.0 ? Items.STONE_SWORD : null);
+            Item swordTarget = totalKnownIronEquivalent(hm, inv) >= 2 ? Items.IRON_SWORD : (bestSwordTier < 2.0 ? Items.STONE_SWORD : null);
             if (swordTarget != null) {
                 scoreCraftCandidate(level, bot, candidates, now, "craft_" + BuiltInRegistries.ITEM.getKey(swordTarget).getPath(),
                     "打造近战主剑", swordTarget, 1, swordTarget == Items.IRON_SWORD ? 0.80 : 0.72, "提升近战主武器阶位");
@@ -476,7 +491,7 @@ public final class AutonomyEngine {
             scoreCraftCandidate(level, bot, candidates, now, "craft_diamond_axe", "用偶遇的钻石打造钻石斧",
                 Items.DIAMOND_AXE, 1, 0.88, "偶遇钻石充足，升级破盾与伐木利器钻石斧");
         } else if (bestAxeTier < 3.0) {
-            Item axeTarget = totalKnownIronEquivalent(inv) >= 3 ? Items.IRON_AXE : (bestAxeTier < 2.0 ? Items.STONE_AXE : null);
+            Item axeTarget = totalKnownIronEquivalent(hm, inv) >= 3 ? Items.IRON_AXE : (bestAxeTier < 2.0 ? Items.STONE_AXE : null);
             if (axeTarget != null) {
                 scoreCraftCandidate(level, bot, candidates, now, "craft_" + BuiltInRegistries.ITEM.getKey(axeTarget).getPath(),
                     "打造战斧/伐木斧", axeTarget, 1, axeTarget == Items.IRON_AXE ? 0.79 : 0.74, "兼顾破盾博弈与高效砍树");
@@ -499,7 +514,7 @@ public final class AutonomyEngine {
 
         // 5. Lifestyle & Exploration Tools (Fishing Rod, Torches, Shears, Bed, Boat, Flint & Steel)
         boolean hasRod = HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof FishingRodItem) >= 0;
-        int stringsKnown = TechTreePlanner.countCarried(inv, Items.STRING) + HomesteadManager.getBelievedItemCount(Items.STRING);
+        int stringsKnown = TechTreePlanner.countCarried(inv, Items.STRING) + hm.getBelievedItemCount(Items.STRING);
         if (!hasRod && stringsKnown >= 2) {
             scoreCraftCandidate(level, bot, candidates, now, "craft_fishing_rod", "用蛛丝做一根钓鱼竿",
                 Items.FISHING_ROD, 1, 0.82, "凑够了蛛丝，做根鱼竿就能随时去水边钓鱼");
@@ -513,9 +528,9 @@ public final class AutonomyEngine {
         }
 
         boolean hasShears = HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof ShearsItem) >= 0;
-        boolean hasBedAnywhere = (HomesteadManager.getOwnedBedHeadPos() != null)
+        boolean hasBedAnywhere = (hm.getOwnedBedHeadPos() != null)
             || HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof BedItem) >= 0;
-        if (!hasBedAnywhere && !hasShears && totalKnownIronEquivalent(inv) >= 2) {
+        if (!hasBedAnywhere && !hasShears && totalKnownIronEquivalent(hm, inv) >= 2) {
             scoreCraftCandidate(level, bot, candidates, now, "craft_shears", "打造剪刀剪羊毛做床",
                 Items.SHEARS, 1, 0.74, "有铁锭先做把剪刀，遇到绵羊不用杀羊就能剪毛做床");
         }
@@ -531,31 +546,31 @@ public final class AutonomyEngine {
         }
 
         if (TechTreePlanner.countCarried(inv, Items.FLINT_AND_STEEL) == 0
-            && TechTreePlanner.countCarried(inv, Items.FLINT) >= 1 && totalKnownIronEquivalent(inv) >= 1) {
+            && TechTreePlanner.countCarried(inv, Items.FLINT) >= 1 && totalKnownIronEquivalent(hm, inv) >= 1) {
             scoreCraftCandidate(level, bot, candidates, now, "craft_flint_and_steel", "顺手做个打火石",
                 Items.FLINT_AND_STEEL, 1, 0.64, "手头正好有燧石和铁锭，做个打火石备用");
         }
 
         // 6. Homestead Establishment, Facility Upgrade & L3 Storage Logistics
         double invFullness = CompanionDirector.computeInventoryFullnessPressure(bot);
-        if (inOverworld && !HomesteadManager.hasHomestead() && (bestPickTier >= 2.0 || invFullness >= 0.48)) {
+        if (inOverworld && !hm.hasHomestead() && (bestPickTier >= 2.0 || invFullness >= 0.48)) {
             double uHome = 0.44 + invFullness * 0.28;
             addCandidate(candidates, now, "establish_homestead", ProjectKind.ESTABLISH_HOMESTEAD,
                 "选址搭建个人带门小木屋与储物箱", null, 1, uHome, 0.0, 0.4);
-        } else if (inOverworld && HomesteadManager.hasHomestead()) {
-            int missingEnclosure = HomesteadManager.countMissingEnclosureBlocks(level);
-            boolean missingDoor = HomesteadManager.getOwnedDoorPos() == null;
-            boolean missingCoreStation = HomesteadManager.getOwnedChestPos() == null
-                || (HomesteadManager.getOwnedFurnacePos() == null && TechTreePlanner.countCarried(inv, Items.COBBLESTONE) >= 8)
-                || (HomesteadManager.getOwnedBedHeadPos() == null && HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof BedItem) >= 0)
-                || (HomesteadManager.getOwnedCampfirePos() == null && TechTreePlanner.countCarried(inv, Items.CAMPFIRE) > 0);
+        } else if (inOverworld && hm.hasHomestead()) {
+            int missingEnclosure = hm.countMissingEnclosureBlocks(level);
+            boolean missingDoor = hm.getOwnedDoorPos() == null;
+            boolean missingCoreStation = hm.getOwnedChestPos() == null
+                || (hm.getOwnedFurnacePos() == null && TechTreePlanner.countCarried(inv, Items.COBBLESTONE) >= 8)
+                || (hm.getOwnedBedHeadPos() == null && HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof BedItem) >= 0)
+                || (hm.getOwnedCampfirePos() == null && TechTreePlanner.countCarried(inv, Items.CAMPFIRE) > 0);
             if (missingCoreStation || missingEnclosure > 0 || missingDoor) {
                 double uUpgrade = missingEnclosure > 0 ? 0.62 : 0.56;
                 String title = missingEnclosure > 0 ? "补充建材并把庇护所墙体屋顶与门盖完" : "回基地添置与完善床/箱子/熔炉设施";
                 addCandidate(candidates, now, "upgrade_homestead", ProjectKind.UPGRADE_HOMESTEAD,
                     title, null, 1, uUpgrade, 0.0, 0.3);
             }
-            if (HomesteadManager.hasValuableSurplusWorthStoring(bot)) {
+            if (hm.hasValuableSurplusWorthStoring(bot)) {
                 double uStore = 0.38 + invFullness * 0.38;
                 addCandidate(candidates, now, "store_surplus_l3", ProjectKind.STORE_SURPLUS_L3,
                     "回基地把富余物资归拢进私人储物箱", null, 1, uStore, 0.0, 0.2);
@@ -563,7 +578,7 @@ public final class AutonomyEngine {
         }
 
         // 7. Natural Cave Expedition (Concave Iron/Coal Saturation -> stops once Iron Kit + 16 ingots saturated!)
-        int totalIron = totalKnownIronEquivalent(inv);
+        int totalIron = totalKnownIronEquivalent(hm, inv);
         boolean fullIronArmor = isFullIronOrBetterArmor(bot);
         if (inOverworld && bestPickTier >= 2.0 && (!fullIronArmor || totalIron < 14 || coalKnown < 10)) {
             // Concave marginal desire: decays exponentially as iron stock approaches saturation!
@@ -594,8 +609,8 @@ public final class AutonomyEngine {
         long timeOfDay = level.getDayTime() % 24000L;
         boolean sleepWindow = inOverworld && (level.isThundering() || (timeOfDay >= 12600L && timeOfDay <= 23200L));
         if (sleepWindow && dayNumber != lastNightSleepAttemptDay
-            && HomesteadManager.getOwnedBedHeadPos() != null
-            && bot.blockPosition().distSqr(HomesteadManager.getOwnedBedHeadPos()) <= 72.0 * 72.0) {
+            && hm.getOwnedBedHeadPos() != null
+            && bot.blockPosition().distSqr(hm.getOwnedBedHeadPos()) <= 72.0 * 72.0) {
             addCandidate(candidates, now, "sleep_at_homestead", ProjectKind.SLEEP_AT_HOMESTEAD,
                 "天黑回小屋关门躺床上睡觉", null, 1, 0.64, 0.20, 0.2);
         }
@@ -613,7 +628,7 @@ public final class AutonomyEngine {
             String id = BuiltInRegistries.ITEM.getKey(diamondItem).getPath();
             scoreCraftCandidate(level, bot, out, now, "craft_" + id, "用偶遇钻石打造 " + id,
                 diamondItem, 1, baseVal + 0.08, "钻石充足，顺势升级钻石护甲");
-        } else if (curTier < 4 && totalKnownIronEquivalent(bot.getInventory()) >= Math.max(2, ingotCost - 2)) {
+        } else if (curTier < 4 && totalKnownIronEquivalent(homesteadOf(bot), bot.getInventory()) >= Math.max(2, ingotCost - 2)) {
             String id = BuiltInRegistries.ITEM.getKey(ironItem).getPath();
             scoreCraftCandidate(level, bot, out, now, "craft_" + id, "锻造铁甲组件 " + id,
                 ironItem, 1, baseVal, "补齐全身铁套防具缺口");
@@ -709,20 +724,21 @@ public final class AutonomyEngine {
                 return false;
             }
             case WITHDRAW_L3_CHEST -> {
-                BlockPos chestPos = HomesteadManager.getOwnedChestPos();
+                HomesteadManager hm = homesteadOf(bot);
+                BlockPos chestPos = hm.getOwnedChestPos();
                 if (chestPos == null) {
                     markProgress();
                     return true;
                 }
                 if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(chestPos)) > 3.6) {
-                    BlockPos navGoal = HomesteadManager.getHomesteadAnchor() != null ? HomesteadManager.getHomesteadAnchor() : chestPos;
+                    BlockPos navGoal = hm.getHomesteadAnchor() != null ? hm.getHomesteadAnchor() : chestPos;
                     moveExec.tickNavigate(bot, navGoal, 1.8, false, false, false, 0.90, true, fallMit, arbiter);
                     if (bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) markProgress();
                     return true;
                 }
-                Container c = HomesteadManager.openAndAuditOwnedChest(bot);
+                Container c = hm.openAndAuditOwnedChest(bot);
                 if (c != null && step.targetItem() != null) {
-                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, step.targetItem(), Math.max(1, step.targetCount()));
+                    hm.withdrawItemFromOpenedChest(bot, c, step.targetItem(), Math.max(1, step.targetCount()));
                 }
                 markProgress();
                 stepActionCooldown = 10;
@@ -758,7 +774,8 @@ public final class AutonomyEngine {
     private BlockPos findOrPlaceCraftingTable(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        BlockPos owned = HomesteadManager.getOwnedCraftingTablePos();
+        HomesteadManager hm = homesteadOf(bot);
+        BlockPos owned = hm.getOwnedCraftingTablePos();
         if (owned != null && level.getBlockState(owned).getBlock() instanceof CraftingTableBlock
             && bot.blockPosition().distSqr(owned) <= 36.0 * 36.0) {
             return owned;
@@ -787,7 +804,7 @@ public final class AutonomyEngine {
             var res = bot.gameMode.useItemOn(bot, level, st, InteractionHand.MAIN_HAND, hit);
             if (res.consumesAction() && level.getBlockState(placeSpot).getBlock() instanceof CraftingTableBlock) {
                 bot.swing(InteractionHand.MAIN_HAND, true);
-                if (!HomesteadManager.isOwnedBlockPos(placeSpot)) {
+                if (!hm.isOwnedBlockPos(placeSpot)) {
                     EphemeralBlockTracker.recordPlacedBlock(level, placeSpot, level.getBlockState(placeSpot), "temp_crafting_table");
                     EphemeralBlockTracker.deferCleanup(35_000L);
                 }
@@ -806,9 +823,10 @@ public final class AutonomyEngine {
             abortCurrentProject(bot, "null_smelt_rule", false);
             return;
         }
+        HomesteadManager hm = homesteadOf(bot);
         BlockPos fPos = activeSmeltFurnacePos;
         if (fPos == null || !(level.getBlockState(fPos).getBlock() instanceof AbstractFurnaceBlock)) {
-            BlockPos owned = HomesteadManager.getOwnedFurnacePos();
+            BlockPos owned = hm.getOwnedFurnacePos();
             if (owned != null && level.getBlockState(owned).getBlock() instanceof AbstractFurnaceBlock
                 && bot.blockPosition().distSqr(owned) <= 44.0 * 44.0) {
                 fPos = owned;
@@ -840,7 +858,7 @@ public final class AutonomyEngine {
                 if (res.consumesAction() && level.getBlockState(spot).getBlock() instanceof AbstractFurnaceBlock) {
                     bot.swing(InteractionHand.MAIN_HAND, true);
                     activeSmeltFurnacePos = spot.immutable();
-                    if (!HomesteadManager.isOwnedBlockPos(spot)) {
+                    if (!hm.isOwnedBlockPos(spot)) {
                         EphemeralBlockTracker.recordPlacedBlock(level, spot, level.getBlockState(spot), "temp_furnace");
                         EphemeralBlockTracker.deferCleanup(95_000L);
                     }
@@ -863,7 +881,7 @@ public final class AutonomyEngine {
             return;
         }
         // Only inspect interior slots after physically arriving at the furnace (zero wallhack!)
-        boolean isOwned = fPos.equals(HomesteadManager.getOwnedFurnacePos()) || EphemeralBlockTracker.isSelfPlaced(level, fPos);
+        boolean isOwned = fPos.equals(hm.getOwnedFurnacePos()) || EphemeralBlockTracker.isSelfPlaced(level, fPos);
         if (!isOwned && (!fbe.getItem(0).isEmpty() || !fbe.getItem(2).isEmpty())) {
             knownOccupiedFurnaces.put(fPos.immutable(), System.currentTimeMillis() + 180_000L);
             activeSmeltFurnacePos = null;
@@ -1661,7 +1679,7 @@ public final class AutonomyEngine {
                         if (!CompatBridge.canEditClaim(bot, p)) continue;
                         if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, p, st)) continue;
                         if (wv.sampleAnthropicPotential(level, p) >= 0.22) continue;
-                        if (HomesteadManager.isOwnedBlockPos(p)) continue;
+                        if (homesteadOf(bot).isOwnedBlockPos(p)) continue;
 
                         double score = 20.0 - Math.sqrt(p.distSqr(origin));
                         if (score > bestScore) {
@@ -1960,7 +1978,8 @@ public final class AutonomyEngine {
     private void tickEstablishHomestead(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        if (HomesteadManager.hasHomestead()) {
+        HomesteadManager hm = homesteadOf(bot);
+        if (hm.hasHomestead()) {
             tickUpgradeHomestead(level, bot, moveExec, fallMit, arbiter);
             return;
         }
@@ -2013,7 +2032,7 @@ public final class AutonomyEngine {
             abortCurrentProject(bot, "no_flat_unclaimed_homestead_site", true);
             return;
         }
-        HomesteadManager.commitActiveSite(site);
+        hm.commitActiveSite(site);
         markProgress();
         AgentTelemetryProbe.record("HOMESTEAD", "ESTABLISH_SITE", 0L, "anchor=" + site.anchorPos().toShortString());
     }
@@ -2021,13 +2040,14 @@ public final class AutonomyEngine {
     private void tickUpgradeHomestead(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        if (!HomesteadManager.hasHomestead()) {
+        HomesteadManager hm = homesteadOf(bot);
+        if (!hm.hasHomestead()) {
             abortCurrentProject(bot, "no_homestead", false);
             return;
         }
         Inventory inv = bot.getInventory();
-        int missingEnclosure = HomesteadManager.countMissingEnclosureBlocks(level);
-        boolean needDoor = HomesteadManager.getOwnedDoorPos() == null
+        int missingEnclosure = hm.countMissingEnclosureBlocks(level);
+        boolean needDoor = hm.getOwnedDoorPos() == null
             && HomesteadManager.findItemInInventory(inv,
                 s -> s.getItem() instanceof net.minecraft.world.item.BlockItem bi
                     && bi.getBlock() instanceof DoorBlock && !s.is(Items.IRON_DOOR)) < 0;
@@ -2036,28 +2056,28 @@ public final class AutonomyEngine {
         // otherwise skip pointless trips for 2 scraps and chop wild wood + craft planks directly!
         int carriedShell = HomesteadManager.countShellBlocks(inv);
         if (missingEnclosure > 0 && carriedShell < Math.min(16, missingEnclosure)) {
-            BlockPos chestPos = HomesteadManager.getOwnedChestPos();
-            int chestShellStock = HomesteadManager.getBelievedItemCount(Items.COBBLESTONE)
-                + HomesteadManager.getBelievedItemCount(Items.OAK_PLANKS)
-                + HomesteadManager.getBelievedItemCount(Items.BIRCH_PLANKS)
-                + HomesteadManager.getBelievedItemCount(Items.SPRUCE_PLANKS)
-                + HomesteadManager.getBelievedItemCount(Items.COBBLED_DEEPSLATE);
+            BlockPos chestPos = hm.getOwnedChestPos();
+            int chestShellStock = hm.getBelievedItemCount(Items.COBBLESTONE)
+                + hm.getBelievedItemCount(Items.OAK_PLANKS)
+                + hm.getBelievedItemCount(Items.BIRCH_PLANKS)
+                + hm.getBelievedItemCount(Items.SPRUCE_PLANKS)
+                + hm.getBelievedItemCount(Items.COBBLED_DEEPSLATE);
             if (chestPos != null && chestShellStock >= 8) {
                 if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(chestPos)) > 3.6) {
                     // Navigate to standable interior anchor (open through doorway!), NEVER the solid corner chestPos!
-                    BlockPos navGoal = HomesteadManager.getHomesteadAnchor() != null ? HomesteadManager.getHomesteadAnchor() : chestPos;
+                    BlockPos navGoal = hm.getHomesteadAnchor() != null ? hm.getHomesteadAnchor() : chestPos;
                     moveExec.tickNavigate(bot, navGoal, 1.8, false, false, false, 0.90, true, fallMit, arbiter);
                     if (bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) markProgress();
                     return;
                 }
-                Container c = HomesteadManager.openAndAuditOwnedChest(bot);
+                Container c = hm.openAndAuditOwnedChest(bot);
                 if (c != null) {
                     int want = Math.min(48, missingEnclosure + 8);
-                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.COBBLESTONE, want);
-                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.OAK_PLANKS, want);
-                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.BIRCH_PLANKS, want);
-                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.SPRUCE_PLANKS, want);
-                    HomesteadManager.withdrawItemFromOpenedChest(bot, c, Items.COBBLED_DEEPSLATE, want);
+                    hm.withdrawItemFromOpenedChest(bot, c, Items.COBBLESTONE, want);
+                    hm.withdrawItemFromOpenedChest(bot, c, Items.OAK_PLANKS, want);
+                    hm.withdrawItemFromOpenedChest(bot, c, Items.BIRCH_PLANKS, want);
+                    hm.withdrawItemFromOpenedChest(bot, c, Items.SPRUCE_PLANKS, want);
+                    hm.withdrawItemFromOpenedChest(bot, c, Items.COBBLED_DEEPSLATE, want);
                     markProgress();
                     stepActionCooldown = 8;
                     return;
@@ -2079,14 +2099,14 @@ public final class AutonomyEngine {
         }
 
         // Build all stations, walls, door, lighting, and roof (shellOptional = false so we never declare done half-built!)
-        HomesteadManager.SiteSnapshot active = getMutableActiveSiteHelper();
-        if (active != null && HomesteadManager.tickBuildSiteStep(bot, active, moveExec, fallMit, arbiter, false)) {
-            if (HomesteadManager.consumeBuildStepProgress() || bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) {
+        HomesteadManager.SiteSnapshot active = hm.getActiveSiteInternal();
+        if (active != null && hm.tickBuildSiteStep(bot, active, moveExec, fallMit, arbiter, false)) {
+            if (hm.consumeBuildStepProgress() || bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) {
                 markProgress();
             }
             return;
         }
-        if (HomesteadManager.countMissingEnclosureBlocks(level) > 0) {
+        if (hm.countMissingEnclosureBlocks(level) > 0) {
             // Still missing shell blocks (e.g. ran out right on the roof) -> loop back into gathering on next tick!
             return;
         }
@@ -2096,7 +2116,8 @@ public final class AutonomyEngine {
     private void tickStoreSurplusL3(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        BlockPos cp = HomesteadManager.getOwnedChestPos();
+        HomesteadManager hm = homesteadOf(bot);
+        BlockPos cp = hm.getOwnedChestPos();
         if (cp == null) {
             abortCurrentProject(bot, "no_owned_chest", false);
             return;
@@ -2105,9 +2126,9 @@ public final class AutonomyEngine {
             moveExec.tickNavigate(bot, cp, 2.0, false, false, false, 0.90, true, fallMit, arbiter);
             return;
         }
-        Container c = HomesteadManager.openAndAuditOwnedChest(bot);
+        Container c = hm.openAndAuditOwnedChest(bot);
         if (c != null) {
-            HomesteadManager.depositSurplusIntoOpenedChest(bot, c);
+            hm.depositSurplusIntoOpenedChest(bot, c);
             completeCurrentProject(bot, 0.40);
         } else {
             abortCurrentProject(bot, "chest_inaccessible", true);
@@ -2117,7 +2138,8 @@ public final class AutonomyEngine {
     private void tickSleepAtHomestead(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        BlockPos bedHead = HomesteadManager.getOwnedBedHeadPos();
+        HomesteadManager hm = homesteadOf(bot);
+        BlockPos bedHead = hm.getOwnedBedHeadPos();
         if (bedHead == null || !(level.getBlockState(bedHead).getBlock() instanceof BedBlock)) {
             abortCurrentProject(bot, "bed_missing", false);
             return;
@@ -2144,7 +2166,7 @@ public final class AutonomyEngine {
         }
 
         // Close cabin door for safety before sleeping!
-        BlockPos doorPos = HomesteadManager.hasHomestead() ? findNearbyDoor(level, bedHead, 4) : null;
+        BlockPos doorPos = hm.hasHomestead() ? findNearbyDoor(level, bedHead, 4) : null;
         if (doorPos != null) {
             BlockState ds = level.getBlockState(doorPos);
             if (ds.getBlock() instanceof DoorBlock db && db.isOpen(ds)) {
@@ -2185,7 +2207,7 @@ public final class AutonomyEngine {
         }
 
         JsonObject payload = new JsonObject();
-        payload.addProperty("homestead", HomesteadManager.describeStatus());
+        payload.addProperty("homestead", homesteadOf(bot).describeStatus());
         payload.addProperty("hasNearbyPlayer", !nearPlayers.isEmpty());
         if (!nearPlayers.isEmpty()) {
             payload.addProperty("nearbyPlayerName", nearPlayers.get(0).getGameProfile().getName());
@@ -2251,32 +2273,19 @@ public final class AutonomyEngine {
         projectCooldownUntilMs.entrySet().removeIf(e -> e.getValue() <= now);
     }
 
-    @Nullable
-    private static HomesteadManager.SiteSnapshot getMutableActiveSiteHelper() {
-        return HomesteadManager.hasHomestead() ? HomesteadManagerAccess.activeSite() : null;
-    }
-
-    static final class HomesteadManagerAccess {
-        @Nullable
-        static HomesteadManager.SiteSnapshot activeSite() {
-            // Package-private bridge via HomesteadManager
-            return HomesteadManager.getActiveSiteInternal();
-        }
-    }
-
     private static int countSmeltableIronCarried(Inventory inv) {
         return TechTreePlanner.countCarried(inv, Items.RAW_IRON)
             + TechTreePlanner.countCarried(inv, Items.IRON_ORE)
             + TechTreePlanner.countCarried(inv, Items.DEEPSLATE_IRON_ORE);
     }
 
-    private static int totalKnownIronEquivalent(Inventory inv) {
+    private static int totalKnownIronEquivalent(HomesteadManager hm, Inventory inv) {
         return TechTreePlanner.countCarried(inv, Items.IRON_INGOT)
             + countSmeltableIronCarried(inv)
-            + HomesteadManager.getBelievedItemCount(Items.IRON_INGOT)
-            + HomesteadManager.getBelievedItemCount(Items.RAW_IRON)
-            + HomesteadManager.getBelievedItemCount(Items.IRON_ORE)
-            + HomesteadManager.getBelievedItemCount(Items.DEEPSLATE_IRON_ORE);
+            + hm.getBelievedItemCount(Items.IRON_INGOT)
+            + hm.getBelievedItemCount(Items.RAW_IRON)
+            + hm.getBelievedItemCount(Items.IRON_ORE)
+            + hm.getBelievedItemCount(Items.DEEPSLATE_IRON_ORE);
     }
 
     private static double bestToolTier(Inventory inv, Class<?> itemClass) {
@@ -2451,7 +2460,7 @@ public final class AutonomyEngine {
                         && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) continue;
                     if (knownOccupiedFurnaces.containsKey(p)) continue;
                     // Exterior-only check: skip lit furnaces belonging to others without X-raying slots!
-                    boolean isOwned = p.equals(HomesteadManager.getOwnedFurnacePos()) || EphemeralBlockTracker.isSelfPlaced(level, p);
+                    boolean isOwned = p.equals(homesteadOf(bot).getOwnedFurnacePos()) || EphemeralBlockTracker.isSelfPlaced(level, p);
                     if (!isOwned && st.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false)) continue;
                     return p.immutable();
                 }

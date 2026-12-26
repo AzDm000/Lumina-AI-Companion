@@ -191,7 +191,7 @@ public final class AgentCommands {
                         ctx.getSource().sendFailure(Component.literal("[Deepseek] 当前休眠中，无法执行搬家任务。"));
                         return 0;
                     }
-                    String res = HomesteadManager.startRelocation(bot, null, "管理员指令 /fish relocate 自动重新选址搬家");
+                    String res = bot.getController().getHomesteadManager().startRelocation(bot, null, "管理员指令 /fish relocate 自动重新选址搬家");
                     ctx.getSource().sendSuccess(() -> Component.literal("[Deepseek 搬家] 已启动四阶段自主迁址任务 (" + res + ")，将先建新基地再分趟搬空旧箱并无痕拆除旧屋。").withStyle(ChatFormatting.GREEN), false);
                     return 1;
                 })
@@ -208,13 +208,13 @@ public final class AgentCommands {
                                 IntegerArgumentType.getInteger(ctx, "y"),
                                 IntegerArgumentType.getInteger(ctx, "z")
                             );
-                            String res = HomesteadManager.startRelocation(bot, hint, "管理员指定新址附近搬家 " + hint.toShortString());
+                            String res = bot.getController().getHomesteadManager().startRelocation(bot, hint, "管理员指定新址附近搬家 " + hint.toShortString());
                             ctx.getSource().sendSuccess(() -> Component.literal("[Deepseek 搬家] 已启动向 " + hint.toShortString() + " 附近的四阶段搬家迁移 (" + res + ")。").withStyle(ChatFormatting.GREEN), false);
                             return 1;
                         })))))
             .then(Commands.literal("autonomy").executes(ctx -> {
                 AgentPlayer bot = AgentLifecycleManager.getBot();
-                ctx.getSource().sendSuccess(() -> Component.literal("[Deepseek 基地&L3账本] " + HomesteadManager.describeStatus()).withStyle(ChatFormatting.AQUA), false);
+                ctx.getSource().sendSuccess(() -> Component.literal("[Deepseek 基地&L3账本] " + HomesteadManager.forBot(bot).describeStatus()).withStyle(ChatFormatting.AQUA), false);
                 if (bot != null) {
                     var frontier = bot.getController().getAutonomyEngine().evaluateFrontier(bot.serverLevel(), bot);
                     ctx.getSource().sendSuccess(() -> Component.literal(" 当前活跃自治项目: " + bot.getController().getAutonomyEngine().describeActiveProject()).withStyle(ChatFormatting.GOLD), false);

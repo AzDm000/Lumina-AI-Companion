@@ -101,11 +101,6 @@ public final class CompanionDirector {
     @Nullable private String pendingTravelDim = null;
     private int travelCastTicks = 0;
     private long lastDimensionVisitMs = 0L;
-    private static final Set<String> ALLOWED_VISIT_DIMS = Set.of(
-        "minecraft:overworld",
-        "minecraft:mainland",
-        "minecraft:lostland"
-    );
 
     /** Updates slow-varying mood/wanderlust factor mu in [0.35, 2.1] from weather, time, vitality, and pack fullness. */
     public double updateMoodWanderlust(AgentPlayer bot) {
@@ -388,7 +383,7 @@ public final class CompanionDirector {
     public String requestDimensionTravel(AgentPlayer bot, String rawDimId, int recentCombatTicks, boolean autonomous) {
         String norm = rawDimId == null ? "" : rawDimId.trim().toLowerCase();
         if (!norm.contains(":")) norm = "minecraft:" + norm;
-        if (!ALLOWED_VISIT_DIMS.contains(norm)) {
+        if (!AgentConfig.get().visitableDimensions.contains(norm)) {
             return "denied_dimension_not_whitelisted:" + norm;
         }
         String curDim = bot.serverLevel().dimension().location().toString();
@@ -399,7 +394,7 @@ public final class CompanionDirector {
             return "denied_in_combat";
         }
         long now = System.currentTimeMillis();
-        if (autonomous && !HomeGravityField.OVERWORLD_DIM.equals(norm) && now - lastDimensionVisitMs < 15 * 60 * 1000L) {
+        if (autonomous && !HomeGravityField.primaryHomeDim().equals(norm) && now - lastDimensionVisitMs < 15 * 60 * 1000L) {
             return "travel_on_cooldown";
         }
 
@@ -439,8 +434,8 @@ public final class CompanionDirector {
         if (destLevel == null) return false;
 
         BlockPos destPos;
-        if (HomeGravityField.OVERWORLD_DIM.equals(targetDim)) {
-            List<AgentConfig.HomeNode> homes = HomeGravityField.list(HomeGravityField.OVERWORLD_DIM);
+        if (HomeGravityField.primaryHomeDim().equals(targetDim)) {
+            List<AgentConfig.HomeNode> homes = HomeGravityField.list(targetDim);
             if (!homes.isEmpty()) {
                 AgentConfig.HomeNode h = homes.get(0);
                 destPos = new BlockPos(h.x, h.y, h.z);

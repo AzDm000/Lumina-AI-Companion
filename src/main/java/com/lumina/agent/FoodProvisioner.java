@@ -70,6 +70,7 @@ public final class FoodProvisioner {
 
     @Nullable private BlockPos ownedFurnacePos = null;
     private long furnaceWatchUntilMs = 0L;
+    private int furnaceBelievedPendingCount = 0;
     // Local perceptual ledger of furnaces we physically opened and found occupied by another player (zero wallhack!)
     private final java.util.Map<BlockPos, Long> knownOccupiedFurnaces = new java.util.HashMap<>();
 
@@ -128,28 +129,37 @@ public final class FoodProvisioner {
     }
 
     /**
-     * Evaluates Common-Currency utility for idle food provisioning (cooking raw catch or proactive hunting).
+     * Continuous Common-Currency utility for idle food provisioning (cooking raw catch or proactive hunting),
+     * replacing discrete 0.50/0.43/0.42/0.37 step ladders with smooth UtilityCurves!
      */
     public double evaluateUtility(ServerLevel level, AgentPlayer bot, FoodReserveProfile profile) {
         long now = System.currentTimeMillis();
-        // 1. Tending an active campfire or owned furnace with food still cooking/ready to collect
+        double uBest = 0.0;
+
+        // 1. Tending an active campfire or owned furnace session
         if (hasOngoingCookingSession(level, bot, now)) {
-            return 0.43;
+            double hungerUrgency = UtilityCurves.linear(20.0 - bot.getFoodData().getFoodLevel(), 0.0, 16.0);
+            uBest = Math.max(uBest, 0.39 + 0.08 * hungerUrgency);
         }
-        // 2. Have raw meat/fish/potato in inventory and cooked reserve isn't overflowing (< 72 nutrition ~ 9 steaks)
+        // 2. Cooking raw meat/fish/potato when cooked reserve isn't overflowing
         if (profile.rawCookableCount() > 0 && profile.cookedNutritionTotal() < 72
             && canCookNearbyOrSetupCampfire(level, bot, profile)) {
-            return 0.42;
+            double reserveDeficit = UtilityCurves.linear(72.0 - profile.cookedNutritionTotal(), 0.0, 72.0);
+            double batchWeight = UtilityCurves.saturate(profile.rawCookableCount(), 4.0);
+            uBest = Math.max(uBest, 0.35 + 0.12 * reserveDeficit * batchWeight);
         }
-        // 3. Urgent hunger with zero ready cooked food
-        if (profile.cookedNutritionTotal() == 0 && (bot.getFoodData().getFoodLevel() <= 12 || bot.getHealth() < 14.0f)) {
-            return 0.50;
+        // 3. Urgent hunger/low HP with zero ready cooked food
+        if (profile.cookedNutritionTotal() == 0 && (bot.getFoodData().getFoodLevel() <= 14 || bot.getHealth() < 15.0f)) {
+            double hungerCurve = UtilityCurves.logistic(14.0 - bot.getFoodData().getFoodLevel(), 2.0, 0.45);
+            double hpCurve = UtilityCurves.linear(15.0 - bot.getHealth(), 0.0, 11.0);
+            uBest = Math.max(uBest, 0.40 + 0.14 * hungerCurve + 0.08 * hpCurve);
         }
-        // 4. Proactive idle hunting/stockpiling when total food reserve < 36 nutrition (~4.5 steaks)
-        if (profile.effectiveTotalReserveNutrition() < 36) {
-            return 0.37;
+        // 4. Proactive idle hunting/stockpiling when total food reserve < 40 nutrition (~5 steaks)
+        if (profile.effectiveTotalReserveNutrition() < 40) {
+            double gap = UtilityCurves.linear(40.0 - profile.effectiveTotalReserveNutrition(), 0.0, 40.0);
+            uBest = Math.max(uBest, 0.28 + 0.14 * gap);
         }
-        return 0.0;
+        return UtilityCurves.clamp01(uBest);
     }
 
     public boolean tickProvision(
@@ -216,13 +226,18 @@ public final class FoodProvisioner {
         if (ownedFurnacePos != null) {
             if (now > furnaceWatchUntilMs || bot.blockPosition().distSqr(ownedFurnacePos) > 24 * 24) {
                 ownedFurnacePos = null;
-            } else if (level.getBlockEntity(ownedFurnacePos) instanceof AbstractFurnaceBlockEntity fbe) {
-                if (!fbe.getItem(0).isEmpty() || !fbe.getItem(2).isEmpty()) {
-                    return true;
+                furnaceBelievedPendingCount = 0;
+            } else {
+                BlockState fState = level.getBlockState(ownedFurnacePos);
+                if (fState.getBlock() instanceof AbstractFurnaceBlock) {
+                    // Player-symmetric: rely ONLY on visually observable LIT exterior state + our local belief count (zero slot X-Ray!)
+                    boolean lit = fState.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
+                    if (lit || furnaceBelievedPendingCount > 0) {
+                        return true;
+                    }
                 }
                 ownedFurnacePos = null;
-            } else {
-                ownedFurnacePos = null;
+                furnaceBelievedPendingCount = 0;
             }
         }
         return false;
@@ -392,6 +407,7 @@ public final class FoodProvisioner {
                     raw.shrink(toMove);
                     ownedFurnacePos = pos.immutable();
                     furnaceWatchUntilMs = System.currentTimeMillis() + 55_000L;
+                    furnaceBelievedPendingCount = fbe.getItem(0).getCount() + fbe.getItem(2).getCount();
                     fbe.setChanged();
                     bot.swing(InteractionHand.MAIN_HAND, true);
                     AgentTelemetryProbe.record("PROVISION", "FURNACE_INSERT", 1_000L,
@@ -417,6 +433,9 @@ public final class FoodProvisioner {
 
         if (fbe.getItem(0).isEmpty() && fbe.getItem(2).isEmpty()) {
             ownedFurnacePos = null;
+            furnaceBelievedPendingCount = 0;
+        } else {
+            furnaceBelievedPendingCount = fbe.getItem(0).getCount() + fbe.getItem(2).getCount();
         }
     }
 

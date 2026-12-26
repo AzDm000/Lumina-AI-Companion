@@ -25,7 +25,7 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
         AgentConfig.load();
         SensitiveAuditManager.load();
         EphemeralBlockTracker.load();
-        HomesteadManager.load();
+        HomesteadManager.forAgentName(AgentConfig.get().botName);
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
             AgentCommands.register(dispatcher)
@@ -37,7 +37,7 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
             server.execute(() -> {
                 for (ServerLevel lvl : server.getAllLevels()) {
                     String dimId = lvl.dimension().location().toString();
-                    if ("minecraft:mainland".equals(dimId) || "minecraft:lostland".equals(dimId)) {
+                    if (AgentConfig.get().keepInventoryCustomDimensions.contains(dimId)) {
                         lvl.getGameRules().getRule(GameRules.RULE_KEEPINVENTORY).set(true, server);
                         boolean verified = lvl.getGameRules().getBoolean(GameRules.RULE_KEEPINVENTORY);
                         LOGGER.info("[LuminaAgent] Enabled keepInventory=true on custom dimension {} (verified={})", dimId, verified);

@@ -29,6 +29,10 @@ public final class AgentConfig {
     private static AgentConfig INSTANCE = new AgentConfig();
 
     public String botName = "Deepseek";
+    public List<String> botAliases = new ArrayList<>(List.of("肥鱼", "小鱼", "大肥鱼"));
+    public String primaryHomeDimension = "minecraft:overworld";
+    public List<String> visitableDimensions = new ArrayList<>(List.of("minecraft:overworld", "minecraft:mainland", "minecraft:lostland"));
+    public List<String> keepInventoryCustomDimensions = new ArrayList<>(List.of("minecraft:mainland", "minecraft:lostland"));
     public String modelKey = "DaFeiYu_Winter/DaFeiYu_Winter";
     public String easyAuthPassword = "Deepseek";
     public boolean autoSleepWhenEmpty = true;
@@ -87,6 +91,18 @@ public final class AgentConfig {
                     if (INSTANCE.extraAdminUuids == null) {
                         INSTANCE.extraAdminUuids = new ArrayList<>();
                     }
+                    if (INSTANCE.botAliases == null) {
+                        INSTANCE.botAliases = new ArrayList<>(List.of("肥鱼", "小鱼", "大肥鱼"));
+                    }
+                    if (INSTANCE.primaryHomeDimension == null || INSTANCE.primaryHomeDimension.isBlank()) {
+                        INSTANCE.primaryHomeDimension = "minecraft:overworld";
+                    }
+                    if (INSTANCE.visitableDimensions == null || INSTANCE.visitableDimensions.isEmpty()) {
+                        INSTANCE.visitableDimensions = new ArrayList<>(List.of("minecraft:overworld", "minecraft:mainland", "minecraft:lostland"));
+                    }
+                    if (INSTANCE.keepInventoryCustomDimensions == null) {
+                        INSTANCE.keepInventoryCustomDimensions = new ArrayList<>(List.of("minecraft:mainland", "minecraft:lostland"));
+                    }
                     if (INSTANCE.dimensionHomes == null) {
                         INSTANCE.dimensionHomes = new LinkedHashMap<>();
                     }
@@ -101,6 +117,18 @@ public final class AgentConfig {
         } catch (Exception e) {
             LOGGER.error("[LuminaAgent] Failed to load config.json, using defaults", e);
         }
+    }
+
+    public boolean isBotMentioned(String message) {
+        if (message == null || message.isBlank()) return false;
+        String lower = message.toLowerCase();
+        if (botName != null && !botName.isBlank() && lower.contains(botName.toLowerCase())) return true;
+        if (botAliases != null) {
+            for (String alias : botAliases) {
+                if (alias != null && !alias.isBlank() && lower.contains(alias.toLowerCase())) return true;
+            }
+        }
+        return false;
     }
 
     public static void save() {

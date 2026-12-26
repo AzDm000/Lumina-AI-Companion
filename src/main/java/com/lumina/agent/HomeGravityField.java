@@ -22,6 +22,11 @@ public final class HomeGravityField {
     private HomeGravityField() {}
 
     public static final String OVERWORLD_DIM = "minecraft:overworld";
+
+    public static String primaryHomeDim() {
+        String cfg = AgentConfig.get().primaryHomeDimension;
+        return (cfg != null && !cfg.isBlank()) ? cfg : OVERWORLD_DIM;
+    }
     public static final double TAU = 48.0;
     public static final double EXTENT_NORMALIZATION = 40.0;
     public static final double BETA = 1.8;
@@ -50,9 +55,9 @@ public final class HomeGravityField {
     }
 
     public static List<AgentConfig.HomeNode> list(String dimKey) {
-        // Only Overworld holds true persistent homes
-        List<AgentConfig.HomeNode> nodes = dimensionMap().get(OVERWORLD_DIM);
-        if (!OVERWORLD_DIM.equals(dimKey) || nodes == null || nodes.isEmpty()) return List.of();
+        String homeDim = primaryHomeDim();
+        List<AgentConfig.HomeNode> nodes = dimensionMap().get(homeDim);
+        if (!homeDim.equals(dimKey) || nodes == null || nodes.isEmpty()) return List.of();
         List<AgentConfig.HomeNode> out = new ArrayList<>();
         for (AgentConfig.HomeNode node : nodes) {
             if (node != null && node.name != null && !node.name.isBlank()) out.add(node);
@@ -62,9 +67,9 @@ public final class HomeGravityField {
 
     public static void upsert(String dimKey, String name, BlockPos pos, double radius, double weight) {
         if (name == null || name.isBlank() || pos == null) return;
-        if (dimKey != null && !OVERWORLD_DIM.equals(dimKey)) return;
-        // Enforce Overworld-only home sovereignty
-        List<AgentConfig.HomeNode> nodes = dimensionMap().computeIfAbsent(OVERWORLD_DIM, ignored -> new ArrayList<>());
+        String homeDim = primaryHomeDim();
+        if (dimKey != null && !homeDim.equals(dimKey)) return;
+        List<AgentConfig.HomeNode> nodes = dimensionMap().computeIfAbsent(homeDim, ignored -> new ArrayList<>());
         AgentConfig.HomeNode target = null;
         for (AgentConfig.HomeNode node : nodes) {
             if (node != null && node.name != null && node.name.equalsIgnoreCase(name)) {
@@ -88,7 +93,7 @@ public final class HomeGravityField {
 
     public static boolean remove(String dimKey, String name) {
         if (name == null) return false;
-        List<AgentConfig.HomeNode> nodes = dimensionMap().get(OVERWORLD_DIM);
+        List<AgentConfig.HomeNode> nodes = dimensionMap().get(primaryHomeDim());
         if (nodes == null) return false;
         boolean removed = nodes.removeIf(node -> node != null && node.name != null && node.name.equalsIgnoreCase(name));
         if (removed) AgentConfig.save();
@@ -96,7 +101,7 @@ public final class HomeGravityField {
     }
 
     public static int clear(String dimKey) {
-        List<AgentConfig.HomeNode> nodes = dimensionMap().get(OVERWORLD_DIM);
+        List<AgentConfig.HomeNode> nodes = dimensionMap().get(primaryHomeDim());
         if (nodes == null) return 0;
         int count = nodes.size();
         nodes.clear();
@@ -107,7 +112,7 @@ public final class HomeGravityField {
     @Nullable
     public static AgentConfig.HomeNode find(String dimKey, String name) {
         if (name == null) return null;
-        List<AgentConfig.HomeNode> nodes = dimensionMap().get(OVERWORLD_DIM);
+        List<AgentConfig.HomeNode> nodes = dimensionMap().get(primaryHomeDim());
         if (nodes == null) return null;
         for (AgentConfig.HomeNode node : nodes) {
             if (node != null && node.name != null && node.name.equalsIgnoreCase(name)) return node;
@@ -127,14 +132,15 @@ public final class HomeGravityField {
         double mu = Math.max(0.35, Math.min(2.2, moodWanderlust));
         double timeMultiplier = TIME_MIN + (TIME_MAX - TIME_MIN) * clamp01(awayTicks / (double) AWAY_FULL_TICKS);
 
-        // Visiting any non-Overworld dimension: never in comfort zone, accumulates homesickness to return!
-        if (!OVERWORLD_DIM.equals(dimKey)) {
-            List<AgentConfig.HomeNode> owHomes = list(OVERWORLD_DIM);
+        // Visiting any non-primary-home dimension: never in comfort zone, accumulates homesickness to return!
+        String homeDim = primaryHomeDim();
+        if (!homeDim.equals(dimKey)) {
+            List<AgentConfig.HomeNode> owHomes = list(homeDim);
             String homeName = !owHomes.isEmpty() ? owHomes.get(0).name : SESSION_FALLBACK_NAME;
             return new GravitySample(false, true, 999.0, 0.0, 0.0, 0.0, timeMultiplier, mu, homeName);
         }
 
-        List<AgentConfig.HomeNode> active = new ArrayList<>(list(OVERWORLD_DIM));
+        List<AgentConfig.HomeNode> active = new ArrayList<>(list(homeDim));
         if (active.isEmpty()) {
             if (overworldFallbackAnchor == null) {
                 return new GravitySample(false, false, 0.0, 0.0, 0.0, 0.0, timeMultiplier, mu, null);

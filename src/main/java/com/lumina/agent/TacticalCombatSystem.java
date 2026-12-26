@@ -264,13 +264,13 @@ public final class TacticalCombatSystem {
         double oppShieldRate = targetBelief != null ? targetBelief.habits.shieldRate : 0.0;
         double oppStrafeLeft = targetBelief != null ? targetBelief.habits.strafeLeftBias : 0.5;
         if (--strafeFlipCooldown <= 0) {
-            if (oppShieldRate > 0.35 && bot.getRandom().nextDouble() < 0.72) {
+            if (oppShieldRate > 0.35) {
                 strafeDir = oppStrafeLeft >= 0.5 ? -1 : 1;
             } else {
-                strafeDir = bot.getRandom().nextBoolean() ? 1 : -1;
+                strafeDir = -strafeDir;
             }
             boolean erratic = perceivedRanged || oppRangedRate > 0.4;
-            strafeFlipCooldown = erratic ? (9 + bot.getRandom().nextInt(12)) : (18 + bot.getRandom().nextInt(24));
+            strafeFlipCooldown = erratic ? 14 : 28;
         }
 
         double coverWeight = preferCoverPeek ? 0.95 : 0.0;

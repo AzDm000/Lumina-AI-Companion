@@ -65,6 +65,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -169,25 +170,52 @@ public final class HomesteadManager {
         public Map<String, Integer> oldBelievedStock = new LinkedHashMap<>();
     }
 
-    private static PersistentData DATA = new PersistentData();
-    private static long lastIntegrityWarnMs = 0L;
-    private static int actionCooldownTicks = 0;
-    private static boolean lastBuildStepMadeRealProgress = false;
-    private static volatile int cachedMissingEnclosure = 0;
+    private static final Map<String, HomesteadManager> INSTANCES = new ConcurrentHashMap<>();
 
-    public static synchronized boolean consumeBuildStepProgress() {
+    private final String agentId;
+    private PersistentData DATA = new PersistentData();
+    private long lastIntegrityWarnMs = 0L;
+    private long lastInsecurityAlertMs = 0L;
+    private int actionCooldownTicks = 0;
+    private boolean lastBuildStepMadeRealProgress = false;
+    private volatile int cachedMissingEnclosure = 0;
+
+    public HomesteadManager(String agentId) {
+        this.agentId = (agentId == null || agentId.isBlank()) ? AgentConfig.get().botName : agentId;
+    }
+
+    public static HomesteadManager forAgentName(@Nullable String agentName) {
+        String key = (agentName == null || agentName.isBlank()) ? AgentConfig.get().botName : agentName;
+        return INSTANCES.computeIfAbsent(key.toLowerCase(), k -> {
+            HomesteadManager hm = new HomesteadManager(key);
+            hm.load();
+            return hm;
+        });
+    }
+
+    public static HomesteadManager forBot(@Nullable AgentPlayer bot) {
+        if (bot != null && bot.getController() != null) {
+            return bot.getController().getHomesteadManager();
+        }
+        return forAgentName(AgentConfig.get().botName);
+    }
+
+    public synchronized boolean consumeBuildStepProgress() {
         boolean v = lastBuildStepMadeRealProgress;
         lastBuildStepMadeRealProgress = false;
         return v;
     }
 
-    private HomesteadManager() {}
-
-    private static Path storeFile() {
-        return AgentConfig.configDir().resolve("homestead.json");
+    private Path storeFile() {
+        String defaultName = AgentConfig.get().botName;
+        if (defaultName != null && agentId.equalsIgnoreCase(defaultName)) {
+            return AgentConfig.configDir().resolve("homestead.json");
+        }
+        String safe = agentId.toLowerCase().replaceAll("[^a-z0-9_-]", "_");
+        return AgentConfig.configDir().resolve("homestead_" + safe + ".json");
     }
 
-    public static synchronized void load() {
+    public synchronized void load() {
         Path f = storeFile();
         if (!Files.exists(f)) {
             DATA = new PersistentData();
@@ -201,24 +229,25 @@ public final class HomesteadManager {
             if (DATA.believedChestStock == null) DATA.believedChestStock = new LinkedHashMap<>();
             if (DATA.witnessedVisitorsSinceAudit == null) DATA.witnessedVisitorsSinceAudit = new LinkedHashMap<>();
         } catch (Exception e) {
-            LOGGER.warn("[LuminaAgent] Failed loading homestead.json: {}", e.toString());
+            LOGGER.warn("[LuminaAgent] Failed loading {}: {}", f.getFileName(), e.toString());
             DATA = new PersistentData();
         }
     }
 
-    public static synchronized void saveAsync() {
+    public synchronized void saveAsync() {
         final String serialized = GSON.toJson(DATA);
+        final Path targetFile = storeFile();
         SAVE_EXEC.execute(() -> {
             try {
                 Files.createDirectories(AgentConfig.configDir());
-                Files.writeString(storeFile(), serialized, StandardCharsets.UTF_8);
+                Files.writeString(targetFile, serialized, StandardCharsets.UTF_8);
             } catch (Exception e) {
-                LOGGER.warn("[LuminaAgent] Failed saving homestead.json: {}", e.toString());
+                LOGGER.warn("[LuminaAgent] Failed saving {}: {}", targetFile.getFileName(), e.toString());
             }
         });
     }
 
-    public static synchronized void tickDecay() {
+    public synchronized void tickDecay() {
         if (actionCooldownTicks > 0) actionCooldownTicks--;
         long now = System.currentTimeMillis();
         long dt = now - DATA.lastSecurityDecayMs;
@@ -238,52 +267,52 @@ public final class HomesteadManager {
     // Public Queries for L3 Subjective Ledger & Capability Frontier
     // =========================================================================
 
-    public static synchronized boolean hasHomestead() {
+    public synchronized boolean hasHomestead() {
         return DATA.activeSite != null && DATA.activeSite.established;
     }
 
     @Nullable
-    static synchronized SiteSnapshot getActiveSiteInternal() {
+    synchronized SiteSnapshot getActiveSiteInternal() {
         return hasHomestead() ? DATA.activeSite : null;
     }
 
     @Nullable
-    public static synchronized BlockPos getHomesteadAnchor() {
+    public synchronized BlockPos getHomesteadAnchor() {
         return hasHomestead() ? DATA.activeSite.anchorPos() : null;
     }
 
     @Nullable
-    public static synchronized BlockPos getOwnedChestPos() {
+    public synchronized BlockPos getOwnedChestPos() {
         return (hasHomestead() && DATA.activeSite.chestPos != null) ? DATA.activeSite.chestPos.toPos() : null;
     }
 
     @Nullable
-    public static synchronized BlockPos getOwnedCraftingTablePos() {
+    public synchronized BlockPos getOwnedCraftingTablePos() {
         return (hasHomestead() && DATA.activeSite.craftingTablePos != null) ? DATA.activeSite.craftingTablePos.toPos() : null;
     }
 
     @Nullable
-    public static synchronized BlockPos getOwnedFurnacePos() {
+    public synchronized BlockPos getOwnedFurnacePos() {
         return (hasHomestead() && DATA.activeSite.furnacePos != null) ? DATA.activeSite.furnacePos.toPos() : null;
     }
 
     @Nullable
-    public static synchronized BlockPos getOwnedBedHeadPos() {
+    public synchronized BlockPos getOwnedBedHeadPos() {
         return (hasHomestead() && DATA.activeSite.bedHeadPos != null) ? DATA.activeSite.bedHeadPos.toPos() : null;
     }
 
     @Nullable
-    public static synchronized BlockPos getOwnedCampfirePos() {
+    public synchronized BlockPos getOwnedCampfirePos() {
         return (hasHomestead() && DATA.activeSite.campfirePos != null) ? DATA.activeSite.campfirePos.toPos() : null;
     }
 
     @Nullable
-    public static synchronized BlockPos getOwnedDoorPos() {
+    public synchronized BlockPos getOwnedDoorPos() {
         return (hasHomestead() && DATA.activeSite.doorPos != null) ? DATA.activeSite.doorPos.toPos() : null;
     }
 
     /** Counts missing perimeter wall (dy=0..2), roof (dy=3), and floor (dy=-1) blocks of the active homestead. */
-    public static synchronized int countMissingEnclosureBlocks(ServerLevel level) {
+    public synchronized int countMissingEnclosureBlocks(ServerLevel level) {
         if (!hasHomestead()) return 0;
         SiteSnapshot site = DATA.activeSite;
         if (!site.dimension.equals(level.dimension().location().toString())) return 0;
@@ -322,7 +351,7 @@ public final class HomesteadManager {
         return missing;
     }
 
-    public static synchronized boolean isOwnedContainerPos(BlockPos pos) {
+    public synchronized boolean isOwnedContainerPos(BlockPos pos) {
         if (pos == null) return false;
         if (DATA.activeSite != null && DATA.activeSite.chestPos != null && DATA.activeSite.chestPos.toPos().equals(pos)) {
             return true;
@@ -331,7 +360,7 @@ public final class HomesteadManager {
             && DATA.oldSiteToMigrate.chestPos.toPos().equals(pos);
     }
 
-    public static synchronized boolean isOwnedBlockPos(BlockPos pos) {
+    public synchronized boolean isOwnedBlockPos(BlockPos pos) {
         if (pos == null || !hasHomestead()) return false;
         for (PlacedBlockRecord r : DATA.activeSite.placedBlocks) {
             if (r.x == pos.getX() && r.y == pos.getY() && r.z == pos.getZ()) return true;
@@ -339,32 +368,32 @@ public final class HomesteadManager {
         return false;
     }
 
-    public static synchronized Map<String, Integer> getBelievedStockSnapshot() {
+    public synchronized Map<String, Integer> getBelievedStockSnapshot() {
         return new LinkedHashMap<>(DATA.believedChestStock);
     }
 
-    public static synchronized int getBelievedItemCount(Item item) {
+    public synchronized int getBelievedItemCount(Item item) {
         String id = BuiltInRegistries.ITEM.getKey(item).getPath();
         return DATA.believedChestStock.getOrDefault(id, 0);
     }
 
-    public static synchronized double getStorageTrustDeficit() {
+    public synchronized double getStorageTrustDeficit() {
         return DATA.storageTrustDeficit;
     }
 
-    public static synchronized double getSiteInsecurity() {
+    public synchronized double getSiteInsecurity() {
         return DATA.siteInsecurity;
     }
 
-    public static synchronized boolean isRelocating() {
+    public synchronized boolean isRelocating() {
         return DATA.relocatePhase != RelocatePhase.NONE;
     }
 
-    public static synchronized RelocatePhase getRelocatePhase() {
+    public synchronized RelocatePhase getRelocatePhase() {
         return DATA.relocatePhase;
     }
 
-    public static synchronized String describeStatus() {
+    public synchronized String describeStatus() {
         if (isRelocating()) {
             return String.format("搬家中(%s, 原因=%s)", DATA.relocatePhase.name(), DATA.relocateReason);
         }
@@ -391,9 +420,9 @@ public final class HomesteadManager {
      * Records a non-cheating eyewitness sighting when Deepseek personally perceives a player
      * (direct body LOS or 64m non-sneaking nametag) near her homestead.
      */
-    public static synchronized void recordWitnessedVisitorIfNearBase(ServerPlayer visitor) {
+    public synchronized void recordWitnessedVisitorIfNearBase(ServerPlayer visitor) {
         if (!hasHomestead() || visitor == null || (visitor instanceof AgentPlayer)) return;
-        if (!HomeGravityField.OVERWORLD_DIM.equals(visitor.level().dimension().location().toString())) return;
+        if (!HomeGravityField.primaryHomeDim().equals(visitor.level().dimension().location().toString())) return;
         BlockPos anchor = DATA.activeSite.anchorPos();
         if (visitor.blockPosition().distSqr(anchor) <= 22.0 * 22.0) {
             DATA.witnessedVisitorsSinceAudit.put(visitor.getGameProfile().getName(), System.currentTimeMillis());
@@ -443,7 +472,7 @@ public final class HomesteadManager {
         return invFullness * bulkWeight + 0.22 * stackFill - trustDeficit * rarityNorm * 1.15;
     }
 
-    public static boolean hasValuableSurplusWorthStoring(AgentPlayer bot) {
+    public synchronized boolean hasValuableSurplusWorthStoring(AgentPlayer bot) {
         if (!hasHomestead() || getOwnedChestPos() == null) return false;
         double fullness = CompanionDirector.computeInventoryFullnessPressure(bot);
         if (fullness < 0.55) return false;
@@ -681,10 +710,10 @@ public final class HomesteadManager {
     /**
      * Checks when Deepseek arrives near her homestead whether someone physically broke her chest or bed!
      */
-    public static synchronized void checkVisualBaseIntegrity(AgentPlayer bot) {
+    public synchronized void checkVisualBaseIntegrity(AgentPlayer bot) {
         if (!hasHomestead() || isRelocating()) return;
         ServerLevel level = bot.serverLevel();
-        if (!HomeGravityField.OVERWORLD_DIM.equals(level.dimension().location().toString())) return;
+        if (!HomeGravityField.primaryHomeDim().equals(level.dimension().location().toString())) return;
 
         SiteSnapshot site = DATA.activeSite;
         if (site.chestPos != null) {
@@ -710,13 +739,13 @@ public final class HomesteadManager {
                         AgentTelemetryProbe.record("HOMESTEAD", "CHEST_DESTROYED", 0L,
                             "pos=" + cp.toShortString() + " hadLoot=" + hadLoot + " distrust=" + String.format("%.2f", DATA.storageTrustDeficit));
                         BridgeServer.emitActionEvent(bot, "chest_theft_discovered",
-                            String.format("回到基地 (%d,%d,%d) 发现私人储物箱居然被人整个敲毁拆走了！%s（原本记得里面有：%s）。%s",
+                            String.format("基地储物箱 (%d,%d,%d) 已被破坏消失，%s（账本记录：%s）；%s",
                                 cp.getX(), cp.getY(), cp.getZ(),
-                                hadLoot ? "物资全部失踪" : "箱子没了",
-                                stolenSummary.isBlank() ? "若干杂物" : stolenSummary,
+                                hadLoot ? "原记录物资已不在" : "箱体缺失",
+                                stolenSummary.isBlank() ? "空/杂物" : stolenSummary,
                                 suspectNote));
                     }
-                    maybeTriggerInsecurityRelocation(bot);
+                    maybeEmitInsecurityAlert(bot);
                 }
             }
         }
@@ -729,6 +758,7 @@ public final class HomesteadManager {
                 site.bedFootPos = null;
                 DATA.siteInsecurity = Math.min(1.0, DATA.siteInsecurity + 0.25);
                 saveAsync();
+                maybeEmitInsecurityAlert(bot);
             }
         }
     }
@@ -738,7 +768,7 @@ public final class HomesteadManager {
      * Must ONLY be called when {@code bot.position().distanceTo(center(chestPos)) <= 3.8}.
      */
     @Nullable
-    public static synchronized Container openAndAuditOwnedChest(AgentPlayer bot) {
+    public synchronized Container openAndAuditOwnedChest(AgentPlayer bot) {
         BlockPos cp = getOwnedChestPos();
         if (cp == null) return null;
         ServerLevel level = bot.serverLevel();
@@ -787,20 +817,20 @@ public final class HomesteadManager {
                 AgentTelemetryProbe.record("HOMESTEAD", "CHEST_THEFT_SURPRISE", 0L,
                     "lossScore=" + String.format("%.1f", lossScore) + " missing=" + missingList + " distrust=" + String.format("%.2f", DATA.storageTrustDeficit));
                 BridgeServer.emitActionEvent(bot, "chest_theft_discovered",
-                    String.format("打开基地箱子对账发现东西失窃了！少了：%s。%s（受此惊吓，你决定暂时把贵重细软揣在随身背包里不再放箱子）",
-                        String.join(", ", missingList), suspectClause));
+                    String.format("基地储物箱对账发现物资减少：%s；%s；信任赤字=%.2f，基地不安全度=%.2f",
+                        String.join(", ", missingList), suspectClause, DATA.storageTrustDeficit, DATA.siteInsecurity));
 
                 // Emergent behavioral shift: immediately rescue remaining high-rarity items from the compromised chest onto own body!
                 rescueValuablesFromCompromisedChest(bot, container);
                 actual = snapshotContainerCounts(container);
-                maybeTriggerInsecurityRelocation(bot);
+                maybeEmitInsecurityAlert(bot);
             } else if (gainScore >= 5.0) {
                 DATA.storageTrustDeficit = Math.max(0.0, DATA.storageTrustDeficit - 0.15);
                 String visitorClause = buildWitnessedVisitorFriendlyClause();
                 AgentTelemetryProbe.record("HOMESTEAD", "CHEST_GIFT_SURPRISE", 0L,
                     "gainScore=" + String.format("%.1f", gainScore) + " gifted=" + giftedList);
                 BridgeServer.emitActionEvent(bot, "chest_gift_discovered",
-                    String.format("打开基地箱子意外发现里面多出了礼物：%s！%s",
+                    String.format("基地储物箱对账发现新增物品：%s；%s",
                         String.join(", ", giftedList), visitorClause));
             }
         }
@@ -813,7 +843,7 @@ public final class HomesteadManager {
         return container;
     }
 
-    public static synchronized void syncOpenedChestLedger(Container container) {
+    public synchronized void syncOpenedChestLedger(Container container) {
         DATA.believedChestStock = snapshotContainerCounts(container);
         DATA.lastChestAuditMs = System.currentTimeMillis();
         saveAsync();
@@ -837,7 +867,7 @@ public final class HomesteadManager {
         container.setChanged();
     }
 
-    public static synchronized int depositSurplusIntoOpenedChest(AgentPlayer bot, Container container) {
+    public synchronized int depositSurplusIntoOpenedChest(AgentPlayer bot, Container container) {
         Inventory inv = bot.getInventory();
         Set<Integer> keepSlots = computeEssentialCarrySlots(bot);
         double fullness = CompanionDirector.computeInventoryFullnessPressure(bot);
@@ -866,7 +896,7 @@ public final class HomesteadManager {
         return movedStacks;
     }
 
-    public static synchronized int withdrawItemFromOpenedChest(AgentPlayer bot, Container container, Item target, int countNeeded) {
+    public synchronized int withdrawItemFromOpenedChest(AgentPlayer bot, Container container, Item target, int countNeeded) {
         int remaining = countNeeded;
         Inventory inv = bot.getInventory();
         for (int s = 0; s < container.getContainerSize() && remaining > 0; s++) {
@@ -935,25 +965,37 @@ public final class HomesteadManager {
         return String.join(", ", out);
     }
 
-    private static String buildWitnessedSuspectClause() {
+    private String buildWitnessedSuspectClause() {
         if (DATA.witnessedVisitorsSinceAudit.isEmpty()) {
-            return "期间未亲眼目击到谁靠近过基地（严禁瞎猜玩家名字，只能在公屏惊呼追问是谁偷的）";
+            return "期间未在视野内目击玩家靠近基地";
         }
         String names = String.join("、", DATA.witnessedVisitorsSinceAudit.keySet());
-        return "你清楚记得上次关箱后亲眼看到过 " + names + " 在你基地附近晃悠，高度怀疑是目击对象干的！";
+        return "上次开箱后视野内曾目击玩家靠近基地: " + names;
     }
 
-    private static String buildWitnessedVisitorFriendlyClause() {
+    private String buildWitnessedVisitorFriendlyClause() {
         if (DATA.witnessedVisitorsSinceAudit.isEmpty()) {
-            return "不知道是哪位好心人悄悄留下的惊喜";
+            return "期间未在视野内目击玩家靠近基地";
         }
-        return "上次关箱后看到过 " + String.join("、", DATA.witnessedVisitorsSinceAudit.keySet()) + " 来过基地附近，多半是对方偷偷送的";
+        return "上次开箱后视野内曾目击玩家靠近基地: " + String.join("、", DATA.witnessedVisitorsSinceAudit.keySet());
     }
 
-    private static void maybeTriggerInsecurityRelocation(AgentPlayer bot) {
-        if (DATA.siteInsecurity >= 0.72 && !isRelocating() && hasHomestead()) {
-            startRelocation(bot, null, "基地连续失窃不安全，自主迁址避贼");
-        }
+    /**
+     * System 1 / System 2 boundary: NEVER unilaterally starts homestead relocation inside System 1!
+     * Emits an objective insecurity alert to System 2 (LuminaBrain) with 5-min cooldown so the LLM
+     * decides autonomously whether to call relocate_homestead.
+     */
+    private void maybeEmitInsecurityAlert(AgentPlayer bot) {
+        if (DATA.siteInsecurity < 0.72 || isRelocating() || !hasHomestead()) return;
+        long now = System.currentTimeMillis();
+        if (now - lastInsecurityAlertMs < 300_000L) return;
+        lastInsecurityAlertMs = now;
+        BlockPos anchor = DATA.activeSite.anchorPos();
+        AgentTelemetryProbe.record("HOMESTEAD", "INSECURITY_ALERT", 0L,
+            String.format("insecurity=%.2f distrust=%.2f anchor=%s", DATA.siteInsecurity, DATA.storageTrustDeficit, anchor.toShortString()));
+        BridgeServer.emitActionEvent(bot, "homestead_insecurity_alert",
+            String.format("基地 (%d,%d,%d) 连续出现储物箱/设施受损或物资减少（不安全度=%.2f，信任赤字=%.2f），可按需决定是否迁址（relocate_homestead）",
+                anchor.getX(), anchor.getY(), anchor.getZ(), DATA.siteInsecurity, DATA.storageTrustDeficit));
     }
 
     // =========================================================================
@@ -1218,7 +1260,7 @@ public final class HomesteadManager {
      * Incrementally places the next missing block of {@code site} (foundation -> functional stations -> shell/door/lighting).
      * @return true if an action (navigation/mining/placement) was submitted this tick; false if current available build steps are complete.
      */
-    public static synchronized boolean tickBuildSiteStep(
+    public synchronized boolean tickBuildSiteStep(
         AgentPlayer bot, SiteSnapshot site, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter, boolean shellOptional
     ) {
         ServerLevel level = bot.serverLevel();
@@ -1457,9 +1499,9 @@ public final class HomesteadManager {
     // 4-Phase Autonomous Relocation Pipeline (/fish relocate or Admin Order)
     // =========================================================================
 
-    public static synchronized String startRelocation(AgentPlayer bot, @Nullable BlockPos targetHint, String reason) {
-        if (!HomeGravityField.OVERWORLD_DIM.equals(bot.serverLevel().dimension().location().toString())) {
-            return "not_in_overworld";
+    public synchronized String startRelocation(AgentPlayer bot, @Nullable BlockPos targetHint, String reason) {
+        if (!HomeGravityField.primaryHomeDim().equals(bot.serverLevel().dimension().location().toString())) {
+            return "not_in_primary_home_dim";
         }
         if (hasHomestead() && DATA.relocatePhase == RelocatePhase.NONE) {
             DATA.oldSiteToMigrate = DATA.activeSite;
@@ -1476,12 +1518,12 @@ public final class HomesteadManager {
         return "relocation_started";
     }
 
-    public static synchronized boolean tickRelocation(
+    public synchronized boolean tickRelocation(
         AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
         if (DATA.relocatePhase == RelocatePhase.NONE) return false;
         ServerLevel level = bot.serverLevel();
-        if (!HomeGravityField.OVERWORLD_DIM.equals(level.dimension().location().toString())) return false;
+        if (!HomeGravityField.primaryHomeDim().equals(level.dimension().location().toString())) return false;
 
         switch (DATA.relocatePhase) {
             case SCOUT_NEW_SITE -> {
@@ -1560,7 +1602,7 @@ public final class HomesteadManager {
         }
     }
 
-    private static boolean tickShuttleTransfer(
+    private boolean tickShuttleTransfer(
         AgentPlayer bot, ServerLevel level, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
         SiteSnapshot oldSite = DATA.oldSiteToMigrate;
@@ -1687,7 +1729,7 @@ public final class HomesteadManager {
         return true;
     }
 
-    private static boolean tickDismantleOldShell(
+    private boolean tickDismantleOldShell(
         AgentPlayer bot, ServerLevel level, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
         SiteSnapshot oldSite = DATA.oldSiteToMigrate;
@@ -1729,17 +1771,17 @@ public final class HomesteadManager {
         return true;
     }
 
-    private static void finishRelocation(AgentPlayer bot) {
+    private void finishRelocation(AgentPlayer bot) {
         BlockPos newPos = DATA.activeSite.anchorPos();
         DATA.oldSiteToMigrate = null;
         DATA.oldBelievedStock.clear();
         DATA.relocatePhase = RelocatePhase.NONE;
         DATA.siteInsecurity = 0.0;
-        HomeGravityField.upsert(HomeGravityField.OVERWORLD_DIM, "homestead", newPos, 28.0, 1.8);
+        HomeGravityField.upsert(HomeGravityField.primaryHomeDim(), "homestead", newPos, 28.0, 1.8);
         saveAsync();
         AgentTelemetryProbe.record("HOMESTEAD", "RELOCATE_COMPLETE", 0L, "newPos=" + newPos.toShortString());
         BridgeServer.emitActionEvent(bot, "homestead_relocated",
-            String.format("已完成搬家迁址！旧基地已无痕拆除，新基地与储物箱已落户在 (%d,%d,%d)。",
+            String.format("迁址完成：旧基地已拆除，新基地落户在 (%d,%d,%d)。",
                 newPos.getX(), newPos.getY(), newPos.getZ()));
     }
 
@@ -1765,7 +1807,7 @@ public final class HomesteadManager {
         site.placedBlocks.removeIf(r -> r.x == pos.getX() && r.y == pos.getY() && r.z == pos.getZ());
     }
 
-    private static void recordSitePlacement(SiteSnapshot site, BlockPos pos, Block block, String role) {
+    private void recordSitePlacement(SiteSnapshot site, BlockPos pos, Block block, String role) {
         removePlacedRecord(site, pos);
         site.placedBlocks.add(new PlacedBlockRecord(pos, BuiltInRegistries.BLOCK.getKey(block).getPath(), role));
         saveAsync();
@@ -1817,7 +1859,7 @@ public final class HomesteadManager {
         return dirtOrRock >= 0 ? dirtOrRock : findShellBlockSlot(inv);
     }
 
-    private static boolean placeSiteBlock(
+    private boolean placeSiteBlock(
         AgentPlayer bot, SiteSnapshot site, BlockPos pos, int invSlot, String role,
         MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
@@ -1881,7 +1923,7 @@ public final class HomesteadManager {
         return true;
     }
 
-    private static boolean placeContainerAt(
+    private boolean placeContainerAt(
         AgentPlayer bot, SiteSnapshot site, BlockPos pos, int invSlot, Direction facing,
         MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
@@ -1889,35 +1931,41 @@ public final class HomesteadManager {
         ServerLevel level = bot.serverLevel();
         if (!CompatBridge.canEditClaim(bot, pos)) return false;
 
-        int hot = promoteToHotbar(bot.getInventory(), invSlot);
-        bot.getInventory().selected = hot;
-        ItemStack stack = bot.getInventory().getItem(hot);
-        if (!(stack.getItem() instanceof BlockItem bi)) return false;
+        Vec3 aimCenter = Vec3.atCenterOf(pos);
+        GazeController gaze = bot.getController().getGaze();
+        arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "homestead_container_look",
+            () -> gaze.trackPoint(bot, aimCenter, 0.95f, false));
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 62, 1, "homestead_container_place", true, () -> {
+            if (!GazeController.isLookAligned(bot, aimCenter, 32.0f)) return;
+            int hot = promoteToHotbar(bot.getInventory(), invSlot);
+            bot.getInventory().selected = hot;
+            ItemStack stack = bot.getInventory().getItem(hot);
+            if (!(stack.getItem() instanceof BlockItem bi)) return;
 
-        Block block = bi.getBlock();
-        BlockState state = block.defaultBlockState();
-        if (block instanceof ChestBlock) {
-            state = state.setValue(ChestBlock.FACING, facing).setValue(ChestBlock.TYPE, ChestType.SINGLE);
-        } else if (block instanceof BarrelBlock) {
-            state = state.setValue(BarrelBlock.FACING, facing);
-        }
-        level.setBlock(pos, state, 3);
-        if (block instanceof ChestBlock && ChestBlock.isChestBlockedAt(level, pos)) {
-            // Undo immediately if blocked by an unexpected ceiling conductor!
-            level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
-            return false;
-        }
-        stack.shrink(1);
-        bot.swing(InteractionHand.MAIN_HAND, true);
-        site.chestPos = new PosDto(pos);
-        recordSitePlacement(site, pos, block, "FUNCTIONAL");
-        actionCooldownTicks = 6;
-        lastBuildStepMadeRealProgress = true;
-        AgentTelemetryProbe.record("HOMESTEAD", "PLACE_CONTAINER", 0L, "pos=" + pos.toShortString());
+            Block block = bi.getBlock();
+            BlockState state = block.defaultBlockState();
+            if (block instanceof ChestBlock) {
+                state = state.setValue(ChestBlock.FACING, facing).setValue(ChestBlock.TYPE, ChestType.SINGLE);
+            } else if (block instanceof BarrelBlock) {
+                state = state.setValue(BarrelBlock.FACING, facing);
+            }
+            level.setBlock(pos, state, 3);
+            if (block instanceof ChestBlock && ChestBlock.isChestBlockedAt(level, pos)) {
+                level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
+                return;
+            }
+            stack.shrink(1);
+            bot.swing(InteractionHand.MAIN_HAND, true);
+            site.chestPos = new PosDto(pos);
+            recordSitePlacement(site, pos, block, "FUNCTIONAL");
+            actionCooldownTicks = 6;
+            lastBuildStepMadeRealProgress = true;
+            AgentTelemetryProbe.record("HOMESTEAD", "PLACE_CONTAINER", 0L, "pos=" + pos.toShortString());
+        });
         return true;
     }
 
-    private static boolean placeDirectionalFunctionalAt(
+    private boolean placeDirectionalFunctionalAt(
         AgentPlayer bot, SiteSnapshot site, BlockPos pos, int invSlot, Direction facing,
         MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
@@ -1925,25 +1973,32 @@ public final class HomesteadManager {
         ServerLevel level = bot.serverLevel();
         if (!CompatBridge.canEditClaim(bot, pos)) return false;
 
-        int hot = promoteToHotbar(bot.getInventory(), invSlot);
-        bot.getInventory().selected = hot;
-        ItemStack stack = bot.getInventory().getItem(hot);
-        if (!(stack.getItem() instanceof BlockItem bi)) return false;
-        Block block = bi.getBlock();
-        BlockState state = block.defaultBlockState();
-        if (state.hasProperty(AbstractFurnaceBlock.FACING)) {
-            state = state.setValue(AbstractFurnaceBlock.FACING, facing);
-        }
-        level.setBlock(pos, state, 3);
-        stack.shrink(1);
-        bot.swing(InteractionHand.MAIN_HAND, true);
-        recordSitePlacement(site, pos, block, "FUNCTIONAL");
-        actionCooldownTicks = 6;
-        lastBuildStepMadeRealProgress = true;
+        Vec3 aimCenter = Vec3.atCenterOf(pos);
+        GazeController gaze = bot.getController().getGaze();
+        arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "homestead_station_look",
+            () -> gaze.trackPoint(bot, aimCenter, 0.95f, false));
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 62, 1, "homestead_station_place", true, () -> {
+            if (!GazeController.isLookAligned(bot, aimCenter, 32.0f)) return;
+            int hot = promoteToHotbar(bot.getInventory(), invSlot);
+            bot.getInventory().selected = hot;
+            ItemStack stack = bot.getInventory().getItem(hot);
+            if (!(stack.getItem() instanceof BlockItem bi)) return;
+            Block block = bi.getBlock();
+            BlockState state = block.defaultBlockState();
+            if (state.hasProperty(AbstractFurnaceBlock.FACING)) {
+                state = state.setValue(AbstractFurnaceBlock.FACING, facing);
+            }
+            level.setBlock(pos, state, 3);
+            stack.shrink(1);
+            bot.swing(InteractionHand.MAIN_HAND, true);
+            recordSitePlacement(site, pos, block, "FUNCTIONAL");
+            actionCooldownTicks = 6;
+            lastBuildStepMadeRealProgress = true;
+        });
         return true;
     }
 
-    private static boolean placeBedAt(
+    private boolean placeBedAt(
         AgentPlayer bot, SiteSnapshot site, BlockPos footPos, BlockPos headPos, Direction facing, int invSlot,
         MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
@@ -1951,46 +2006,51 @@ public final class HomesteadManager {
         ServerLevel level = bot.serverLevel();
         if (!CompatBridge.canEditClaim(bot, footPos) || !CompatBridge.canEditClaim(bot, headPos)) return false;
 
-        int hot = promoteToHotbar(bot.getInventory(), invSlot);
-        bot.getInventory().selected = hot;
-        ItemStack stack = bot.getInventory().getItem(hot);
-        if (!(stack.getItem() instanceof BedItem bi)) return false;
+        Vec3 aimCenter = Vec3.atCenterOf(footPos);
+        GazeController gaze = bot.getController().getGaze();
+        arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "homestead_bed_look",
+            () -> gaze.trackPoint(bot, aimCenter, 0.95f, false));
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 62, 1, "homestead_bed_place", true, () -> {
+            if (!GazeController.isLookAligned(bot, aimCenter, 32.0f)) return;
+            int hot = promoteToHotbar(bot.getInventory(), invSlot);
+            bot.getInventory().selected = hot;
+            ItemStack stack = bot.getInventory().getItem(hot);
+            if (!(stack.getItem() instanceof BedItem bi)) return;
 
-        Block bedBlock = bi.getBlock();
-        BlockState footState = bedBlock.defaultBlockState()
-            .setValue(BedBlock.FACING, facing)
-            .setValue(BedBlock.PART, BedPart.FOOT);
-        BlockState headState = bedBlock.defaultBlockState()
-            .setValue(BedBlock.FACING, facing)
-            .setValue(BedBlock.PART, BedPart.HEAD);
+            Block bedBlock = bi.getBlock();
+            BlockState footState = bedBlock.defaultBlockState()
+                .setValue(BedBlock.FACING, facing)
+                .setValue(BedBlock.PART, BedPart.FOOT);
+            BlockState headState = bedBlock.defaultBlockState()
+                .setValue(BedBlock.FACING, facing)
+                .setValue(BedBlock.PART, BedPart.HEAD);
 
-        level.setBlock(footPos, footState, 3);
-        level.setBlock(headPos, headState, 3);
+            level.setBlock(footPos, footState, 3);
+            level.setBlock(headPos, headState, 3);
 
-        // Verify vanilla respawn dismount legality!
-        if (BedBlock.findStandUpPosition(EntityType.PLAYER, level, headPos, facing, 0.0f).isEmpty()) {
-            level.setBlock(headPos, Blocks.AIR.defaultBlockState(), 3);
-            level.setBlock(footPos, Blocks.AIR.defaultBlockState(), 3);
-            return false;
-        }
+            if (BedBlock.findStandUpPosition(EntityType.PLAYER, level, headPos, facing, 0.0f).isEmpty()) {
+                level.setBlock(headPos, Blocks.AIR.defaultBlockState(), 3);
+                level.setBlock(footPos, Blocks.AIR.defaultBlockState(), 3);
+                return;
+            }
 
-        stack.shrink(1);
-        bot.swing(InteractionHand.MAIN_HAND, true);
-        site.bedFootPos = new PosDto(footPos);
-        site.bedHeadPos = new PosDto(headPos);
-        recordSitePlacement(site, footPos, bedBlock, "FUNCTIONAL");
-        recordSitePlacement(site, headPos, bedBlock, "FUNCTIONAL");
+            stack.shrink(1);
+            bot.swing(InteractionHand.MAIN_HAND, true);
+            site.bedFootPos = new PosDto(footPos);
+            site.bedHeadPos = new PosDto(headPos);
+            recordSitePlacement(site, footPos, bedBlock, "FUNCTIONAL");
+            recordSitePlacement(site, headPos, bedBlock, "FUNCTIONAL");
 
-        // Bind personal respawn point & HomeGravityField immediately!
-        bot.setRespawnPosition(level.dimension(), headPos, facing.toYRot(), false, false);
-        HomeGravityField.upsert(HomeGravityField.OVERWORLD_DIM, "homestead", site.anchorPos(), 28.0, 1.8);
-        actionCooldownTicks = 8;
-        lastBuildStepMadeRealProgress = true;
-        AgentTelemetryProbe.record("HOMESTEAD", "PLACE_BED_AND_BIND_SPAWN", 0L, "head=" + headPos.toShortString());
+            bot.setRespawnPosition(level.dimension(), headPos, facing.toYRot(), false, false);
+            HomeGravityField.upsert(HomeGravityField.primaryHomeDim(), "homestead", site.anchorPos(), 28.0, 1.8);
+            actionCooldownTicks = 8;
+            lastBuildStepMadeRealProgress = true;
+            AgentTelemetryProbe.record("HOMESTEAD", "PLACE_BED_AND_BIND_SPAWN", 0L, "head=" + headPos.toShortString());
+        });
         return true;
     }
 
-    private static boolean placeDoorAt(
+    private boolean placeDoorAt(
         AgentPlayer bot, SiteSnapshot site, BlockPos lowerPos, Direction outward, int invSlot,
         MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
@@ -1999,23 +2059,31 @@ public final class HomesteadManager {
         BlockPos upperPos = lowerPos.above();
         if (!isClearOrReplaceable(level, lowerPos) || !isClearOrReplaceable(level, upperPos)) return false;
 
-        int hot = promoteToHotbar(bot.getInventory(), invSlot);
-        bot.getInventory().selected = hot;
-        ItemStack stack = bot.getInventory().getItem(hot);
-        if (!(stack.getItem() instanceof BlockItem bi) || !(bi.getBlock() instanceof DoorBlock doorBlock)) return false;
-        BlockState lower = doorBlock.defaultBlockState()
-            .setValue(DoorBlock.FACING, outward.getOpposite())
-            .setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER)
-            .setValue(DoorBlock.OPEN, false);
-        BlockState upper = lower.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER);
-        level.setBlock(lowerPos, lower, 3);
-        level.setBlock(upperPos, upper, 3);
-        stack.shrink(1);
-        bot.swing(InteractionHand.MAIN_HAND, true);
-        site.doorPos = new PosDto(lowerPos);
-        recordSitePlacement(site, lowerPos, doorBlock, "DOOR");
-        actionCooldownTicks = 6;
-        lastBuildStepMadeRealProgress = true;
+        Vec3 aimCenter = Vec3.atCenterOf(lowerPos);
+        GazeController gaze = bot.getController().getGaze();
+        arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "homestead_door_look",
+            () -> gaze.trackPoint(bot, aimCenter, 0.95f, false));
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 62, 1, "homestead_door_place", true, () -> {
+            if (!GazeController.isLookAligned(bot, aimCenter, 32.0f)) return;
+            if (!isClearOrReplaceable(level, lowerPos) || !isClearOrReplaceable(level, upperPos)) return;
+            int hot = promoteToHotbar(bot.getInventory(), invSlot);
+            bot.getInventory().selected = hot;
+            ItemStack stack = bot.getInventory().getItem(hot);
+            if (!(stack.getItem() instanceof BlockItem bi) || !(bi.getBlock() instanceof DoorBlock doorBlock)) return;
+            BlockState lower = doorBlock.defaultBlockState()
+                .setValue(DoorBlock.FACING, outward.getOpposite())
+                .setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER)
+                .setValue(DoorBlock.OPEN, false);
+            BlockState upper = lower.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER);
+            level.setBlock(lowerPos, lower, 3);
+            level.setBlock(upperPos, upper, 3);
+            stack.shrink(1);
+            bot.swing(InteractionHand.MAIN_HAND, true);
+            site.doorPos = new PosDto(lowerPos);
+            recordSitePlacement(site, lowerPos, doorBlock, "DOOR");
+            actionCooldownTicks = 6;
+            lastBuildStepMadeRealProgress = true;
+        });
         return true;
     }
 
@@ -2030,9 +2098,9 @@ public final class HomesteadManager {
         }
     }
 
-    public static synchronized void commitActiveSite(SiteSnapshot site) {
+    public synchronized void commitActiveSite(SiteSnapshot site) {
         DATA.activeSite = site;
-        HomeGravityField.upsert(HomeGravityField.OVERWORLD_DIM, "homestead", site.anchorPos(), 28.0, 1.8);
+        HomeGravityField.upsert(HomeGravityField.primaryHomeDim(), "homestead", site.anchorPos(), 28.0, 1.8);
         saveAsync();
     }
 

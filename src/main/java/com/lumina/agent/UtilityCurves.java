@@ -30,6 +30,13 @@ public final class UtilityCurves {
         return clamp01(Math.pow(t, Math.max(0.1, exp)));
     }
 
+    /** Smooth concave Michaelis-Menten saturation curve: x / (x + halfPoint) in [0, 1]. */
+    public static double saturate(double x, double halfPoint) {
+        if (x <= 0.0 || Double.isNaN(x)) return 0.0;
+        double h = Math.max(1e-6, halfPoint);
+        return clamp01(x / (x + h));
+    }
+
     /** Gaussian/bell preference centered at ideal with half-width spread. */
     public static double bell(double x, double ideal, double spread) {
         if (spread <= 1e-6) return Math.abs(x - ideal) < 1e-6 ? 1.0 : 0.0;

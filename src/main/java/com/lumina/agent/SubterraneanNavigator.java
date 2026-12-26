@@ -226,7 +226,7 @@ public final class SubterraneanNavigator {
     // =========================================================================
 
     public static boolean isWildernessEditable(ServerLevel level, AgentPlayer bot, BlockPos pos) {
-        if (!CompatBridge.canEditClaim(bot, pos) || HomesteadManager.isOwnedBlockPos(pos)) return false;
+        if (!CompatBridge.canEditClaim(bot, pos) || bot.getController().getHomesteadManager().isOwnedBlockPos(pos)) return false;
         if (EphemeralBlockTracker.isSelfPlaced(level, pos)) return true;
         BlockState st = level.getBlockState(pos);
         if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, pos, st)) return false;
@@ -235,7 +235,7 @@ public final class SubterraneanNavigator {
     }
 
     public static boolean isSuburbanReversibleEscapeAllowed(ServerLevel level, AgentPlayer bot, BlockPos pos) {
-        if (!CompatBridge.canEditClaim(bot, pos) || HomesteadManager.isOwnedBlockPos(pos)) return false;
+        if (!CompatBridge.canEditClaim(bot, pos) || bot.getController().getHomesteadManager().isOwnedBlockPos(pos)) return false;
         double phi = bot.getController().getWorldView().sampleAnthropicPotential(level, pos);
         return phi < 0.42;
     }

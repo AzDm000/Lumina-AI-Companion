@@ -51,6 +51,12 @@ public final class TacticalBlackboard {
     public static final double COMPANION_TETHER_RANGE = 112.0;
     private static final long CUE_KEEPALIVE_MS = 600L;
 
+    @Nullable private HomesteadManager homesteadManager = null;
+
+    public void bindHomestead(@Nullable HomesteadManager hm) {
+        this.homesteadManager = hm;
+    }
+
     public static final class OpponentProfile {
         public double shieldRate = 0.0;
         public double rangedRate = 0.0;
@@ -718,7 +724,7 @@ public final class TacticalBlackboard {
                 b.visibleNow = true;
                 if (isPlayer) {
                     witnessedPlayersMs.put(b.uuid, now);
-                    HomesteadManager.recordWitnessedVisitorIfNearBase((ServerPlayer) le);
+                    if (homesteadManager != null) homesteadManager.recordWitnessedVisitorIfNearBase((ServerPlayer) le);
                 }
 
                 boolean faintParticleOnly = le.hasEffect(MobEffects.INVISIBILITY) && visionTier == 1;
@@ -841,7 +847,7 @@ public final class TacticalBlackboard {
                     // Vanilla translucent nametag through terrain/walls: reveals coarse direction/presence, NOT exact velocity or attack line!
                     b.nametagSeenNow = true;
                     witnessedPlayersMs.put(b.uuid, now);
-                    HomesteadManager.recordWitnessedVisitorIfNearBase((ServerPlayer) le);
+                    if (homesteadManager != null) homesteadManager.recordWitnessedVisitorIfNearBase((ServerPlayer) le);
                     b.lastKnownPos = le.position();
                     b.laggedPos = b.laggedPos.scale(0.80).add(le.position().scale(0.20));
                     b.uncertaintyRadius = 2.0;

@@ -214,7 +214,9 @@ public final class GoalContractManager {
             }
             case "HP_BELOW" -> {
                 double threshold = p.value > 0 ? p.value : 6.0;
-                if (p.target == null || p.target.isBlank() || "self".equalsIgnoreCase(p.target) || "deepseek".equalsIgnoreCase(p.target)) {
+                String botName = AgentConfig.get().botName;
+                if (p.target == null || p.target.isBlank() || "self".equalsIgnoreCase(p.target)
+                    || (botName != null && botName.equalsIgnoreCase(p.target))) {
                     yield bot.getHealth() <= threshold;
                 }
                 Entity e = findPerceivedTargetEntity(bot, p.target);

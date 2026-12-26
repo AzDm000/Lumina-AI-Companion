@@ -68,6 +68,16 @@ public final class SubjectiveWorldView {
 
     private record OverlayEntry(BlockState believedOldState, long recordedAtMs) {}
 
+    @Nullable private HomesteadManager homesteadManager = null;
+
+    public void bindHomestead(@Nullable HomesteadManager hm) {
+        this.homesteadManager = hm;
+    }
+
+    private boolean isOwnedHomesteadBlock(BlockPos pos) {
+        return homesteadManager != null && homesteadManager.isOwnedBlockPos(pos);
+    }
+
     public record SuspicionZone(BlockPos center, double radius, long expireAtMs) {}
 
     private static final long SECTOR_DECAY_TAU_MS = 15 * 60 * 1000L; // 15 min characteristic memory decay
@@ -362,7 +372,7 @@ public final class SubjectiveWorldView {
         long now = System.currentTimeMillis();
         for (BlockPos p : exposedSolids) {
             if (p.equals(brokenPos)) continue;
-            if (EphemeralBlockTracker.isSelfPlaced(level, p) || HomesteadManager.isOwnedBlockPos(p)) continue;
+            if (EphemeralBlockTracker.isSelfPlaced(level, p) || isOwnedHomesteadBlock(p)) continue;
             BlockState st = level.getBlockState(p);
             if (st.isAir()) continue;
             if (isStrictIndoorFixture(st)) {
@@ -532,7 +542,7 @@ public final class SubjectiveWorldView {
                     if (!isKnownOrOpenSky(level, sx, sy, sz)) continue;
 
                     mp.set(sx, sy, sz);
-                    if (EphemeralBlockTracker.isSelfPlaced(level, mp) || HomesteadManager.isOwnedBlockPos(mp)) continue;
+                    if (EphemeralBlockTracker.isSelfPlaced(level, mp) || isOwnedHomesteadBlock(mp)) continue;
                     BlockState st = getBelievedState(level, mp);
                     if (st.isAir()) continue;
 

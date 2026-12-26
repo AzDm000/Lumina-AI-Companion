@@ -504,14 +504,17 @@ public final class BridgeServer {
             }
             case "relocate_homestead" -> {
                 String adminTurnId = getStr(msg, "adminTurnId", "");
-                if (!consumeOrValidateAdminTurn(adminTurnId)) {
-                    sendCmdResult(session, msg, false, "DENIED: only admin can order homestead relocation");
+                HomesteadManager hm = bot.getController().getHomesteadManager();
+                boolean adminAuth = consumeOrValidateAdminTurn(adminTurnId);
+                boolean autonomousSecurityAuth = hm.hasHomestead() && hm.getSiteInsecurity() >= 0.65;
+                if (!adminAuth && !autonomousSecurityAuth) {
+                    sendCmdResult(session, msg, false, "DENIED: requires admin approval or elevated homestead siteInsecurity (>=0.65)");
                     return;
                 }
                 BlockPos hint = (msg.has("x") && msg.has("y") && msg.has("z"))
                     ? new BlockPos(getInt(msg, "x", 0), getInt(msg, "y", 0), getInt(msg, "z", 0))
                     : null;
-                String res = HomesteadManager.startRelocation(bot, hint, getStr(msg, "reason", "管理员通知搬家迁址"));
+                String res = hm.startRelocation(bot, hint, getStr(msg, "reason", adminAuth ? "管理员通知搬家迁址" : "基地不安全自主决定迁址"));
                 sendCmdResult(session, msg, "relocation_started".equals(res), res);
             }
             case "set_gamemode" -> {
@@ -664,8 +667,7 @@ public final class BridgeServer {
             bot.getController().getTacticalBlackboard().onHeardPlayerVoice(bot, sender);
         }
 
-        String lower = message.toLowerCase();
-        boolean engagingBot = isAdminCommand || lower.contains("deepseek") || message.contains("肥鱼") || message.contains("小鱼");
+        boolean engagingBot = isAdminCommand || AgentConfig.get().isBotMentioned(message);
         if (bot != null && (engagingBot || perceivedNow)) {
             bot.getController().onPlayerInteracted(sender.getGameProfile().getName());
         }
@@ -887,12 +889,13 @@ public final class BridgeServer {
         root.add("activeGoals", bot.getController().getGoalContracts().toJsonSummary());
         root.addProperty("solidBlocks", bot.getController().countSolidBlocksInHotbar());
         root.addProperty("hasFood", bot.getController().findEdibleSlot() >= 0);
-        root.addProperty("homestead", HomesteadManager.describeStatus());
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        root.addProperty("homestead", hm.describeStatus());
         root.addProperty("activeProject", bot.getController().getAutonomyEngine().describeActiveProject());
-        if (HomesteadManager.hasHomestead() && !HomesteadManager.getBelievedStockSnapshot().isEmpty()) {
+        if (hm.hasHomestead() && !hm.getBelievedStockSnapshot().isEmpty()) {
             JsonObject l3Obj = new JsonObject();
             int count = 0;
-            for (var e : HomesteadManager.getBelievedStockSnapshot().entrySet()) {
+            for (var e : hm.getBelievedStockSnapshot().entrySet()) {
                 l3Obj.addProperty(e.getKey(), e.getValue());
                 if (++count >= 16) break;
             }

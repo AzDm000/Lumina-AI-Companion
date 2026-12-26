@@ -175,6 +175,8 @@ public final class AgentController {
     // Idle wandering, Overworld home gravity, bucket refill & forage
     @Nullable private BlockPos overworldFallbackAnchor = null;
     private int awayFromHomeTicks = 0;
+    private double awayFromHomeFrac = 0.0;
+    private final HomesteadManager homesteadManager;
     @Nullable private BlockPos wanderPos = null;
     @Nullable private UUID wanderFriendUuid = null;
     private int wanderCooldown = 80;
@@ -219,8 +221,14 @@ public final class AgentController {
 
     public AgentController(AgentPlayer bot) {
         this.bot = bot;
+        this.homesteadManager = HomesteadManager.forAgentName(bot.getGameProfile().getName());
+        this.worldView.bindHomestead(this.homesteadManager);
+        this.tacticalBlackboard.bindHomestead(this.homesteadManager);
+        this.autonomyEngine.bindHomestead(this.homesteadManager);
         this.combat = new CombatBehavior(this, bot);
     }
+
+    public HomesteadManager getHomesteadManager() { return homesteadManager; }
 
     public SubjectiveWorldView getWorldView() { return worldView; }
     public GazeController getGaze() { return gaze; }
@@ -987,16 +995,21 @@ public final class AgentController {
             }
         }
 
-        // E. Explicit Goto & Fair Blind Area Search
+        // E. Explicit Goto & Fair Blind Area Search (continuous UtilityCurves)
         if (bb.gotoPos != null) {
-            double uGoto = 0.56;
+            double gotoDist = bot.position().distanceTo(Vec3.atBottomCenterOf(bb.gotoPos));
+            double uGoto = 0.52 + 0.10 * UtilityCurves.saturate(gotoDist, 16.0);
             if (uGoto > bestUtility) {
                 bestUtility = uGoto;
                 chosen = ActiveBehavior.GOTO;
             }
         }
         if (bb.searchActive) {
-            double uSearch = 0.54;
+            double distFromCenter = bb.searchCenter != null
+                ? bot.position().distanceTo(Vec3.atBottomCenterOf(bb.searchCenter))
+                : 0.0;
+            double searchScope = UtilityCurves.clamp01(1.0 - distFromCenter / Math.max(8.0, bb.searchRadius * 2.0));
+            double uSearch = 0.49 + 0.07 * searchScope;
             if (uSearch > bestUtility) {
                 bestUtility = uSearch;
                 chosen = ActiveBehavior.SEARCH_AREA;
@@ -1053,10 +1066,13 @@ public final class AgentController {
             followEngaged = false;
         }
 
-        // H. Polite Dropped-Item Pickup (respects player mining/combat loot!)
+        // H. Polite Dropped-Item Pickup (continuous proximity + rarity UtilityCurves)
         ItemEntity committedItem = resolveCommittedPickupItem(followDist, followTolerance);
         if (committedItem != null && !bot.isPassenger()) {
-            double uPickup = 0.46;
+            double itemDist = bot.distanceTo(committedItem);
+            double prox = UtilityCurves.linear(14.0 - itemDist, 0.0, 14.0);
+            double rarity = UtilityCurves.saturate(HomesteadManager.itemRarityValue(committedItem.getItem()), 6.0);
+            double uPickup = UtilityCurves.clamp01(0.36 + 0.10 * prox + 0.08 * rarity);
             if (uPickup > bestUtility) {
                 bestUtility = uPickup;
                 chosen = ActiveBehavior.PICKUP_ITEM;
@@ -1068,7 +1084,8 @@ public final class AgentController {
         if (recentCombatTicks == 0 && bestCombatTarget == null) {
             cleanupEntry = EphemeralBlockTracker.selectNextCleanupTarget(bot);
             if (cleanupEntry != null) {
-                double uClean = 0.30;
+                double cleanDist = bot.position().distanceTo(Vec3.atCenterOf(cleanupEntry.pos()));
+                double uClean = 0.26 + 0.08 * UtilityCurves.linear(10.0 - cleanDist, 0.0, 10.0);
                 if (uClean > bestUtility) {
                     bestUtility = uClean;
                     chosen = ActiveBehavior.CLEANUP_FOOTPRINT;
@@ -1449,21 +1466,28 @@ public final class AgentController {
      */
     private void tickHomeGravity() {
         String dimKey = currentDimKey();
-        if (HomeGravityField.OVERWORLD_DIM.equals(dimKey) && overworldFallbackAnchor == null) {
+        String primaryHomeDim = HomeGravityField.primaryHomeDim();
+        if (primaryHomeDim.equals(dimKey) && overworldFallbackAnchor == null) {
             overworldFallbackAnchor = bot.blockPosition();
         }
         HomeGravityField.GravitySample sample = currentGravity();
         if (sample.inAnyComfortZone()) {
             awayFromHomeTicks = Math.max(0, awayFromHomeTicks - 4);
+            awayFromHomeFrac = 0.0;
         } else {
-            int step = sample.inNonHomeDimension() ? 2 : 1; // Faster homesickness accumulation outside Overworld!
-            awayFromHomeTicks = Math.min(HomeGravityField.AWAY_CAP_TICKS, awayFromHomeTicks + step);
+            // Exact 1.3x homesickness accumulation outside primary home dimension (matches HomeGravityField spec!)
+            awayFromHomeFrac += sample.inNonHomeDimension() ? 1.3 : 1.0;
+            int whole = (int) awayFromHomeFrac;
+            if (whole > 0) {
+                awayFromHomeFrac -= whole;
+                awayFromHomeTicks = Math.min(HomeGravityField.AWAY_CAP_TICKS, awayFromHomeTicks + whole);
+            }
         }
 
-        // Autonomous return to Overworld Home when homesick after cross-dimension sightseeing & idle
+        // Autonomous return to Primary Home dimension when homesick after cross-dimension sightseeing & idle
         if (sample.shouldReturnToOverworld() && activeBehavior == ActiveBehavior.IDLE
             && bb.followTargetName == null && recentCombatTicks == 0) {
-            companion.requestDimensionTravel(bot, HomeGravityField.OVERWORLD_DIM, recentCombatTicks, true);
+            companion.requestDimensionTravel(bot, primaryHomeDim, recentCombatTicks, true);
         }
     }
 
@@ -1478,13 +1502,14 @@ public final class AgentController {
     }
 
     private BlockPos currentHomeTarget() {
-        BlockPos homestead = HomesteadManager.getHomesteadAnchor();
-        if (homestead != null && HomeGravityField.OVERWORLD_DIM.equals(currentDimKey())) {
+        BlockPos homestead = homesteadManager.getHomesteadAnchor();
+        String primaryHomeDim = HomeGravityField.primaryHomeDim();
+        if (homestead != null && primaryHomeDim.equals(currentDimKey())) {
             return homestead;
         }
         HomeGravityField.GravitySample sample = currentGravity();
         if (sample.dominantHomeName() != null) {
-            AgentConfig.HomeNode node = HomeGravityField.find(HomeGravityField.OVERWORLD_DIM, sample.dominantHomeName());
+            AgentConfig.HomeNode node = HomeGravityField.find(primaryHomeDim, sample.dominantHomeName());
             if (node != null) return new BlockPos(node.x, node.y, node.z);
         }
         return overworldFallbackAnchor != null ? overworldFallbackAnchor : bot.blockPosition();
@@ -1616,9 +1641,9 @@ public final class AgentController {
         }
 
         // 2. Return home after distant foraging or high inventory fullness pressure (ONLY if she actually has an L3 chest to unload!)
-        if (HomesteadManager.getOwnedChestPos() != null
+        if (homesteadManager.getOwnedChestPos() != null
             && CompanionDirector.computeInventoryFullnessPressure(bot) > 0.65
-            && HomeGravityField.OVERWORLD_DIM.equals(currentDimKey())) {
+            && HomeGravityField.primaryHomeDim().equals(currentDimKey())) {
             BlockPos home = currentHomeTarget();
             if (bot.blockPosition().distSqr(home) > 64.0) {
                 returnHomePos = home;
@@ -1907,131 +1932,14 @@ public final class AgentController {
             needReturnHomeAfterForage = true;
             return;
         }
-        List<ItemEntity> foodDrops = level.getEntitiesOfClass(
-            ItemEntity.class, bot.getBoundingBox().inflate(12.0, 4.0, 12.0),
-            e -> e.isAlive() && !e.hasPickUpDelay() && !e.getItem().isEmpty()
-                && e.getItem().has(DataComponents.FOOD)
-                && !InventoryManager.wasRecentlyDroppedBySelf(e.getUUID())
-                && SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.25, 0))
-                && companion.isPoliteToPickup(bot, e)
-        );
-        if (!foodDrops.isEmpty()) {
-            foodDrops.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
-            ItemEntity drop = foodDrops.get(0);
-            if (bot.distanceTo(drop) <= 1.5) drop.playerTouch(bot);
-            else movementExecutor.tickNavigate(bot, drop.blockPosition(), 1.3, true, false, false, 0.85, true, fallMitigation, arbiter);
-            return;
-        }
 
-        long nowMs = System.currentTimeMillis();
-        failedForagePositions.entrySet().removeIf(e -> e.getValue() < nowMs);
-        if (forageBerryPos != null) {
-            BlockState bs = level.getBlockState(forageBerryPos);
-            if (!(bs.getBlock() instanceof SweetBerryBushBlock) || bs.getValue(SweetBerryBushBlock.AGE) < 2) {
-                forageBerryPos = null;
-            } else if (--forageBerryTimeout <= 0) {
-                failedForagePositions.put(forageBerryPos.immutable(), nowMs + 45_000L);
-                forageBerryPos = null;
-            }
-        }
-        if (forageBerryPos == null && forageScanCooldown == 0) {
-            forageBerryPos = findNearestRipeBerryBush(level, bot.blockPosition(), 16, failedForagePositions);
-            if (forageBerryPos != null) forageBerryTimeout = 100;
-            else forageScanCooldown = 40;
-        }
-        if (forageBerryPos != null) {
-            if (!CompatBridge.canInteractBlockInClaim(bot, forageBerryPos)) {
-                failedForagePositions.put(forageBerryPos.immutable(), nowMs + 60_000L);
-                forageBerryPos = null;
-                return;
-            }
-            if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(forageBerryPos)) <= 3.6) {
-                BlockPos bush = forageBerryPos;
-                arbiter.submit(ChannelArbiter.Channel.LOOK, 66, 1, "forage_berry_look",
-                    () -> gaze.trackPoint(bot, Vec3.atCenterOf(bush), 1.0f, false));
-                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 66, 1, "forage_berry", true, () -> {
-                    BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(bush), Direction.UP, bush, false);
-                    var res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
-                    bot.swing(InteractionHand.MAIN_HAND, true);
-                    if (!res.consumesAction()) {
-                        failedForagePositions.put(bush.immutable(), nowMs + 45_000L);
-                    }
-                });
-                forageBerryPos = null;
-            } else {
-                BlockPos adj = findSafeStandableAdjacent(level, forageBerryPos);
-                if (adj == null) {
-                    failedForagePositions.put(forageBerryPos.immutable(), nowMs + 45_000L);
-                    forageBerryPos = null;
-                } else {
-                    movementExecutor.tickNavigate(bot, adj, 1.4, false, false, false, 0.85, false, fallMitigation, arbiter);
-                }
-            }
-            return;
-        }
-
-        List<LivingEntity> prey = level.getEntitiesOfClass(
-            LivingEntity.class, bot.getBoundingBox().inflate(18.0, 4.0, 18.0),
-            e -> e.isAlive()
-                && (e instanceof Cow || e instanceof Pig || e instanceof Sheep || e instanceof Chicken || e instanceof Rabbit)
-                && !e.hasCustomName()
-                && (!(e instanceof Mob m) || !m.isPersistenceRequired())
-                && e.tickCount <= 6000
-                && TacticalBlackboard.canPerceiveEntityVisually(bot, e) > 0
-                && !CompatBridge.isInsideAnyClaim(level, e.blockPosition())
-        );
-        if (!prey.isEmpty()) {
-            prey.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
-            LivingEntity target = prey.get(0);
-            if (distanceToHitbox(target) <= 3.1) {
-                arbiter.submit(ChannelArbiter.Channel.LOOK, 66, 1, "hunt_prey_look",
-                    () -> gaze.trackPoint(bot, target.getEyePosition(), 1.0f, false));
-                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 66, 1, "hunt_prey", false, () -> {
-                    selectBestHotbarMelee();
-                    if (combat.getAttackCooldownTicks() == 0 && bot.getAttackStrengthScale(0.0f) >= 0.95f) {
-                        bot.swing(InteractionHand.MAIN_HAND, true);
-                        bot.attack(target);
-                        combat.setAttackCooldownTicks(Math.max(4, (int) Math.ceil(bot.getCurrentItemAttackStrengthDelay())));
-                    }
-                });
-            } else {
-                movementExecutor.tickNavigate(bot, target.blockPosition(), 1.8, true, false, false, 0.85, true, fallMitigation, arbiter);
-            }
-            return;
-        }
-
-        needReturnHomeAfterForage = true;
-        if (forageRoamPos != null) {
-            if (bot.position().distanceTo(Vec3.atBottomCenterOf(forageRoamPos)) <= 2.5 || --forageRoamTimeout <= 0) {
-                forageRoamPos = null;
-            } else {
-                movementExecutor.tickNavigate(bot, forageRoamPos, 2.0, false, false, false, 0.85, true, fallMitigation, arbiter);
-                return;
-            }
-        } else {
-            BlockPos anchor = currentHomeTarget();
-            for (int attempt = 0; attempt < 8; attempt++) {
-                double ang = bot.getRandom().nextDouble() * Math.PI * 2.0;
-                double r = 16.0 + bot.getRandom().nextDouble() * 16.0;
-                int cx = (int) Math.round(bot.getX() + Math.cos(ang) * r);
-                int cz = (int) Math.round(bot.getZ() + Math.sin(ang) * r);
-                BlockPos cand = new BlockPos(cx, bot.blockPosition().getY(), cz);
-                if (cand.distSqr(anchor) > 52.0 * 52.0) continue;
-                for (int dy = 4; dy >= -4; dy--) {
-                    BlockPos test = cand.offset(0, dy, 0);
-                    if (Pathfinder.isStandable(level, test, false) && !Pathfinder.isHazard(level, test) && !Pathfinder.isWater(level, test)) {
-                        forageRoamPos = test;
-                        forageRoamTimeout = 180;
-                        movementExecutor.tickNavigate(bot, forageRoamPos, 2.0, false, false, false, 0.85, true, fallMitigation, arbiter);
-                        return;
-                    }
-                }
-            }
-        }
-
+        // Single-controller architecture: FoodProvisioner owns all food drop pickup, cooking, humane wild hunting
+        // (!isBaby, !isSheared, !isLikelyFencedLivestock), berry foraging, and scout roaming.
+        // If no food source was found while urgently hungry near a visible player, emit an objective event.
         long now = System.currentTimeMillis();
         boolean genuinelyIdle = (recentCombatTicks == 0 && bb.gotoPos == null && bb.followTargetName == null && blockTask == BlockTaskType.NONE);
-        if (genuinelyIdle && now - lastHungryNotifyMs > 60_000L) {
+        if (genuinelyIdle && profile.cookedNutritionTotal() == 0 && bot.getFoodData().getFoodLevel() <= 10
+            && now - lastHungryNotifyMs > 60_000L) {
             boolean playerNearby = !level.getEntitiesOfClass(
                 ServerPlayer.class, bot.getBoundingBox().inflate(20.0),
                 p -> p.isAlive() && !(p instanceof AgentPlayer) && TacticalBlackboard.canPerceiveEntityVisually(bot, p) > 0
@@ -2039,7 +1947,7 @@ public final class AgentController {
             if (playerNearby) {
                 lastHungryNotifyMs = now;
                 BridgeServer.emitActionEvent(bot, "hungry_no_food",
-                    String.format("饱食度仅剩 %d、HP %.1f，背包里没食物且附近未找到野果/猎物",
+                    String.format("饱食度仅剩 %d、HP %.1f，背包无食物且附近未发现可用食材",
                         bot.getFoodData().getFoodLevel(), bot.getHealth()));
             }
         }
@@ -2265,8 +2173,27 @@ public final class AgentController {
         BlockPos ahead = BlockPos.containing(bot.getX() + dir.x * 3.0, bot.getY(), bot.getZ() + dir.z * 3.0);
         if (!Pathfinder.isWater(bot.serverLevel(), ahead)) return;
 
+        Vec3 aim = Vec3.atCenterOf(ahead);
+        if (arbiter.isCommitting()) {
+            if (!arbiter.isChannelBlocked(ChannelArbiter.Channel.LOOK, 52, "deploy_boat_look")) {
+                gaze.trackPoint(bot, aim, 1.15f, false);
+            }
+            if (!arbiter.isChannelBlocked(ChannelArbiter.Channel.MAINHAND, 52, "deploy_boat")
+                && GazeController.isLookAligned(bot, aim, 32.0f)) {
+                deployAndBoardBoat(boatSlot);
+            }
+        } else {
+            arbiter.submit(ChannelArbiter.Channel.LOOK, 52, 1, "deploy_boat_look",
+                () -> gaze.trackPoint(bot, aim, 1.15f, false));
+            arbiter.submit(ChannelArbiter.Channel.MAINHAND, 52, 1, "deploy_boat", true, () -> {
+                if (!GazeController.isLookAligned(bot, aim, 32.0f)) return;
+                deployAndBoardBoat(boatSlot);
+            });
+        }
+    }
+
+    private void deployAndBoardBoat(int boatSlot) {
         bot.getInventory().selected = boatSlot;
-        gaze.trackPoint(bot, Vec3.atCenterOf(ahead), 1.15f, false);
         bot.gameMode.useItem(bot, bot.serverLevel(), bot.getMainHandItem(), InteractionHand.MAIN_HAND);
         List<AbstractBoat> boats = bot.serverLevel().getEntitiesOfClass(
             AbstractBoat.class, bot.getBoundingBox().inflate(3.0), b -> b.isAlive() && b.getPassengers().isEmpty()

@@ -457,24 +457,50 @@ public final class LoadoutPrepPlanner {
         }
 
         if (bestFood < 0 && fallbackRawFood >= 0) bestFood = fallbackRawFood;
-        // Assign context-adaptive residency scores to unique role winners
-        if (bestSword >= 0) scores[bestSword] = switch (regime) { case COMBAT -> 98.0; case WORK -> 88.0; case LEISURE -> 90.0; };
-        if (bestAxe >= 0) scores[bestAxe] = switch (regime) { case COMBAT -> 92.0; case WORK -> 87.0; case LEISURE -> 82.0; };
-        if (bestRanged >= 0) scores[bestRanged] = switch (regime) { case COMBAT -> 95.0; case WORK -> 78.0; case LEISURE -> 86.0; };
-        if (bestWater >= 0) scores[bestWater] = switch (regime) { case COMBAT -> 91.0; case WORK -> 85.0; case LEISURE -> 85.0; };
-        if (bestFood >= 0) scores[bestFood] = switch (regime) { case COMBAT -> 90.0; case WORK -> 84.0; case LEISURE -> 86.0; };
-        if (bestGapple >= 0) scores[bestGapple] = switch (regime) { case COMBAT -> 89.0; case WORK -> 72.0; case LEISURE -> 76.0; };
-        if (bestBlock >= 0) scores[bestBlock] = switch (regime) { case COMBAT -> 80.0; case WORK -> 86.0; case LEISURE -> 74.0; };
-        if (bestTrident >= 0) scores[bestTrident] = switch (regime) { case COMBAT -> 84.0; case WORK -> 60.0; case LEISURE -> 72.0; };
-        if (bestMobility >= 0) scores[bestMobility] = switch (regime) { case COMBAT -> 82.0; case WORK -> 52.0; case LEISURE -> 64.0; };
-        if (bestTotem >= 0) scores[bestTotem] = switch (regime) { case COMBAT -> 86.0; case WORK -> 50.0; case LEISURE -> 54.0; };
-        if (bestPick >= 0) scores[bestPick] = switch (regime) { case COMBAT -> 66.0; case WORK -> 93.0; case LEISURE -> 68.0; };
-        if (bestTorch >= 0) scores[bestTorch] = underground ? 88.0 : switch (regime) { case COMBAT -> 28.0; case WORK -> 82.0; case LEISURE -> 52.0; };
-        if (bestRod >= 0) {
-            boolean fishing = bot.getController().getAutonomyEngine().describeActiveProject().contains("fishing");
-            scores[bestRod] = fishing ? 92.0 : switch (regime) { case COMBAT -> 12.0; case WORK -> 14.0; case LEISURE -> 68.0; };
+        // Continuous Situational Pressure Vector (replaces 3-regime switch + 42 magic scores with smooth UtilityCurves!)
+        var ctrl = bot.getController();
+        var tbb = ctrl.getTacticalBlackboard();
+        long nowMs = System.currentTimeMillis();
+        double nearestHostile = 999.0;
+        for (TacticalBlackboard.EntityBelief b : tbb.getAllBeliefs()) {
+            if (b.isHostile()) {
+                nearestHostile = Math.min(nearestHostile, bot.position().distanceTo(b.predictedPos(nowMs)));
+            }
         }
-        if (bestBoat >= 0) scores[bestBoat] = switch (regime) { case COMBAT -> 24.0; case WORK -> 24.0; case LEISURE -> 62.0; };
+        double combatP = (ctrl.getActiveBehavior() == AgentController.ActiveBehavior.COMBAT
+            || ctrl.getActiveBehavior() == AgentController.ActiveBehavior.FLEE
+            || bot.hurtTime > 0 || ctrl.getBlackboard().explicitAttackUuid != null)
+            ? 1.0
+            : UtilityCurves.clamp01(UtilityCurves.linear(26.0 - nearestHostile, 0.0, 22.0)
+                + (bot.serverLevel().isNight() ? 0.25 : 0.0));
+        double darknessP = UtilityCurves.clamp01((underground ? 0.90 : 0.0) + (bot.serverLevel().isNight() ? 0.45 : 0.0));
+        boolean activeProject = ctrl.getAutonomyEngine().hasActiveProject();
+        String projDesc = activeProject ? ctrl.getAutonomyEngine().describeActiveProject() : "";
+        boolean fishingActive = projDesc.contains("fishing");
+        boolean sleepActive = projDesc.contains("sleep");
+        double workP = activeProject && !fishingActive && !sleepActive
+            ? 0.90
+            : UtilityCurves.clamp01((underground ? 0.60 : 0.20) + (1.0 - combatP) * 0.15);
+        double fishingP = fishingActive ? 1.0 : (bot.isInWater() ? 0.20 : (1.0 - combatP) * (1.0 - workP) * 0.45);
+        double lowHpP = UtilityCurves.linear(16.0 - bot.getHealth(), 0.0, 12.0);
+        double calmP = UtilityCurves.clamp01(1.0 - combatP);
+
+        // Assign continuous context-adaptive residency scores in [0, 100] to unique role winners
+        if (bestSword >= 0) scores[bestSword] = 88.0 + 10.0 * combatP;
+        if (bestAxe >= 0) scores[bestAxe] = 82.0 + 10.0 * Math.max(combatP, workP * 0.7);
+        if (bestRanged >= 0) scores[bestRanged] = 78.0 + 17.0 * combatP + 6.0 * calmP * (1.0 - workP);
+        if (bestWater >= 0) scores[bestWater] = 85.0 + 6.0 * Math.max(combatP, lowHpP);
+        if (bestFood >= 0) scores[bestFood] = 84.0 + 6.0 * Math.max(combatP, lowHpP);
+        if (bestGapple >= 0) scores[bestGapple] = 72.0 + 17.0 * Math.max(combatP, lowHpP);
+        if (bestBlock >= 0) scores[bestBlock] = 74.0 + 12.0 * Math.max(workP, combatP * 0.5);
+        if (bestTrident >= 0) scores[bestTrident] = 60.0 + 24.0 * combatP;
+        if (bestMobility >= 0) scores[bestMobility] = 52.0 + 30.0 * Math.max(combatP, lowHpP);
+        if (bestTotem >= 0) scores[bestTotem] = 50.0 + 36.0 * Math.max(combatP, lowHpP);
+        // Pickaxe stays >= 68 in all regimes so nighttime/combat pressure never evicts mining capability into L2!
+        if (bestPick >= 0) scores[bestPick] = 68.0 + 25.0 * workP;
+        if (bestTorch >= 0) scores[bestTorch] = 30.0 + 58.0 * Math.max(darknessP, workP * 0.85);
+        if (bestRod >= 0) scores[bestRod] = 12.0 + 80.0 * fishingP;
+        if (bestBoat >= 0) scores[bestBoat] = 24.0 + 38.0 * calmP * (1.0 - workP * 0.7);
 
         // Cache-miss demand fetch from WeaponArsenal overrides everything!
         if (demandFetchSlot >= 9 && demandFetchSlot < 36 && !inv.getItem(demandFetchSlot).isEmpty()) {

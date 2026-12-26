@@ -217,8 +217,9 @@ public final class TechTreePlanner {
         }
 
         int missing = desiredTotal - carried;
-        if (allowL3Belief && HomesteadManager.hasHomestead() && HomesteadManager.getOwnedChestPos() != null) {
-            int inL3 = HomesteadManager.getBelievedItemCount(target);
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
+            int inL3 = hm.getBelievedItemCount(target);
             if (inL3 > 0) {
                 return new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, target, Math.min(missing, inL3), null, 1.4);
             }
@@ -269,10 +270,11 @@ public final class TechTreePlanner {
 
                     int deficit = reqCount - haveCarried;
                     // Check L3 believed chest stock for any accepted item in this Ingredient!
-                    if (allowL3Belief && HomesteadManager.hasHomestead() && HomesteadManager.getOwnedChestPos() != null) {
-                        Item l3Match = findAcceptedItemInL3(slot.acceptedItems());
+                    HomesteadManager hm = bot.getController().getHomesteadManager();
+                    if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
+                        Item l3Match = findAcceptedItemInL3(hm, slot.acceptedItems());
                         if (l3Match != null) {
-                            int l3Avail = HomesteadManager.getBelievedItemCount(l3Match);
+                            int l3Avail = hm.getBelievedItemCount(l3Match);
                             if (firstMissingDep == null) {
                                 firstMissingDep = new PlanStep(
                                     StepKind.WITHDRAW_L3_CHEST, null, null, l3Match, Math.min(deficit, l3Avail), null, 1.5
@@ -364,8 +366,9 @@ public final class TechTreePlanner {
                     }
                 } else {
                     // Check L3 chest for raw input (e.g. raw_iron)
-                    if (allowL3Belief && HomesteadManager.hasHomestead() && HomesteadManager.getOwnedChestPos() != null) {
-                        Item l3Raw = findAcceptedItemInL3(sRule.acceptedInputs());
+                    HomesteadManager hm = bot.getController().getHomesteadManager();
+                    if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
+                        Item l3Raw = findAcceptedItemInL3(hm, sRule.acceptedInputs());
                         if (l3Raw != null) {
                             double c = smeltCost + 1.5;
                             if (c < bestCost) {
@@ -439,9 +442,9 @@ public final class TechTreePlanner {
     }
 
     @Nullable
-    private static Item findAcceptedItemInL3(List<Item> accepted) {
+    private static Item findAcceptedItemInL3(HomesteadManager hm, List<Item> accepted) {
         for (Item it : accepted) {
-            if (HomesteadManager.getBelievedItemCount(it) > 0) return it;
+            if (hm.getBelievedItemCount(it) > 0) return it;
         }
         return null;
     }
@@ -518,7 +521,7 @@ public final class TechTreePlanner {
             }
         }
         // Only craft a Chest if we genuinely do NOT own a homestead chest AND do NOT already carry a chest/barrel!
-        boolean alreadyHasChest = HomesteadManager.getOwnedChestPos() != null
+        boolean alreadyHasChest = bot.getController().getHomesteadManager().getOwnedChestPos() != null
             || HomesteadManager.findItemInInventory(inv, s -> s.is(Items.CHEST) || s.is(Items.BARREL)) >= 0;
         if (!alreadyHasChest && countCarriedTag(inv, ItemTags.PLANKS) >= 8 && hasCraftingTableAvailableOrCarried(level, bot)) {
             for (CraftRule r : CRAFT_BY_OUTPUT.getOrDefault(Items.CHEST, List.of())) {
@@ -621,8 +624,9 @@ public final class TechTreePlanner {
 
     public static boolean hasCraftingTableAvailableOrCarried(ServerLevel level, AgentPlayer bot) {
         if (countCarried(bot.getInventory(), Items.CRAFTING_TABLE) > 0) return true;
-        if (HomesteadManager.getOwnedCraftingTablePos() != null
-            && bot.blockPosition().distSqr(HomesteadManager.getOwnedCraftingTablePos()) <= 48.0 * 48.0) {
+        net.minecraft.core.BlockPos ownedTable = bot.getController().getHomesteadManager().getOwnedCraftingTablePos();
+        if (ownedTable != null
+            && bot.blockPosition().distSqr(ownedTable) <= 48.0 * 48.0) {
             return true;
         }
         return findNearbyBlock(level, bot.blockPosition(), 14, st -> st.is(net.minecraft.world.level.block.Blocks.CRAFTING_TABLE)) != null;
@@ -631,8 +635,9 @@ public final class TechTreePlanner {
     public static boolean hasFurnaceAvailableOrCarried(ServerLevel level, AgentPlayer bot) {
         Inventory inv = bot.getInventory();
         if (countCarried(inv, Items.FURNACE) > 0 || countCarried(inv, Items.BLAST_FURNACE) > 0) return true;
-        if (HomesteadManager.getOwnedFurnacePos() != null
-            && bot.blockPosition().distSqr(HomesteadManager.getOwnedFurnacePos()) <= 48.0 * 48.0) {
+        net.minecraft.core.BlockPos ownedFurnace = bot.getController().getHomesteadManager().getOwnedFurnacePos();
+        if (ownedFurnace != null
+            && bot.blockPosition().distSqr(ownedFurnace) <= 48.0 * 48.0) {
             return true;
         }
         return findNearbyBlock(level, bot.blockPosition(), 14,

@@ -728,10 +728,10 @@ public final class CombatBehavior {
                     bot.getInventory().selected = finalChoice.slot();
                 }
 
-                // Allow 0.86f fast-combo poke when an opponent rushes aggressively unshielded to knock them back first!
+                // Deterministic fast-combo poke (0.86f) when an unshielded opponent rushes aggressively; otherwise full 0.98f swing!
                 float minCharge = (tc.getCurrentIntent() == TacticalCombatSystem.OpponentIntent.AGGRESSIVE_RUSH
-                    && finalChoice.mode() != WeaponArsenal.WeaponMode.SHIELD_BREAK && bot.getRandom().nextFloat() < 0.35f)
-                    ? 0.86f : (0.96f + bot.getRandom().nextFloat() * 0.04f);
+                    && finalChoice.mode() != WeaponArsenal.WeaponMode.SHIELD_BREAK)
+                    ? 0.86f : 0.98f;
 
                 if (committedSwingCountdown > 0) {
                     inCriticalMicroFrame = true;
@@ -812,7 +812,7 @@ public final class CombatBehavior {
         TacticalCombatSystem tc
     ) {
         if ((finalStance == TacticalCombatSystem.CombatStance.PRESSURE || comboFollowUpTicks > 0 || tc.isPvpDesperationBurst())
-            && !safelyElevated && bot.onGround() && bot.getRandom().nextFloat() < 0.78f
+            && !safelyElevated && bot.onGround()
             && Pathfinder.hasJumpHeadClearance(bot.serverLevel(), bot.blockPosition())) {
             bot.jumpFromGround();
         }
@@ -842,10 +842,9 @@ public final class CombatBehavior {
             // Whiffed swing resets attack strength timer cleanly via vanilla resetAttackStrengthTicker!
             bot.resetAttackStrengthTicker();
         }
-        // Slight human rhythm jitter (+0..2 ticks) so she is never a fixed-period robotic metronome
-        int jitter = bot.getRandom().nextInt(3);
-        attackCooldownTicks = Math.max(4, (int) Math.ceil(bot.getCurrentItemAttackStrengthDelay())) + jitter;
-        sprintResetTicks = 2 + bot.getRandom().nextInt(3);
+        // Exact vanilla attack strength cadence & deterministic W-tap sprint reset (no cosmetic Random jitter)
+        attackCooldownTicks = Math.max(4, (int) Math.ceil(bot.getCurrentItemAttackStrengthDelay()));
+        sprintResetTicks = 2;
     }
 
     private void submitUtilityItem(
