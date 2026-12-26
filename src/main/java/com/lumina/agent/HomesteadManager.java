@@ -173,6 +173,7 @@ public final class HomesteadManager {
     private static long lastIntegrityWarnMs = 0L;
     private static int actionCooldownTicks = 0;
     private static boolean lastBuildStepMadeRealProgress = false;
+    private static volatile int cachedMissingEnclosure = 0;
 
     public static synchronized boolean consumeBuildStepProgress() {
         boolean v = lastBuildStepMadeRealProgress;
@@ -317,6 +318,7 @@ public final class HomesteadManager {
                 if (cur.isAir() || cur.canBeReplaced()) missing++;
             }
         }
+        cachedMissingEnclosure = missing;
         return missing;
     }
 
@@ -370,8 +372,13 @@ public final class HomesteadManager {
             return "尚未建家";
         }
         SiteSnapshot s = DATA.activeSite;
-        return String.format("基地(%d,%d,%d) 箱子=%s 熔炉=%s 床=%s 账本物品种数=%d 信任赤字=%.2f 不安全度=%.2f",
+        String enclosureDesc = cachedMissingEnclosure > 0
+            ? ("未封顶(缺" + cachedMissingEnclosure + "块)")
+            : "已封顶";
+        return String.format("基地(%d,%d,%d) 围护=%s 门=%s 箱子=%s 熔炉=%s 床=%s 账本物品种数=%d 信任赤字=%.2f 不安全度=%.2f",
             s.anchorX, s.anchorY, s.anchorZ,
+            enclosureDesc,
+            s.doorPos != null ? "有" : "无",
             s.chestPos != null ? "有" : "无",
             s.furnacePos != null ? "有" : "无",
             s.bedHeadPos != null ? "有" : "无",

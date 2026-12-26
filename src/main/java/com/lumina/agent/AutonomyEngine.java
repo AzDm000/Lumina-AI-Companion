@@ -702,7 +702,9 @@ public final class AutonomyEngine {
                     return true;
                 }
                 if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(chestPos)) > 3.6) {
-                    moveExec.tickNavigate(bot, chestPos, 2.0, false, false, false, 0.90, true, fallMit, arbiter);
+                    BlockPos navGoal = HomesteadManager.getHomesteadAnchor() != null ? HomesteadManager.getHomesteadAnchor() : chestPos;
+                    moveExec.tickNavigate(bot, navGoal, 1.8, false, false, false, 0.90, true, fallMit, arbiter);
+                    if (bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) markProgress();
                     return true;
                 }
                 Container c = HomesteadManager.openAndAuditOwnedChest(bot);
@@ -1998,20 +2000,22 @@ public final class AutonomyEngine {
                 s -> s.getItem() instanceof net.minecraft.world.item.BlockItem bi
                     && bi.getBlock() instanceof DoorBlock && !s.is(Items.IRON_DOOR)) < 0;
 
-        // If enclosure is incomplete and we are out of shell blocks, first withdraw from own L3 chest or chop wood to finish!
+        // If enclosure is incomplete and we are out of shell blocks, withdraw from L3 chest ONLY if it holds >= 8 blocks;
+        // otherwise skip pointless trips for 2 scraps and chop wild wood + craft planks directly!
         int carriedShell = HomesteadManager.countShellBlocks(inv);
-        if (missingEnclosure > 0 && carriedShell < Math.min(12, missingEnclosure)) {
+        if (missingEnclosure > 0 && carriedShell < Math.min(16, missingEnclosure)) {
             BlockPos chestPos = HomesteadManager.getOwnedChestPos();
-            boolean chestHasBuildingMat = chestPos != null && (
-                HomesteadManager.getBelievedItemCount(Items.COBBLESTONE) > 0
-                    || HomesteadManager.getBelievedItemCount(Items.OAK_PLANKS) > 0
-                    || HomesteadManager.getBelievedItemCount(Items.BIRCH_PLANKS) > 0
-                    || HomesteadManager.getBelievedItemCount(Items.SPRUCE_PLANKS) > 0
-                    || HomesteadManager.getBelievedItemCount(Items.COBBLED_DEEPSLATE) > 0
-            );
-            if (chestHasBuildingMat) {
+            int chestShellStock = HomesteadManager.getBelievedItemCount(Items.COBBLESTONE)
+                + HomesteadManager.getBelievedItemCount(Items.OAK_PLANKS)
+                + HomesteadManager.getBelievedItemCount(Items.BIRCH_PLANKS)
+                + HomesteadManager.getBelievedItemCount(Items.SPRUCE_PLANKS)
+                + HomesteadManager.getBelievedItemCount(Items.COBBLED_DEEPSLATE);
+            if (chestPos != null && chestShellStock >= 8) {
                 if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(chestPos)) > 3.6) {
-                    moveExec.tickNavigate(bot, chestPos, 2.0, false, false, false, 0.90, true, fallMit, arbiter);
+                    // Navigate to standable interior anchor (open through doorway!), NEVER the solid corner chestPos!
+                    BlockPos navGoal = HomesteadManager.getHomesteadAnchor() != null ? HomesteadManager.getHomesteadAnchor() : chestPos;
+                    moveExec.tickNavigate(bot, navGoal, 1.8, false, false, false, 0.90, true, fallMit, arbiter);
+                    if (bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) markProgress();
                     return;
                 }
                 Container c = HomesteadManager.openAndAuditOwnedChest(bot);
