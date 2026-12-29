@@ -201,7 +201,8 @@ public final class TacticalCombatSystem {
 
             double angle = Math.atan2(dz, dx);
             boolean lethalBoom = b.profile.explosive() && dist < 5.5;
-            double threatMag = Math.min(1.15, (b.powerRating() * (b.observedRanged ? 1.25 : 1.0)) / (2.0 + dist * 0.25));
+            double rEff = TacticalBlackboard.computeEffectiveThreatReachability(bot, b, now);
+            double threatMag = Math.min(1.15, (b.powerRating() * (b.observedRanged ? 1.25 : 1.0)) / (2.0 + dist * 0.25)) * rEff;
 
             for (int s = 0; s < SECTORS; s++) {
                 double sAng = s * (Math.PI * 2.0 / SECTORS);
@@ -329,8 +330,12 @@ public final class TacticalCombatSystem {
         if (primaryTarget != null) {
             Vec3 enemyPos = targetBelief != null ? targetBelief.predictedPos(now) : primaryTarget.position();
             double dx = enemyPos.x - bot.getX();
+            double dy = enemyPos.y - bot.getY();
             double dz = enemyPos.z - bot.getZ();
-            double dist = Math.max(0.2, Math.hypot(dx, dz));
+            double dist2d = Math.max(0.2, Math.hypot(dx, dz));
+            double dist3d = Math.max(dist2d, Math.sqrt(dx * dx + dy * dy + dz * dz));
+            // For offensive melee stances, drive radial advance by 3D distance so vertical drop never triggers shore backpedaling!
+            double radialDist = (stance == CombatStance.PRESSURE || stance == CombatStance.DUEL_TRADE) ? dist3d : dist2d;
             double toEnemyAng = Math.atan2(dz, dx);
             double strafeAng = toEnemyAng + strafeDir * (Math.PI * 0.5);
             double flankBonus = oppShieldRate * 0.45;
@@ -342,7 +347,7 @@ public final class TacticalCombatSystem {
                     double weakAng = weakestSector * (Math.PI * 2.0 / SECTORS);
                     interestRing[s] += Math.max(0.0, Math.cos(sAng - weakAng)) * 1.4;
                 } else {
-                    double radialWant = Math.max(-1.0, Math.min(1.0, (dist - desiredDist) * 0.45));
+                    double radialWant = Math.max(-1.0, Math.min(1.0, (radialDist - desiredDist) * 0.45));
                     interestRing[s] += Math.cos(sAng - toEnemyAng) * radialWant;
                     interestRing[s] += Math.cos(sAng - strafeAng) * strafeWeight;
                 }

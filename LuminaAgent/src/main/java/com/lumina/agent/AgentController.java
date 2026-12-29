@@ -962,6 +962,26 @@ public final class AgentController {
         LivingEntity swellingCreeper = combat.findImminentExplosive();
         boolean survivalMode = bot.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
 
+        // Compute Continuous Effective Threat Reachability R_eff(e) in [0, 1] ONCE for the primary combat target:
+        // Shared across survivalBarrier, FLEE, and uCombat so trapped/unreachable NPCs never hijack survival or daily tasks!
+        double bestTargetREff = 0.0;
+        boolean bestTargetIsExplicit = false;
+        boolean bestTargetAttackingPartner = false;
+        if (bestCombatTarget != null) {
+            bestTargetIsExplicit = bestCombatTarget.getUUID().equals(bb.explicitAttackUuid);
+            bestTargetAttackingPartner = companionPartner != null
+                && bestCombatTarget instanceof net.minecraft.world.entity.Mob mob
+                && mob.getTarget() == companionPartner;
+            var tb = tacticalBlackboard.getBelief(bestCombatTarget.getUUID());
+            boolean hasAtkLine = (tb == null || tb.visibleNow) && CombatBehavior.hasPhysicalAttackLine(bot, bestCombatTarget);
+            bestTargetREff = TacticalBlackboard.computeEffectiveThreatReachability(bot, bestCombatTarget, tb, hasAtkLine);
+            if (bestTargetIsExplicit) {
+                bestTargetREff = 1.0;
+            } else if (bestTargetAttackingPartner) {
+                bestTargetREff = Math.max(bestTargetREff, 0.85);
+            }
+        }
+
         // Compute Continuous Survival Control Barrier U_survival in [0, 1]:
         // Approaches 1.0 ONLY when (HP - expectedImminentDamage) -> safety floor!
         double expectedImminentDmg = 0.0;
@@ -971,7 +991,8 @@ public final class AgentController {
             double d = bot.distanceTo(bestCombatTarget);
             var tb = tacticalBlackboard.getBelief(bestCombatTarget.getUUID());
             double baseBurst = tb != null ? tb.profile.burstThreat() * 5.5 : 3.5;
-            expectedImminentDmg = d <= 4.5 ? baseBurst : (tb != null && tb.observedRanged ? 3.5 : 1.0);
+            double rawImminent = d <= 4.5 ? baseBurst : (tb != null && tb.observedRanged ? 3.5 : 1.0);
+            expectedImminentDmg = rawImminent * bestTargetREff;
         }
         double hpMargin = Math.max(0.0, bot.getHealth() - expectedImminentDmg);
         double survivalBarrier = survivalMode ? Math.exp(-0.24 * hpMargin) : 0.0;
@@ -981,8 +1002,9 @@ public final class AgentController {
         boolean urgentFlee = false;
         LivingEntity fleeThreat = null;
 
-        // A. Imminent Lethal Escape / Creeper Blast Barrier
-        if (survivalMode && (swellingCreeper != null || (bestCombatTarget != null && bot.getHealth() <= bb.retreatHp && bot.distanceTo(bestCombatTarget) < 11.0))) {
+        // A. Imminent Lethal Escape / Creeper Blast Barrier (gated by real reachability R_eff >= 0.35!)
+        if (survivalMode && (swellingCreeper != null
+            || (bestCombatTarget != null && bestTargetREff >= 0.35 && bot.getHealth() <= bb.retreatHp && bot.distanceTo(bestCombatTarget) < 11.0))) {
             double uFlee = swellingCreeper != null ? 0.99 : UtilityCurves.clamp01(0.72 + survivalBarrier * 0.27);
             if (uFlee > bestUtility) {
                 bestUtility = uFlee;
@@ -1134,16 +1156,17 @@ public final class AgentController {
             }
         }
 
-        // D. Combat & SEEK_LOS (bounded to [0, 0.94] so non-lethal fights compete fairly with near-done high-affinity mining!)
+        // D. Combat & SEEK_LOS (continuous R_eff-modulated utility competing fairly on the common [0, 1] currency!)
         TacticalBlackboard.EntityBelief seekBelief = bestCombatTarget == null ? combat.findBestSeekLosBelief() : null;
+        double uCombat = 0.0;
         if (bestCombatTarget != null) {
             double dist = bot.distanceTo(bestCombatTarget);
-            boolean isExplicit = bestCombatTarget.getUUID().equals(bb.explicitAttackUuid);
             var cbBelief = tacticalBlackboard.getBelief(bestCombatTarget.getUUID());
-            boolean isThreat = cbBelief != null && cbBelief.isHostile();
-            double base = isExplicit ? 0.84 : (isThreat ? 0.74 : 0.60);
-            double prox = UtilityCurves.linear(16.0 - dist, 0.0, 14.0) * 0.12;
-            double uCombat = UtilityCurves.clamp01((base + prox + survivalBarrier * 0.18) * Math.min(1.2, bb.wCombat));
+            boolean isThreat = (cbBelief != null && cbBelief.isHostile()) || bestTargetAttackingPartner;
+            double rawCombat = computeCombatUtility(
+                bestTargetIsExplicit, isThreat, dist, bestTargetREff, survivalBarrier, bb.wCombat
+            );
+            uCombat = applyBehaviorHysteresis(ActiveBehavior.COMBAT, rawCombat);
             if (uCombat > bestUtility) {
                 bestUtility = uCombat;
                 chosen = ActiveBehavior.COMBAT;
@@ -1195,10 +1218,12 @@ public final class AgentController {
         }
 
         // F. Proactive Idle Provisioning & Endogenous Capability-Frontier Autonomy!
-        // Allow resuming calm autonomy after a brief 2s post-combat breather (recentCombatTicks <= 40)
-        // instead of freezing idle for 10 full seconds after every mob fight!
+        // Competes directly on the shared [0, 1] utility currency whenever not in urgent flee or high-threat combat
+        // (eliminates the old bestCombatTarget == null hard mutex so harmless trapped mobs cannot lock out fishing!).
         FoodProvisioner.FoodReserveProfile foodReserve = null;
-        if (survivalMode && recentCombatTicks <= 40 && bestCombatTarget == null && !bot.isPassenger()) {
+        boolean allowAutonomyCompetition = survivalMode && !urgentFlee && !bot.isPassenger()
+            && (bestCombatTarget == null ? recentCombatTicks <= 40 : (uCombat < 0.65 && (recentCombatTicks <= 40 || bestTargetREff < 0.35)));
+        if (allowAutonomyCompetition) {
             foodReserve = FoodProvisioner.analyzeInventory(bot.serverLevel(), bot);
             double rawProvision = foodProvisioner.evaluateUtility(bot.serverLevel(), bot, foodReserve);
             double uProvision = rawProvision > 0.0 ? applyBehaviorHysteresis(ActiveBehavior.FORAGE_FOOD, rawProvision) : 0.0;
@@ -2918,6 +2943,28 @@ public final class AgentController {
             if (live instanceof ServerPlayer sp && sp.isAlive()) return true;
         }
         return false;
+    }
+
+    /**
+     * Pure continuous Combat Utility U_combat in [0, 1]:
+     * Modulates threat urgency smoothly by Effective Threat Reachability R_eff(e) and bb.wCombat so
+     * trapped/unreachable ground NPCs fall naturally below fishing/autonomy without step rules,
+     * while Players (R_eff=1), rushing mobs, ranged mobs with LOS, and explicit orders dominate cleanly.
+     */
+    static double computeCombatUtility(
+        boolean isExplicit, boolean isThreat, double dist, double rEff, double survivalBarrier, double wCombat
+    ) {
+        double prox = UtilityCurves.linear(16.0 - dist, 0.0, 14.0) * 0.12;
+        double r = UtilityCurves.clamp01(rEff);
+        double raw;
+        if (isExplicit) {
+            raw = 0.84 + prox + survivalBarrier * 0.14;
+        } else {
+            double base = isThreat ? 0.74 : 0.58;
+            double threatWeight = 0.14 + 0.86 * r;
+            raw = (base + prox) * threatWeight + survivalBarrier * 0.18 * r;
+        }
+        return UtilityCurves.clamp01(raw * Math.min(1.2, Math.max(0.0, wCombat)));
     }
 
     static double applyHysteresisForTest(ActiveBehavior current, ActiveBehavior candidate, double rawUtility) {

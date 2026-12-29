@@ -81,6 +81,10 @@ public final class CombatBehavior {
     private int preEatFood = 0;
     private int steeringStuckTicks = 0;
     private Vec3 lastSteerCheckPos = Vec3.ZERO;
+    // 3D reach convergence tracker: detects sideways shore-strafing deadlocks even when self-displacement > 0!
+    @Nullable private UUID reachProgressTargetUuid = null;
+    private double bestObservedReachDist = Double.POSITIVE_INFINITY;
+    private int noReachProgressTicks = 0;
 
     // Coupled Mobility-Defense-Perception escape locomotion state
     private Vec3 smoothedEscapeDir = Vec3.ZERO;
@@ -157,6 +161,9 @@ public final class CombatBehavior {
         lastEatRemainingTicks = 0;
         eatGuardTicks = 0;
         steeringStuckTicks = 0;
+        reachProgressTargetUuid = null;
+        bestObservedReachDist = Double.POSITIVE_INFINITY;
+        noReachProgressTicks = 0;
         consecutiveEmptyHolds = 0;
         committedSwingCountdown = 0;
         spacingFeintTicks = 0;
@@ -551,13 +558,20 @@ public final class CombatBehavior {
         ServerLevel level = bot.serverLevel();
 
         activeCombatUuid = target.getUUID();
-        ctrl.markRecentCombat();
+        TacticalBlackboard.EntityBelief targetBelief = tbb.getBelief(target.getUUID());
+        boolean isExplicitTarget = target.getUUID().equals(bb.explicitAttackUuid);
+        double activeTargetREff = isExplicitTarget
+            ? 1.0
+            : TacticalBlackboard.computeEffectiveThreatReachability(
+                bot, target, targetBelief, (targetBelief == null || targetBelief.visibleNow) && hasPhysicalAttackLine(bot, target)
+            );
+        if (activeTargetREff >= 0.40) {
+            ctrl.markRecentCombat();
+        }
         tbb.refreshActiveCombat(target.getUUID());
         if (target instanceof ServerPlayer) {
             ctrl.checkPvpLowSupply(target);
         }
-
-        TacticalBlackboard.EntityBelief targetBelief = tbb.getBelief(target.getUUID());
 
         // Building-Area Etiquette + Physics-Derived Pillar Height Check:
         // Only pillar against low-vertical-mobility brutes when in wilderness (Phi < 0.40) AND physically feasible!
@@ -777,12 +791,22 @@ public final class CombatBehavior {
                 case KITE_POKE -> 4.6;
                 case DISENGAGE_COVER -> 8.5;
             };
-            // Phase 1 Plan -> Phase 2 Commit: decide pathfinder navigation vs context-steering BEFORE arbiter.commit()!
+            // Phase 1 Plan -> Phase 2 Commit: track BOTH self-displacement AND 3D reach convergence!
             if (bot.position().distanceToSqr(lastSteerCheckPos) < 0.04) {
                 steeringStuckTicks++;
             } else {
                 steeringStuckTicks = 0;
                 lastSteerCheckPos = bot.position();
+            }
+            if (!target.getUUID().equals(reachProgressTargetUuid) || reachDist <= 3.05) {
+                reachProgressTargetUuid = target.getUUID();
+                bestObservedReachDist = reachDist;
+                noReachProgressTicks = 0;
+            } else if (reachDist < bestObservedReachDist - 0.15) {
+                bestObservedReachDist = reachDist;
+                noReachProgressTicks = 0;
+            } else {
+                noReachProgressTicks++;
             }
 
             if (!canHitPhysically && reachDist <= 4.5) {
@@ -792,7 +816,9 @@ public final class CombatBehavior {
                     ? tc.pickTacticalMovePos(bot, target, finalStance, desiredDist, finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER, bb)
                     : null;
                 BlockPos navGoal = eqsGoal != null ? eqsGoal : target.blockPosition();
-                if (steeringStuckTicks > 18 && reachDist > 3.6) {
+                // Eliminates the 3.05m..3.60m dead zone & shore-strafe deadlock: escalate to 3D Pathfinder whenever
+                // outside real melee strike reach (> 3.05m) and 3D reach fails to converge!
+                if (reachDist > 3.05 && (noReachProgressTicks > 14 || steeringStuckTicks > 18)) {
                     ctrl.navigateToward(navGoal, false, false);
                 } else {
                     boolean wantCritJump = !suppressMainHand && !bot.isBlocking() && canHitPhysically && reachDist <= 3.15
@@ -837,6 +863,8 @@ public final class CombatBehavior {
             bot.attack(target);
             tbb.recordObservedSelfHit(target.getUUID(), estDmg);
             tc.notifyLandedHit();
+            noReachProgressTicks = 0;
+            bestObservedReachDist = Double.POSITIVE_INFINITY;
             if (finalChoice.entry() != null && finalChoice.entry().kind() == WeaponArsenal.WeaponKind.AXE && wasTargetBlocking) {
                 TacticalBlackboard.EntityBelief tb = tbb.getBelief(target.getUUID());
                 if (tb != null) {

@@ -302,7 +302,11 @@ public final class WeaponArsenal {
         }
         double curCharge = bot.getAttackStrengthScale(0.0f);
         int ticksSinceSwitch = Math.max(0, bot.tickCount - lastSwitchTick);
-        boolean forceMeleeRange = reachDist <= 4.2 && !airborneOrHigh && !holdingPreloadedNow;
+        double absDy = Math.abs(dy);
+        boolean targetInWater = target.isInWater();
+        boolean botInWater = bot.isInWater();
+        double meleeEngageTimeSec = computeMeleeEngagementTimeSec(reachDist, absDy, targetInWater, botInWater);
+        double rangedSuppressionFactor = rangedSuppressed ? 0.25 : 1.0;
 
         WeaponEntry bestEntry = null;
         WeaponMode bestMode = WeaponMode.MELEE;
@@ -322,8 +326,9 @@ public final class WeaponArsenal {
                 : (1.0 / (1.0 + curCharge * 0.38 + (ticksSinceSwitch < 18 ? (18 - ticksSinceSwitch) * 0.022 : 0.0)));
 
             if (isMeleeKind(e.kind)) {
-                double rawU = utilityMelee(e, reachDist, airborneOrHigh && !forceMeleeRange, safelyPillared, targetUndead, targetArthropod,
-                    targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount, bot.fallDistance, pShield);
+                double rawU = utilityMelee(e, reachDist, absDy, targetInWater, botInWater, airborneOrHigh, safelyPillared,
+                    targetUndead, targetArthropod, targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount,
+                    nearbyAllyCount, bot.fallDistance, pShield);
                 if (isL2) {
                     if (rawU > bestL2U) {
                         bestL2U = rawU;
@@ -343,10 +348,10 @@ public final class WeaponArsenal {
                     }
                 }
             }
-            if (forceMeleeRange) continue;
-            if (e.canThrowTrident() && !tridentReturnLocked && reachDist > 3.6) {
-                if (rangedSuppressed && !airborneOrHigh && hasHotbarMelee) continue;
-                double u = utilityTridentThrow(e, reachDist, airborneOrHigh, targetAquatic, isThunder) * empiricalHitFactor;
+            // Continuous expected-utility weapon competition across ALL ranges (NO hard 4.2m / 0.24 cutoffs!)
+            if (e.canThrowTrident() && !tridentReturnLocked && reachDist > 3.05) {
+                double u = utilityTridentThrow(e, reachDist, meleeEngageTimeSec, airborneOrHigh, targetAquatic, isThunder)
+                    * empiricalHitFactor * rangedSuppressionFactor;
                 if (isL2) {
                     if (u > bestL2U) {
                         bestL2U = u;
@@ -365,9 +370,8 @@ public final class WeaponArsenal {
                 }
             }
             if (e.kind == WeaponKind.BOW && arrows > 0) {
-                if ((rangedSuppressed || arrowFluidFactor < 0.24) && !airborneOrHigh && hasHotbarMelee) continue;
-                double u = utilityBow(e, reachDist, airborneOrHigh, arrows, targetFireImmune)
-                    * arrowFluidFactor * empiricalHitFactor;
+                double u = utilityBow(e, reachDist, meleeEngageTimeSec, airborneOrHigh, arrows, targetFireImmune)
+                    * arrowFluidFactor * empiricalHitFactor * rangedSuppressionFactor;
                 if (isL2) {
                     if (u > bestL2U) {
                         bestL2U = u;
@@ -386,9 +390,8 @@ public final class WeaponArsenal {
                 }
             }
             if (e.kind == WeaponKind.CROSSBOW && (e.charged || arrows > 0)) {
-                if ((rangedSuppressed || arrowFluidFactor < 0.24) && !airborneOrHigh && hasHotbarMelee) continue;
-                double u = utilityCrossbow(e, reachDist, airborneOrHigh, pShield, nearbyEnemyCount, safelyPillared)
-                    * arrowFluidFactor * empiricalHitFactor;
+                double u = utilityCrossbow(e, reachDist, meleeEngageTimeSec, airborneOrHigh, pShield, nearbyEnemyCount, safelyPillared)
+                    * arrowFluidFactor * empiricalHitFactor * rangedSuppressionFactor;
                 if (isL2) {
                     if (u > bestL2U) {
                         bestL2U = u;
@@ -419,10 +422,10 @@ public final class WeaponArsenal {
             return new WeaponChoice(inv.selected, WeaponMode.MELEE, null, 0.0, false);
         }
 
+        // Emergency mode flip ONLY when entering true melee strike reach (<= 3.05m) or target suddenly elevates!
         boolean emergencyModeFlip = (airborneOrHigh && lastSelectedMode == WeaponMode.MELEE && bestMode != WeaponMode.MELEE)
-            || (reachDist <= 3.3 && lastSelectedMode != WeaponMode.MELEE && lastSelectedMode != WeaponMode.SHIELD_BREAK
-                && (bestMode == WeaponMode.MELEE || bestMode == WeaponMode.SHIELD_BREAK))
-            || ((rangedSuppressed || arrowFluidFactor < 0.24) && lastSelectedMode != WeaponMode.MELEE && bestMode == WeaponMode.MELEE);
+            || (reachDist <= 3.05 && lastSelectedMode != WeaponMode.MELEE && lastSelectedMode != WeaponMode.SHIELD_BREAK
+                && (bestMode == WeaponMode.MELEE || bestMode == WeaponMode.SHIELD_BREAK));
 
         if (!emergencyModeFlip && currentEntry != null
             && (bestEntry.slot != currentEntry.slot || bestMode != lastSelectedMode)) {
@@ -473,10 +476,11 @@ public final class WeaponArsenal {
 
         WeaponEntry best = null;
         double bestU = -1.0;
+        double absDy = Math.abs(target.getY() - bot.getY());
         for (WeaponEntry e : entries) {
             if (e.slot >= 9 || !isMeleeKind(e.kind)) continue;
-            double u = utilityMelee(e, reachDist, false, safelyPillared, targetUndead, targetArthropod,
-                targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount,
+            double u = utilityMelee(e, reachDist, absDy, target.isInWater(), bot.isInWater(), false, safelyPillared,
+                targetUndead, targetArthropod, targetAquatic, targetFireImmune, isExplosive, nearbyEnemyCount, nearbyAllyCount,
                 bot.fallDistance, shieldBias);
             if (u > bestU) {
                 bestU = u;
@@ -523,8 +527,34 @@ public final class WeaponArsenal {
         return k == WeaponKind.SWORD || k == WeaponKind.AXE || k == WeaponKind.TRIDENT || k == WeaponKind.MACE;
     }
 
+    /**
+     * Continuous 3D Melee Engagement Time T_engage (seconds):
+     * Zero inside true strike reach (<= 3.05m); grows smoothly with approach distance, elevation gap, and water crossing.
+     */
+    public static double computeMeleeEngagementTimeSec(
+        double reachDist3d, double absDy, boolean targetInWater, boolean botInWater
+    ) {
+        if (reachDist3d <= 3.05) return 0.0;
+        double approachSec = Math.max(0.0, reachDist3d - 3.05) / 4.3;
+        double verticalSec = 0.55 * Math.max(0.0, absDy - 1.15);
+        double waterCrossSec = (targetInWater != botInWater) ? 0.90 : 0.0;
+        return approachSec + verticalSec + waterCrossSec;
+    }
+
+    /** Normalized IAUS [0, 1] melee range-engagement factor incorporating 3D approach & shore-water barrier cost. */
+    public static double computeMeleeRangeFactor(
+        double reachDist3d, double absDy, boolean targetInWater, boolean botInWater, boolean airborneOrHigh
+    ) {
+        if (airborneOrHigh) return 0.12;
+        double tEngage = computeMeleeEngagementTimeSec(reachDist3d, absDy, targetInWater, botInWater);
+        double engageFactor = 1.0 / (1.0 + 0.85 * tEngage);
+        double distFalloff = UtilityCurves.logistic(reachDist3d, 5.8, -0.55);
+        return UtilityCurves.clamp01(Math.min(engageFactor, distFalloff));
+    }
+
     private double utilityMelee(
-        WeaponEntry e, double dist, boolean airborneOrHigh, boolean safelyPillared,
+        WeaponEntry e, double dist, double absDy, boolean targetInWater, boolean botInWater,
+        boolean airborneOrHigh, boolean safelyPillared,
         boolean undead, boolean arthropod, boolean aquatic, boolean fireImmune,
         boolean isExplosive, int nearbyEnemies, int nearbyAllies, float fallDistance, double shieldBias
     ) {
@@ -555,7 +585,7 @@ public final class WeaponArsenal {
         }
 
         double dpsFactor = UtilityCurves.logistic(expectedEv, 11.0, 0.22);
-        double rangeFactor = airborneOrHigh ? 0.12 : UtilityCurves.logistic(dist, 5.8, -0.55);
+        double rangeFactor = computeMeleeRangeFactor(dist, absDy, targetInWater, botInWater, airborneOrHigh);
         double tacticFactor = 0.78;
         if (e.knockback > 0) {
             if (isExplosive) tacticFactor += 0.14 * Math.min(2, e.knockback);
@@ -567,21 +597,30 @@ public final class WeaponArsenal {
         return UtilityCurves.combine(dpsFactor, rangeFactor, UtilityCurves.clamp01(tacticFactor), e.durabilityMultiplier());
     }
 
-    private double utilityTridentThrow(WeaponEntry e, double dist, boolean airborneOrHigh, boolean aquatic, boolean isThunder) {
+    private double utilityTridentThrow(
+        WeaponEntry e, double dist, double meleeEngageTimeSec, boolean airborneOrHigh, boolean aquatic, boolean isThunder
+    ) {
         double dmg = 8.0 + (aquatic ? 2.5 * e.impaling : 0.0) + (isThunder && e.channeling > 0 ? 12.0 : 0.0);
         double powerFactor = UtilityCurves.logistic(dmg, 10.0, 0.25) * (0.72 + 0.08 * Math.min(3, e.loyalty));
         double rangeFactor = UtilityCurves.bell(dist, 13.0, 8.5);
-        if (dist <= 3.6) rangeFactor *= 0.25;
+        if (meleeEngageTimeSec > 0.35) {
+            rangeFactor = Math.max(rangeFactor, UtilityCurves.saturate(meleeEngageTimeSec, 1.1) * 0.88);
+        }
         if (airborneOrHigh) rangeFactor = Math.max(rangeFactor, 0.85);
         return UtilityCurves.combine(powerFactor, rangeFactor, e.durabilityMultiplier());
     }
 
-    private double utilityBow(WeaponEntry e, double dist, boolean airborneOrHigh, int arrows, boolean fireImmune) {
+    private double utilityBow(
+        WeaponEntry e, double dist, double meleeEngageTimeSec, boolean airborneOrHigh, int arrows, boolean fireImmune
+    ) {
         double mult = e.power > 0 ? (1.0 + 0.25 * (e.power + 1)) : 1.0;
         double dmg = 9.2 * mult + (!fireImmune && e.flame > 0 ? 4.5 : 0.0);
         // Dimensionally aligned with utilityMelee / utilityTridentThrow (3 core IAUS factors, no flat 0.85 penalty!)
         double powerFactor = UtilityCurves.logistic(dmg, 8.8, 0.24);
         double rangeFactor = UtilityCurves.logistic(dist, 5.8, 0.55);
+        if (meleeEngageTimeSec > 0.35) {
+            rangeFactor = Math.max(rangeFactor, UtilityCurves.saturate(meleeEngageTimeSec, 1.2) * 0.85);
+        }
         if (airborneOrHigh) rangeFactor = Math.max(rangeFactor, 0.92);
         double ammoFactor = e.infinity > 0 ? 1.0 : UtilityCurves.linear(arrows, 0.0, 6.0) * 0.55 + 0.45;
         double punchBonus = (e.punch > 0 && dist < 10.0) ? 1.10 : 1.0;
@@ -589,12 +628,18 @@ public final class WeaponArsenal {
         return UtilityCurves.combine(powerFactor, rangeFactor, readinessFactor);
     }
 
-    private double utilityCrossbow(WeaponEntry e, double dist, boolean airborneOrHigh, double shieldBias, int nearbyEnemies, boolean safelyPillared) {
+    private double utilityCrossbow(
+        WeaponEntry e, double dist, double meleeEngageTimeSec, boolean airborneOrHigh,
+        double shieldBias, int nearbyEnemies, boolean safelyPillared
+    ) {
         double loadSec = e.charged ? 0.0 : Math.max(0.25, 1.25 - 0.25 * e.quickCharge);
         double powerFactor = UtilityCurves.logistic(e.charged ? 18.0 : (11.0 / Math.max(0.6, loadSec + 0.45)), 11.0, 0.20);
         double rangeFactor = e.charged
             ? UtilityCurves.logistic(dist, 2.0, 0.45)
             : UtilityCurves.logistic(dist, 6.5, 0.55);
+        if (meleeEngageTimeSec > 0.35) {
+            rangeFactor = Math.max(rangeFactor, UtilityCurves.saturate(meleeEngageTimeSec, 1.2) * 0.85);
+        }
         if (airborneOrHigh) rangeFactor = Math.max(rangeFactor, 0.90);
         double enchantFactor = 0.72;
         if (e.multishot > 0 && nearbyEnemies >= 2) enchantFactor += 0.24;

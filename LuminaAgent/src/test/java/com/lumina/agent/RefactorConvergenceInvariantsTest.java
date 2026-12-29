@@ -596,4 +596,68 @@ class RefactorConvergenceInvariantsTest {
             new BridgeServer.SnapshotCacheKey(5L, 12L, "minecraft:overworld", -1, 0, false, 0, false), 1000L, 1050L, 200L),
             "Online -> offline transition must immediately invalidate snapshot cache");
     }
+
+    @Test
+    void continuousCapabilityManifoldEffectiveThreatAnd3dWeaponUtilityEliminateUnderwaterStandoff() {
+        // 1. Entity Capability Manifold: Player (block-manipulator) vs Ground NPC vs Ranged vs Flyer
+        ThreatProfile playerProf = new ThreatProfile(3.0, false, 0.95, 1.0, 0.30, false, true);
+        ThreatProfile zombieProf = new ThreatProfile(2.72, false, 0.35, 0.4, 0.23, false, false);
+        ThreatProfile skeletonProf = new ThreatProfile(2.5, true, 0.35, 0.6, 0.25, false, false);
+        ThreatProfile phantomProf = new ThreatProfile(2.4, false, 1.0, 0.5, 0.35, false, false);
+        assertEquals(1.0, playerProf.capabilityManifold(false), 1e-6);
+        assertEquals(0.0, zombieProf.capabilityManifold(true), 1e-6);
+        assertEquals(0.85, skeletonProf.capabilityManifold(true), 1e-6);
+        assertEquals(0.0, skeletonProf.capabilityManifold(false), 1e-6);
+        assertEquals(0.90, phantomProf.capabilityManifold(false), 1e-6);
+
+        // 2. Continuous Empirical Engagement Activity relaxation (no step timers!)
+        double act = 1.0;
+        for (int i = 0; i < 15; i++) {
+            act = TacticalBlackboard.updateEngagementActivity(act, 0.0, false, false, 1.0);
+        }
+        assertTrue(act < 0.22 && act >= 0.15, "Stalled target activity must smoothly relax toward 0.15 (got " + act + ")");
+        double recharged = TacticalBlackboard.updateEngagementActivity(act, 2.0, false, false, 1.0);
+        assertTrue(recharged > 0.85, "Real closing speed must rapidly recharge engagement activity (got " + recharged + ")");
+
+        // 3. Unified R_eff(e): Player vs Point-Blank Stationary Zombie vs Swelling Creeper vs Trapped Underwater Zombie
+        double rPlayerUnderwater = TacticalBlackboard.computeEffectiveThreatReachability(
+            3.35, 64.0, 61.5, false, true, true, false, 3.0, playerProf.capabilityManifold(true), act
+        );
+        assertEquals(1.0, rPlayerUnderwater, 1e-6, "Player in water remains full threat due to block-manipulation capability");
+
+        double rPointBlankZombie = TacticalBlackboard.computeEffectiveThreatReachability(
+            2.1, 64.0, 64.0, false, false, true, false, zombieProf.effectiveReach(), 0.0, act
+        );
+        assertTrue(rPointBlankZombie > 0.90,
+            "Point-blank zombie already swinging at 2.1m must stay high threat even when v_close=0 (got " + rPointBlankZombie + ")");
+
+        double rSwellingCreeper = TacticalBlackboard.computeEffectiveThreatReachability(
+            4.2, 64.0, 64.0, false, false, true, true, 2.5, 0.0, act
+        );
+        assertEquals(1.0, rSwellingCreeper, 1e-6, "Swelling Creeper standing still must remain R_eff=1.0");
+
+        double rTrappedUnderwaterZombie = TacticalBlackboard.computeEffectiveThreatReachability(
+            3.35, 64.0, 61.5, false, true, true, false, zombieProf.effectiveReach(), 0.0, act
+        );
+        assertTrue(rTrappedUnderwaterZombie < 0.12,
+            "Stalled underwater zombie 2.5m below dry shore must smoothly drop below 0.12 (got " + rTrappedUnderwaterZombie + ")");
+
+        // 4. Common-currency uCombat vs Fishing (~0.48): trapped underwater zombie yields cleanly to fishing!
+        double uFishingBaseline = 0.48;
+        double uTrappedZombie = AgentController.computeCombatUtility(false, true, 3.35, rTrappedUnderwaterZombie, 0.0, 1.0);
+        double uActivePlayer = AgentController.computeCombatUtility(false, true, 3.35, rPlayerUnderwater, 0.0, 1.0);
+        double uExplicitOrder = AgentController.computeCombatUtility(true, true, 3.35, rTrappedUnderwaterZombie, 0.0, 1.0);
+        assertTrue(uTrappedZombie < uFishingBaseline - 0.15,
+            "Trapped underwater zombie uCombat (" + uTrappedZombie + ") must fall cleanly below fishing (" + uFishingBaseline + ")");
+        assertTrue(uActivePlayer > uFishingBaseline + 0.30,
+            "Hostile player at 3.35m must dominate fishing (got " + uActivePlayer + ")");
+        assertTrue(uExplicitOrder > 0.85,
+            "Explicit attack command must remain high priority even on underwater targets");
+
+        // 5. 3D Melee Engagement Factor in IAUS [0, 1] scale
+        double fCloseDry = WeaponArsenal.computeMeleeRangeFactor(2.8, 0.1, false, false, false);
+        double fUnderwaterBank = WeaponArsenal.computeMeleeRangeFactor(3.4, 2.4, true, false, false);
+        assertTrue(fCloseDry > 0.80, "Within 3.05m dry strike reach melee factor must stay high (got " + fCloseDry + ")");
+        assertTrue(fUnderwaterBank < 0.45, "Beyond 3.05m across shore-water elevation gap melee factor must decay smoothly (got " + fUnderwaterBank + ")");
+    }
 }

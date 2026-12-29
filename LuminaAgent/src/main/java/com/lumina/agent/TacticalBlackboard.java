@@ -256,7 +256,14 @@ public final class TacticalBlackboard {
         public long pendingShotVerifyUntilMs = 0L;
         public long rangedSuppressedUntilMs = 0L;
 
-        public ThreatProfile profile = new ThreatProfile(2.5, false, 0.35, 0.4, 0.23, false);
+        // Continuous empirical engagement activity a_interact in [0.15, 1.0] (exponential relaxation, zero step timers!)
+        public double engagementActivity = 1.0;
+        public double lastActivityDist = Double.NaN;
+        public long lastActivityUpdateMs = 0L;
+        public long lastTrueHurtMeMs = 0L;
+        public boolean observedInWater = false;
+
+        public ThreatProfile profile = new ThreatProfile(2.5, false, 0.35, 0.4, 0.23, false, false);
         public final OpponentProfile habits = new OpponentProfile();
         public final SocialState social = new SocialState();
 
@@ -584,9 +591,12 @@ public final class TacticalBlackboard {
     public void recordObservedSelfHit(UUID targetUuid, double estimatedDmg) {
         EntityBelief b = beliefs.get(targetUuid);
         if (b != null) {
+            long now = System.currentTimeMillis();
             b.observedDamageTaken = Math.min(60.0, b.observedDamageTaken + Math.max(1.0, estimatedDmg));
-            b.lastSelfDamageAtMs = System.currentTimeMillis();
-            lastCombatHitMs = System.currentTimeMillis();
+            b.lastSelfDamageAtMs = now;
+            b.engagementActivity = 1.0;
+            b.lastActivityUpdateMs = now;
+            lastCombatHitMs = now;
         }
     }
 
@@ -599,6 +609,9 @@ public final class TacticalBlackboard {
             b.hostility = 1.0;
             b.highUrgency = true;
             b.lastDamagedMeMs = now;
+            b.lastTrueHurtMeMs = now;
+            b.engagementActivity = 1.0;
+            b.lastActivityUpdateMs = now;
         }
     }
 
@@ -644,6 +657,9 @@ public final class TacticalBlackboard {
         EntityBelief b = getOrCreateBelief(bot, attacker, now);
         long prevDamagedMeMs = b.lastDamagedMeMs;
         b.lastDamagedMeMs = now;
+        b.lastTrueHurtMeMs = now;
+        b.engagementActivity = 1.0;
+        b.lastActivityUpdateMs = now;
         b.lastKnownPos = attacker.position();
         b.uncertaintyRadius = cone == 2 ? 0.0 : 1.5;
 
@@ -900,6 +916,23 @@ public final class TacticalBlackboard {
                     b.habits.lastEnterLosMs = now;
                 }
                 boolean aimingRanged = !faintParticleOnly && isAimingRanged(le);
+                b.observedInWater = le.isInWater();
+                // Continuous empirical engagement activity update (zero step timers!):
+                // Charges rapidly on true damage exchange, ranged aim, or real 3D closing speed; decays smoothly when stuck.
+                double curDist3d = bot.position().distanceTo(observedPos);
+                double dtActSec = b.lastActivityUpdateMs > 0L
+                    ? Math.max(0.05, Math.min(1.5, (now - b.lastActivityUpdateMs) / 1000.0))
+                    : 0.05;
+                double deltaCloseRate = Double.isNaN(b.lastActivityDist) ? 0.0 : (b.lastActivityDist - curDist3d) / dtActSec;
+                Vec3 toBotDir = bot.position().subtract(observedPos);
+                double velCloseRate = toBotDir.lengthSqr() > 0.04
+                    ? observedVel.dot(toBotDir.normalize()) * 20.0
+                    : 0.0;
+                double netCloseSpeed = Math.max(deltaCloseRate, velCloseRate);
+                boolean recentExchange = (now - b.lastTrueHurtMeMs) <= 3_500L || (now - b.lastSelfDamageAtMs) <= 3_500L;
+                b.engagementActivity = updateEngagementActivity(b.engagementActivity, netCloseSpeed, aimingRanged, recentExchange, dtActSec);
+                b.lastActivityDist = curDist3d;
+                b.lastActivityUpdateMs = now;
                 boolean holdingAxe = !faintParticleOnly && main.getItem() instanceof AxeItem;
                 boolean raisingShield = !faintParticleOnly
                     && (le.isBlocking() || (le.isUsingItem() && le.getUseItem().getItem() instanceof ShieldItem));
@@ -1170,6 +1203,88 @@ public final class TacticalBlackboard {
             return cp != null && !cp.isEmpty();
         }
         return false;
+    }
+
+    /**
+     * Pure continuous exponential relaxation for empirical engagement activity a_interact in [0.15, 1.0]:
+     * Fast charge (tau=0.5s) on real closing, ranged aim, or damage exchange; smooth decay (tau=5.5s) when stalled.
+     */
+    public static double updateEngagementActivity(
+        double prevActivity, double netCloseSpeedBlocksPerSec, boolean aimingRanged, boolean recentExchange, double dtSec
+    ) {
+        double dt = Math.max(0.01, Math.min(2.0, dtSec));
+        boolean activePress = recentExchange || aimingRanged || netCloseSpeedBlocksPerSec >= 0.45;
+        double target = activePress ? 1.0 : 0.15;
+        double tau = activePress ? 0.50 : 5.50;
+        double next = target + (prevActivity - target) * Math.exp(-dt / tau);
+        return Math.max(0.15, UtilityCurves.clamp01(next));
+    }
+
+    /**
+     * Unified Continuous Effective Threat Reachability R_eff(e) in [0, 1]:
+     * - Inside-envelope immediate threat I_in: never discounted by v_close or water (protects point-blank attackers & swelling Creepers!).
+     * - Capability manifold kappa_cap: Players (1.0) bypass terrain barriers; ground NPCs (0.0) scale by terrain * engagementActivity.
+     */
+    public static double computeEffectiveThreatReachability(
+        double dist3d,
+        double botY,
+        double targetY,
+        boolean botInWater,
+        boolean targetInWater,
+        boolean hasPhysicalAttackLine,
+        boolean imminentExplosive,
+        double enemyReach,
+        double capabilityManifold,
+        double engagementActivity
+    ) {
+        double insideEnvelope = 0.0;
+        if (imminentExplosive && dist3d <= 6.5) {
+            insideEnvelope = 1.0;
+        } else if (hasPhysicalAttackLine) {
+            insideEnvelope = UtilityCurves.logistic(dist3d, Math.max(1.8, enemyReach), -5.0);
+        }
+
+        double climbGap = Math.max(0.0, botY - targetY);
+        double verticalFactor = Math.exp(-0.55 * Math.max(0.0, climbGap - 1.0));
+        double waterBarrier = (targetInWater && !botInWater) ? 0.45 : 1.0;
+        double rTerrain = UtilityCurves.clamp01(verticalFactor * waterBarrier);
+
+        double cap = UtilityCurves.clamp01(capabilityManifold);
+        double act = Math.max(0.15, UtilityCurves.clamp01(engagementActivity));
+        double externalReach = cap + (1.0 - cap) * rTerrain * act;
+
+        return UtilityCurves.clamp01(Math.max(insideEnvelope, externalReach));
+    }
+
+    /** Convenience overload computing R_eff(e) for a live perceived target entity. */
+    public static double computeEffectiveThreatReachability(
+        AgentPlayer bot, LivingEntity target, @Nullable EntityBelief belief, boolean hasPhysicalAttackLine
+    ) {
+        if (bot == null || target == null) return 0.0;
+        double dist3d = bot.getController().distanceToHitbox(target);
+        ThreatProfile prof = belief != null ? belief.profile : ThreatProfile.infer(target);
+        boolean hasRangedLos = (belief != null ? belief.visibleNow : true) && hasPhysicalAttackLine;
+        double cap = prof.capabilityManifold(hasRangedLos);
+        boolean boom = prof.isImminentExplosion(target);
+        double act = belief != null ? belief.engagementActivity : 1.0;
+        return computeEffectiveThreatReachability(
+            dist3d, bot.getY(), target.getY(), bot.isInWater(), target.isInWater(),
+            hasPhysicalAttackLine, boom, prof.effectiveReach(), cap, act
+        );
+    }
+
+    /** Convenience overload computing R_eff(e) directly from an EntityBelief (used by Danger Ring). */
+    public static double computeEffectiveThreatReachability(
+        AgentPlayer bot, EntityBelief b, long nowMs
+    ) {
+        if (bot == null || b == null) return 0.0;
+        Vec3 pos = b.predictedPos(nowMs);
+        double dist3d = bot.position().distanceTo(pos);
+        double cap = b.profile.capabilityManifold(b.visibleNow);
+        return computeEffectiveThreatReachability(
+            dist3d, bot.getY(), pos.y, bot.isInWater(), b.observedInWater,
+            b.visibleNow, false, b.profile.effectiveReach(), cap, b.engagementActivity
+        );
     }
 
     /**

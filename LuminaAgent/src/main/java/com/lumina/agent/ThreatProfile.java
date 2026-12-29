@@ -21,8 +21,17 @@ public record ThreatProfile(
     double verticalMobility,
     double burstThreat,
     double speed,
-    boolean explosive
+    boolean explosive,
+    boolean canManipulateBlocks
 ) {
+    /** Backwards-compatible 6-arg constructor (defaults to non-block-manipulating NPC). */
+    public ThreatProfile(
+        double effectiveReach, boolean hasRanged, double verticalMobility,
+        double burstThreat, double speed, boolean explosive
+    ) {
+        this(effectiveReach, hasRanged, verticalMobility, burstThreat, speed, explosive, false);
+    }
+
     /** Centralized trait inference — the single place allowed to inspect mob archetype traits. */
     public static ThreatProfile infer(LivingEntity le) {
         double speed = 0.23;
@@ -41,10 +50,12 @@ public record ThreatProfile(
             || main.getItem() instanceof CrossbowItem
             || main.getItem() instanceof TridentItem;
         boolean hasRanged = holdingRanged || (le instanceof RangedAttackMob);
+        boolean canManipulateBlocks = (le instanceof net.minecraft.world.entity.player.Player);
 
         // Vertical mobility estimate: flyers/climbers/players vs heavy ground brutes
         double verticalMobility = 0.35;
         if (le.isNoGravity()) verticalMobility = 1.0;
+        else if (canManipulateBlocks) verticalMobility = 0.95;
         else if (le.getBbHeight() >= 2.3 && speed <= 0.28) verticalMobility = 0.1; // heavy bruiser cannot jump/pillar
         else if (speed > 0.30) verticalMobility = 0.65;
 
@@ -55,7 +66,21 @@ public record ThreatProfile(
             ? 2.2
             : UtilityCurves.clamp01((atkDmg + (hasRanged ? 4.0 : 0.0)) / 18.0) * 1.6;
 
-        return new ThreatProfile(effectiveReach, hasRanged, verticalMobility, burstThreat, speed, explosive);
+        return new ThreatProfile(effectiveReach, hasRanged, verticalMobility, burstThreat, speed, explosive, canManipulateBlocks);
+    }
+
+    /**
+     * Entity Capability Manifold kappa_cap in [0, 1]:
+     * - Players (canManipulateBlocks) can pillar, bridge, dig, and pearl -> 1.0 (Euclidean distance is real threat).
+     * - Flying/no-gravity mobs bypass ground obstacles -> 0.90.
+     * - Ranged entities with direct LOS project threat across water/elevation -> 0.85.
+     * - Ground melee NPCs are bounded by jump height, water drag, and pathing -> 0.0.
+     */
+    public double capabilityManifold(boolean hasRangedLos) {
+        if (canManipulateBlocks) return 1.0;
+        if (verticalMobility >= 0.90) return 0.90;
+        if (hasRanged && hasRangedLos) return 0.85;
+        return 0.0;
     }
 
     /** Normalized base power rating derived from physical threat attributes (no magic mob-type switch). */
