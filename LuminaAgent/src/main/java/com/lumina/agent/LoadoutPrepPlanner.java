@@ -20,6 +20,7 @@ import net.minecraft.world.item.ShieldItem;
 import net.minecraft.world.item.SwordItem;
 import net.minecraft.world.item.TippedArrowItem;
 import net.minecraft.world.item.TridentItem;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -106,12 +107,27 @@ public final class LoadoutPrepPlanner {
     }
 
     /**
-     * Fast emergency 1-tick 'F'-key swap ONLY from hotbar (0..8) -> Offhand when critically endangered in tight melee!
+     * Hysteresis band for E-key offhand Totem vs Shield preference based on dimensionless lethality risk.
+     * Switches to Totem at {@code risk >= 0.55}; only swaps back to Shield once {@code risk <= 0.30 && hpRatio >= 0.65}.
+     */
+    static boolean shouldPreferOffhandTotem(boolean currentlyHoldingTotem, double totemRiskIndex, double hpRatio) {
+        if (currentlyHoldingTotem) {
+            return !(totemRiskIndex <= 0.30 && hpRatio >= 0.65);
+        }
+        return totemRiskIndex >= 0.55;
+    }
+
+    /**
+     * Fast emergency 1-tick 'F'-key swap ONLY from hotbar (0..8) -> Offhand when critically endangered!
+     * Driven by unified {@link CombatSurvivalMath#computeLiveTotemRiskIndex} (vanilla armor/EPF + armor-bypassing fall burst).
      * Never reaches into backpack 9..35 without opening GUI, and strictly arbitrates through ChannelArbiter.
      */
-    private static void submitEmergencyHotbarFKeyTotem(AgentPlayer bot, ChannelArbiter arbiter) {
+    private static void submitEmergencyHotbarFKeyTotem(
+        AgentPlayer bot, @Nullable TacticalBlackboard tbb, ChannelArbiter arbiter
+    ) {
         if (bot.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) return;
-        if (bot.getHealth() > 8.5f && bot.fallDistance <= 5.0f) return;
+        double risk = CombatSurvivalMath.computeLiveTotemRiskIndex(bot, tbb);
+        if (risk < 0.72) return;
         Inventory inv = bot.getInventory();
         int totemSlot = -1;
         for (int hot = 0; hot < 9; hot++) {
@@ -162,11 +178,12 @@ public final class LoadoutPrepPlanner {
         WorkstationSession screenSession, ChannelArbiter arbiter
     ) {
         // Never interrupt active item consumption (eating food / drawing bow) unless critically saving with Totem!
-        if (bot.isUsingItem() && !loadingTippedCrossbow && bot.getHealth() > 6.5f && bot.fallDistance <= 5.0f) {
+        double liveTotemRisk = CombatSurvivalMath.computeLiveTotemRiskIndex(bot, tbb);
+        if (bot.isUsingItem() && !loadingTippedCrossbow && liveTotemRisk < 0.80) {
             return false;
         }
         // 1. Instant hotbar 'F'-key reflex (100% legal vanilla keybind, arbitrated via ChannelArbiter.OFFHAND)
-        submitEmergencyHotbarFKeyTotem(bot, arbiter);
+        submitEmergencyHotbarFKeyTotem(bot, tbb, arbiter);
 
         // Strict ScreenMode mutual exclusion: never open E-key GUI while a Container/Workstation screen is open!
         if (screenSession != null && screenSession.getScreenMode() == WorkstationSession.ScreenMode.CONTAINER_MENU) {
@@ -228,7 +245,7 @@ public final class LoadoutPrepPlanner {
         if (demandSlot < 9 && !wantRepair2x2 && --scanCooldown > 0) return false;
         scanCooldown = (demandSlot >= 9 || wantRepair2x2) ? 2 : 16;
 
-        List<SlotAction> desired = planAdaptiveSwaps(bot, arsenal, demandSlot);
+        List<SlotAction> desired = planAdaptiveSwaps(bot, tbb, arsenal, demandSlot);
         boolean needConsolidate = safeTicks >= 60 && hasConsolidatablePartialStacksInL2(bot.getInventory());
         if (desired.isEmpty() && !needConsolidate && !wantRepair2x2) {
             requestedL2FetchSlot = -1;
@@ -317,7 +334,7 @@ public final class LoadoutPrepPlanner {
      * and naturally moves L2-transparent ammo (regular/spectral arrows) and duplicate buckets out of L1!
      */
     private List<SlotAction> planAdaptiveSwaps(
-        AgentPlayer bot, WeaponArsenal arsenal, int demandFetchSlot
+        AgentPlayer bot, @Nullable TacticalBlackboard tbb, WeaponArsenal arsenal, int demandFetchSlot
     ) {
         Inventory inv = bot.getInventory();
         List<SlotAction> plan = new ArrayList<>(6);
@@ -344,16 +361,16 @@ public final class LoadoutPrepPlanner {
             }
         }
 
-        // B. Offhand Totem (HP <= 10) or Shield (HP > 10)
+        // B. Offhand Totem vs Shield driven by unified lethality risk index with clean hysteresis band
         ItemStack off = bot.getOffhandItem();
-        boolean wantTotem = bot.getHealth() <= 10.0f;
-        if (wantTotem && !off.is(Items.TOTEM_OF_UNDYING)) {
+        boolean holdingTotem = off.is(Items.TOTEM_OF_UNDYING);
+        double totemRisk = CombatSurvivalMath.computeLiveTotemRiskIndex(bot, tbb);
+        double hpRatio = (bot.getHealth() + bot.getAbsorptionAmount()) / Math.max(1.0, bot.getMaxHealth());
+        boolean wantTotem = shouldPreferOffhandTotem(holdingTotem, totemRisk, hpRatio);
+        if (wantTotem && !holdingTotem) {
             int totem = findInAll(inv, st -> st.is(Items.TOTEM_OF_UNDYING));
             if (totem >= 0) plan.add(new SlotAction(totem, 40));
-        } else if (!wantTotem && !(off.getItem() instanceof ShieldItem) && !off.is(Items.TOTEM_OF_UNDYING)) {
-            int shield = findInAll(inv, st -> st.getItem() instanceof ShieldItem && (st.getMaxDamage() - st.getDamageValue()) > 5);
-            if (shield >= 0) plan.add(new SlotAction(shield, 40));
-        } else if (bot.getHealth() >= 15.5f && off.is(Items.TOTEM_OF_UNDYING)) {
+        } else if (!wantTotem && !(off.getItem() instanceof ShieldItem)) {
             int shield = findInAll(inv, st -> st.getItem() instanceof ShieldItem && (st.getMaxDamage() - st.getDamageValue()) > 5);
             if (shield >= 0) plan.add(new SlotAction(shield, 40));
         }

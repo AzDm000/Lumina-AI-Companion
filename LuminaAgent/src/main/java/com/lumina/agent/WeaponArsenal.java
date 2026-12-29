@@ -628,6 +628,14 @@ public final class WeaponArsenal {
         return UtilityCurves.combine(powerFactor, rangeFactor, readinessFactor);
     }
 
+    static double computeCrossbowReloadExposureFactor(
+        boolean charged, boolean safelyPillared, double loadSec, double meleeEngageTimeSec
+    ) {
+        if (charged || safelyPillared) return 1.0;
+        double exposure = UtilityCurves.logistic(loadSec - meleeEngageTimeSec, 0.0, 2.6);
+        return 1.0 - 0.34 * exposure;
+    }
+
     private double utilityCrossbow(
         WeaponEntry e, double dist, double meleeEngageTimeSec, boolean airborneOrHigh,
         double shieldBias, int nearbyEnemies, boolean safelyPillared
@@ -644,7 +652,7 @@ public final class WeaponArsenal {
         double enchantFactor = 0.72;
         if (e.multishot > 0 && nearbyEnemies >= 2) enchantFactor += 0.24;
         if (e.piercing > 0) enchantFactor += 0.28 * shieldBias + (nearbyEnemies >= 2 ? 0.12 : 0.0);
-        if (!e.charged && dist < 6.0 && !safelyPillared) enchantFactor -= 0.25;
+        enchantFactor *= computeCrossbowReloadExposureFactor(e.charged, safelyPillared, loadSec, meleeEngageTimeSec);
         return UtilityCurves.combine(powerFactor, rangeFactor, UtilityCurves.clamp01(enchantFactor), e.durabilityMultiplier());
     }
 

@@ -749,10 +749,10 @@ public final class CombatBehavior {
                     bot.getInventory().selected = finalChoice.slot();
                 }
 
-                // Deterministic fast-combo poke (0.86f) when an unshielded opponent rushes aggressively; otherwise full 0.98f swing!
-                float minCharge = (tc.getCurrentIntent() == TacticalCombatSystem.OpponentIntent.AGGRESSIVE_RUSH
-                    && finalChoice.mode() != WeaponArsenal.WeaponMode.SHIELD_BREAK)
-                    ? 0.86f : 0.98f;
+                // Smoothly tighten swing charge threshold from 0.98f toward 0.86f proportional to opponent rush posterior!
+                float minCharge = (finalChoice.mode() != WeaponArsenal.WeaponMode.SHIELD_BREAK)
+                    ? (float) (0.98 - 0.12 * tc.getIntentProbability(TacticalCombatSystem.OpponentIntent.AGGRESSIVE_RUSH))
+                    : 0.98f;
 
                 if (committedSwingCountdown > 0) {
                     inCriticalMicroFrame = true;

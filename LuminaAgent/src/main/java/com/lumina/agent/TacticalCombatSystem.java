@@ -57,6 +57,7 @@ public final class TacticalCombatSystem {
     private double emaVerticalGain = 0.0;
     private int rangedHoldTicks = 0;
     private int healSuspectTicks = 0;
+    private final EnumMap<OpponentIntent, Double> intentPosterior = createNeutralIntentDistribution();
     private OpponentIntent currentIntent = OpponentIntent.NEUTRAL;
     private CombatStance currentStance = CombatStance.DUEL_TRADE;
     private int stanceLockTicks = 0;
@@ -428,6 +429,59 @@ public final class TacticalCombatSystem {
         return smoothLookAtAngles(bot, goalYaw, goalPitch, 8.0f);
     }
 
+    private static EnumMap<OpponentIntent, Double> createNeutralIntentDistribution() {
+        EnumMap<OpponentIntent, Double> m = new EnumMap<>(OpponentIntent.class);
+        for (OpponentIntent oi : OpponentIntent.values()) m.put(oi, oi == OpponentIntent.NEUTRAL ? 1.0 : 0.0);
+        return m;
+    }
+
+    /**
+     * Pure continuous Logit -> Softmax opponent intent likelihood distribution (no hard if-else waterfall!).
+     * Allows overlapping signals (e.g., retreating while taking high ground) to coexist smoothly.
+     */
+    public static EnumMap<OpponentIntent, Double> computeIntentSoftmax(
+        int healSuspectTicks,
+        double emaRadialVel,
+        double dist,
+        double emaVerticalGain,
+        double targetMinusBotY,
+        int rangedHoldTicks
+    ) {
+        double zHeal = 2.8 * UtilityCurves.logistic(healSuspectTicks, 10.0, 0.34)
+            + 2.2 * UtilityCurves.logistic(-emaRadialVel, 0.09, 24.0) * UtilityCurves.logistic(dist, 4.5, 0.70)
+            - 0.35;
+        double zTerrain = 2.6 * UtilityCurves.logistic(emaVerticalGain, 0.10, 22.0)
+            + 2.4 * UtilityCurves.logistic(targetMinusBotY, 2.1, 1.45)
+            - 0.35;
+        double zKite = 2.8 * UtilityCurves.logistic(rangedHoldTicks, 9.0, 0.30) * UtilityCurves.logistic(dist, 4.0, 0.70)
+            - 0.25;
+        double zRush = 2.8 * UtilityCurves.logistic(emaRadialVel, 0.07, 28.0) * UtilityCurves.logistic(dist, 10.5, -0.45)
+            - 0.25;
+        double zNeutral = 0.85;
+
+        double temp = 0.65;
+        double[] logits = { zNeutral / temp, zRush / temp, zHeal / temp, zKite / temp, zTerrain / temp };
+        double maxL = Double.NEGATIVE_INFINITY;
+        for (double l : logits) if (l > maxL) maxL = l;
+
+        double sum = 0.0;
+        double[] exps = new double[logits.length];
+        for (int i = 0; i < logits.length; i++) {
+            exps[i] = Math.exp(logits[i] - maxL);
+            sum += exps[i];
+        }
+        EnumMap<OpponentIntent, Double> probs = new EnumMap<>(OpponentIntent.class);
+        OpponentIntent[] vals = OpponentIntent.values();
+        for (int i = 0; i < vals.length; i++) {
+            probs.put(vals[i], exps[i] / Math.max(1e-9, sum));
+        }
+        return probs;
+    }
+
+    public double getIntentProbability(OpponentIntent intent) {
+        return intentPosterior.getOrDefault(intent, 0.0);
+    }
+
     public OpponentIntent getCurrentIntent() {
         return currentIntent;
     }
@@ -443,7 +497,7 @@ public final class TacticalCombatSystem {
     public void updateOpponentIntent(AgentPlayer bot, @Nullable LivingEntity target, TacticalBlackboard tbb) {
         if (target == null || !target.isAlive()) {
             trackedOpponentUuid = null;
-            currentIntent = OpponentIntent.NEUTRAL;
+            resetIntentPosterior();
             return;
         }
         TacticalBlackboard.EntityBelief belief = tbb.getBelief(target.getUUID());
@@ -463,6 +517,7 @@ public final class TacticalCombatSystem {
             emaVerticalGain = 0.0;
             rangedHoldTicks = 0;
             healSuspectTicks = 0;
+            resetIntentPosterior();
         } else {
             double radial = prevTargetDist - dist;
             double dy = perceivedPos.y - prevTargetY;
@@ -486,17 +541,41 @@ public final class TacticalCombatSystem {
             healSuspectTicks = Math.max(0, healSuspectTicks - 2);
         }
 
-        if (healSuspectTicks >= 12 || (emaRadialVel < -0.10 && dist > 4.5)) {
-            currentIntent = OpponentIntent.RETREATING_HEAL;
-        } else if (emaVerticalGain > 0.12 || (perceivedPos.y - bot.getY()) >= 2.3) {
-            currentIntent = OpponentIntent.TERRAIN_EXPLOIT;
-        } else if (rangedHoldTicks >= 10 && dist >= 4.5) {
-            currentIntent = OpponentIntent.KITING_POKE;
-        } else if (emaRadialVel > 0.08 && dist < 10.0) {
-            currentIntent = OpponentIntent.AGGRESSIVE_RUSH;
-        } else {
-            currentIntent = OpponentIntent.NEUTRAL;
+        // Continuous Softmax posterior + EMA smoothing (eliminates brittle if-else cascade & boundary ping-pong)
+        EnumMap<OpponentIntent, Double> obs = computeIntentSoftmax(
+            healSuspectTicks, emaRadialVel, dist, emaVerticalGain, perceivedPos.y - bot.getY(), rangedHoldTicks
+        );
+        double alpha = 0.25;
+        double norm = 0.0;
+        for (OpponentIntent oi : OpponentIntent.values()) {
+            double blended = (1.0 - alpha) * intentPosterior.getOrDefault(oi, 0.0) + alpha * obs.getOrDefault(oi, 0.0);
+            intentPosterior.put(oi, blended);
+            norm += blended;
         }
+        if (norm > 1e-9) {
+            for (OpponentIntent oi : OpponentIntent.values()) {
+                intentPosterior.put(oi, intentPosterior.get(oi) / norm);
+            }
+        }
+        // MAP label with mild probability hysteresis (+0.08) for stable S2 snapshot reporting
+        OpponentIntent best = currentIntent;
+        double curP = intentPosterior.getOrDefault(currentIntent, 0.0);
+        double bestP = curP;
+        for (OpponentIntent oi : OpponentIntent.values()) {
+            double p = intentPosterior.getOrDefault(oi, 0.0);
+            if (p > bestP && (oi == currentIntent || p >= curP + 0.08)) {
+                bestP = p;
+                best = oi;
+            }
+        }
+        currentIntent = best;
+    }
+
+    private void resetIntentPosterior() {
+        for (OpponentIntent oi : OpponentIntent.values()) {
+            intentPosterior.put(oi, oi == OpponentIntent.NEUTRAL ? 1.0 : 0.0);
+        }
+        currentIntent = OpponentIntent.NEUTRAL;
     }
 
     public CombatStance evaluateStance(
@@ -549,19 +628,23 @@ public final class TacticalCombatSystem {
         double encirl = encirclementIndex;
         double stalemateFatigue = computePvpStalemateFatigue(pvpStalemateTicks);
 
+        double pHeal = getIntentProbability(OpponentIntent.RETREATING_HEAL);
+        double pKiteOrTerrain = getIntentProbability(OpponentIntent.KITING_POKE)
+            + getIntentProbability(OpponentIntent.TERRAIN_EXPLOIT);
+
         EnumMap<CombatStance, Double> scores = new EnumMap<>(CombatStance.class);
         scores.put(CombatStance.DISENGAGE_COVER,
             UtilityCurves.clamp01(lowSelfHp * 0.85 + encirl * 0.35 + (1.0 - risk) * 0.18
                 + (bb != null ? bb.effectiveCoverBias() * 0.25 : 0.0)
-                + (selfHp < 11.0 ? stalemateFatigue * 0.30 : 0.0)));
+                + lowSelfHp * stalemateFatigue * 0.35));
         scores.put(CombatStance.PRESSURE,
             UtilityCurves.clamp01(0.28 + highSelfHp * lowEnemyHp * 0.55
-                + (currentIntent == OpponentIntent.RETREATING_HEAL ? 0.42 : 0.0)
+                + pHeal * 0.45
                 + (aggression - 0.5) * 0.45 + distClose * 0.15 - lowSelfHp * 0.40 + (composure - 0.75) * 0.25
-                + (selfHp >= 11.0 ? stalemateFatigue * 0.38 : 0.0)));
+                + highSelfHp * stalemateFatigue * 0.40));
         scores.put(CombatStance.KITE_POKE,
             UtilityCurves.clamp01(0.22 + (isRangedMode ? 0.52 : 0.0)
-                + (currentIntent == OpponentIntent.KITING_POKE || currentIntent == OpponentIntent.TERRAIN_EXPLOIT ? distFar * 0.32 : 0.0)
+                + distFar * 0.35 * pKiteOrTerrain
                 + (belief != null ? belief.habits.rangedRate * 0.20 : 0.0)
                 - (mode == WeaponArsenal.WeaponMode.SHIELD_BREAK ? 0.25 : 0.0)
                 - stalemateFatigue * 0.35));
@@ -648,8 +731,11 @@ public final class TacticalCombatSystem {
             axeReactionDelayTicks = 0;
         }
 
+        double pHeal = getIntentProbability(OpponentIntent.RETREATING_HEAL);
+        double pRush = getIntentProbability(OpponentIntent.AGGRESSIVE_RUSH);
+
         // Human commitment delay: takes ~4 ticks (200ms) after perceiving axe to consciously drop shield (can be baited!)
-        if (axeReactionDelayTicks >= 4 || currentIntent == OpponentIntent.RETREATING_HEAL) {
+        if (axeReactionDelayTicks >= 4 || pHeal >= 0.72) {
             return ShieldIntent.NONE_RESET;
         }
 
@@ -664,9 +750,22 @@ public final class TacticalCombatSystem {
             }
         }
 
+        // Continuous EHP-aware melee shield evaluation: compares 0.5s expected net incoming damage vs swing opportunity cost
         boolean perceivedSwing = tbb != null && tbb.perceptionQueue.didPerceiveSwingRecently(target.getUUID(), now, 450L);
-        if (reachDist <= 3.8 && bot.getHealth() < 13.5f && bot.getAttackStrengthScale(0.0f) < 0.65f
-            && (currentIntent == OpponentIntent.AGGRESSIVE_RUSH || perceivedSwing)) {
+        double rawHalfSecDmg = (target instanceof net.minecraft.server.level.ServerPlayer)
+            ? (belief != null ? 6.0 + belief.gearScore * 2.2 : 8.0)
+            : (belief != null ? Math.max(3.5, belief.profile.burstThreat() * 6.5) : 4.5);
+        double netHalfSecDmg = CombatSurvivalMath.netDamageToEntity(bot, rawHalfSecDmg);
+        double shieldMargin = CombatSurvivalMath.computeMeleeShieldMargin(
+            netHalfSecDmg,
+            bot.getHealth() + bot.getAbsorptionAmount(),
+            bot.getAttackStrengthScale(0.0f),
+            reachDist,
+            pRush,
+            pHeal,
+            perceivedSwing
+        );
+        if (shieldMargin > 0.0) {
             return ShieldIntent.MELEE;
         }
 

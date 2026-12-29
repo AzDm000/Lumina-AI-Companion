@@ -781,4 +781,102 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(pSealedDeepslate > pSealedShallow,
             "Deepslate layer (y=-30) must apply higher tortuosity reserve than shallow stone (y=34)");
     }
+
+    @Test
+    void continuousSurvivalMathSoftmaxIntentDistanceStorageAndStalemateInvariants() {
+        // 1. Vanilla CombatRules armor + toughness + Protection EPF + armor-bypassing fall lethality
+        double nakedDmg = CombatSurvivalMath.netDamageAfterArmorAndProtection(10.0, 0.0, 0.0, 0);
+        double diamondProt4Dmg = CombatSurvivalMath.netDamageAfterArmorAndProtection(10.0, 20.0, 8.0, 16);
+        assertEquals(10.0, nakedDmg, 1e-6);
+        assertTrue(diamondProt4Dmg > 0.9 && diamondProt4Dmg < 1.25,
+            "Diamond Prot IV must mitigate 10 raw dmg to ~1.08 net (got " + diamondProt4Dmg + ")");
+
+        double nakedRisk = CombatSurvivalMath.computeTotemRiskIndex(10.0, 0.0, 0.0, nakedDmg);
+        double armoredRisk = CombatSurvivalMath.computeTotemRiskIndex(10.0, 0.0, 0.0, diamondProt4Dmg);
+        assertTrue(nakedRisk >= 0.72, "Naked 10 HP facing 10 raw dmg must trigger emergency Totem (" + nakedRisk + ")");
+        assertTrue(armoredRisk < 0.20, "Diamond Prot IV 10 HP facing 10 raw dmg must NOT panic-swap Totem (" + armoredRisk + ")");
+
+        // Fall damage bypasses armor (only Protection EPF=16 -> 0.36x)
+        double fallNet = CombatSurvivalMath.predictImminentFallNetDamage(24.0, -0.5, 0.36, 1.0, 0, false);
+        double fallRisk = CombatSurvivalMath.computeTotemRiskIndex(10.0, 0.0, fallNet, 0.0);
+        assertTrue(fallRisk >= 0.72, "Armored 10 HP in a 24-block fall must still trigger emergency Totem (" + fallRisk + ")");
+
+        // Hysteresis band for offhand Totem <-> Shield
+        assertFalse(LoadoutPrepPlanner.shouldPreferOffhandTotem(false, 0.45, 0.70), "Below 0.55 enter threshold stays Shield");
+        assertTrue(LoadoutPrepPlanner.shouldPreferOffhandTotem(false, 0.60, 0.55), "At >=0.55 switches to Totem");
+        assertTrue(LoadoutPrepPlanner.shouldPreferOffhandTotem(true, 0.40, 0.75), "Inside hysteresis band keeps Totem");
+        assertFalse(LoadoutPrepPlanner.shouldPreferOffhandTotem(true, 0.20, 0.75), "Low risk + recovered HP returns to Shield");
+
+        // 2. EHP-aware melee reactive shield margin
+        double nakedShieldMargin = CombatSurvivalMath.computeMeleeShieldMargin(6.0, 14.0, 0.35, 3.0, 0.85, 0.05, true);
+        double armoredShieldMargin = CombatSurvivalMath.computeMeleeShieldMargin(0.9, 12.0, 0.45, 3.0, 0.85, 0.05, true);
+        double fullChargeShieldMargin = CombatSurvivalMath.computeMeleeShieldMargin(2.5, 16.0, 0.98, 3.0, 0.85, 0.05, true);
+        assertTrue(nakedShieldMargin > 0.0, "Naked 14 HP mid-cooldown under heavy rush must raise shield (" + nakedShieldMargin + ")");
+        assertTrue(armoredShieldMargin < 0.0, "Armored 12 HP taking scratch damage should keep swinging (" + armoredShieldMargin + ")");
+        assertTrue(fullChargeShieldMargin < 0.0, "Full swing charge should not cancel for moderate damage (" + fullChargeShieldMargin + ")");
+
+        // 3. Unified TTK hunting survival margin
+        double armoredAxeVsSkeleton = CombatSurvivalMath.computeHuntSurvivalMargin(12.0, 0.0, 7.2, 20.0, 0.65, 2.2);
+        double nakedHurtVsSkeleton = CombatSurvivalMath.computeHuntSurvivalMargin(11.0, 0.0, 9.6, 20.0, 2.6, 2.7);
+        assertTrue(armoredAxeVsSkeleton >= 2.2, "Armored axe hunter vs Skeleton must be favorable (" + armoredAxeVsSkeleton + ")");
+        assertTrue(nakedHurtVsSkeleton < 2.2, "Naked low-HP rush vs Skeleton must be rejected (" + nakedHurtVsSkeleton + ")");
+
+        // 4. Softmax opponent intent posterior (no hard waterfall clobbering!)
+        var neutralP = TacticalCombatSystem.computeIntentSoftmax(0, 0.0, 8.0, 0.0, 0.0, 0);
+        double sumP = neutralP.values().stream().mapToDouble(Double::doubleValue).sum();
+        assertEquals(1.0, sumP, 1e-6, "Intent posterior must sum to 1.0");
+        assertTrue(neutralP.get(TacticalCombatSystem.OpponentIntent.NEUTRAL) > 0.45, "Idle target must be NEUTRAL-dominant");
+
+        var overlapP = TacticalCombatSystem.computeIntentSoftmax(14, -0.15, 7.0, 0.16, 2.6, 0);
+        assertTrue(overlapP.get(TacticalCombatSystem.OpponentIntent.RETREATING_HEAL) > 0.20
+                && overlapP.get(TacticalCombatSystem.OpponentIntent.TERRAIN_EXPLOIT) > 0.20,
+            "Overlapping heal + high-ground signals must coexist smoothly: " + overlapP);
+
+        var rushP = TacticalCombatSystem.computeIntentSoftmax(0, 0.22, 4.0, 0.0, 0.0, 0);
+        assertTrue(rushP.get(TacticalCombatSystem.OpponentIntent.AGGRESSIVE_RUSH) > 0.50,
+            "Fast closing melee opponent must yield high AGGRESSIVE_RUSH posterior: " + rushP);
+
+        // 5. Smooth crossbow reload exposure (no cliff jump across dist=6.0)
+        double expNear = WeaponArsenal.computeCrossbowReloadExposureFactor(false, false, 1.25, 0.60);
+        double expMid = WeaponArsenal.computeCrossbowReloadExposureFactor(false, false, 1.25, 1.25);
+        double expFar = WeaponArsenal.computeCrossbowReloadExposureFactor(false, false, 1.25, 2.20);
+        assertTrue(expNear < expMid && expMid < expFar,
+            "Uncharged crossbow exposure factor must increase smoothly with melee engagement time");
+        assertEquals(1.0, WeaponArsenal.computeCrossbowReloadExposureFactor(true, false, 0.0, 0.2), 1e-6);
+        assertEquals(1.0, WeaponArsenal.computeCrossbowReloadExposureFactor(false, true, 1.25, 0.2), 1e-6);
+
+        // 6. Distance-coupled homestead storage threshold, combined risk, and signed-velocity stalemate integrator
+        double nearStore = HomesteadManager.computeDistanceCoupledStoreThreshold(5.0);
+        double farStore = HomesteadManager.computeDistanceCoupledStoreThreshold(200.0);
+        assertTrue(nearStore < 0.46, "Near home (5m) should store opportunistically (" + nearStore + ")");
+        assertTrue(farStore > 0.78 && farStore < 0.86, "200m expedition should wait until near-full (" + farStore + ")");
+        assertTrue(HomesteadManager.computeCombinedHomesteadRisk(0.60, 0.90) >= 0.68,
+            "Repeated theft trust deficit + moderate insecurity must cross combined risk alert threshold");
+
+        // Back-and-forth +-4m kiting oscillation over 7s must accumulate stalemate instead of resetting!
+        double vEma = 0.0;
+        double accum = 0.0;
+        double prevD = 12.0;
+        for (int step = 1; step <= 140; step++) { // 7.0s at 20Hz
+            double d = 12.0 + 4.0 * Math.sin(step * 0.12);
+            double[] next = AgentController.stepStalemateIntegrator(prevD, d, 0.05, vEma, accum, false);
+            vEma = next[0];
+            accum = next[1];
+            prevD = d;
+        }
+        assertTrue(accum >= 4.5, "Oscillating +-4m kiting loop must accumulate stalemate (got " + accum + ")");
+
+        // Sustained unidirectional closing (-2.5 m/s) must NOT accumulate stalemate
+        double vChase = 0.0;
+        double accumChase = 0.0;
+        double dChase = 30.0;
+        for (int step = 1; step <= 100; step++) {
+            double nextD = dChase - 0.125;
+            double[] next = AgentController.stepStalemateIntegrator(dChase, nextD, 0.05, vChase, accumChase, false);
+            vChase = next[0];
+            accumChase = next[1];
+            dChase = nextD;
+        }
+        assertTrue(accumChase < 1.0, "Sustained unidirectional chase must keep stalemate near zero (got " + accumChase + ")");
+    }
 }

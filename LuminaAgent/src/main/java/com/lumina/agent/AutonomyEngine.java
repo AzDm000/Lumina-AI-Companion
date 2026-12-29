@@ -962,13 +962,11 @@ public final class AutonomyEngine {
             return;
         }
         // Multi-source Arrow acquisition: before crafting arrows from scratch, grab any visible dropped arrows
-        // or hunt a nearby visible Skeleton/Stray when healthy & armed!
+        // or hunt a nearby visible Skeleton/Stray when TTK survival margin is favorable!
         if (activeProject.targetItem() == Items.ARROW) {
             if (tryPickupVisibleItemDrop(level, bot, Items.ARROW, moveExec, fallMit, arbiter)) return;
-            if (bot.getHealth() >= 13.0f && bestToolTier(bot.getInventory(), SwordItem.class) >= 2.0) {
-                if (tryHuntEntityForDrop(level, bot, AbstractSkeleton.class, false, moveExec, fallMit, gaze, arbiter)) {
-                    return;
-                }
+            if (tryHuntEntityForDrop(level, bot, AbstractSkeleton.class, false, moveExec, fallMit, gaze, arbiter)) {
+                return;
             }
         }
         TechTreePlanner.PlanStep step = TechTreePlanner.planForItem(
@@ -2848,11 +2846,9 @@ public final class AutonomyEngine {
             return;
         }
 
-        // Source 3: Visually perceived Spider / CaveSpider (night or caves, healthy & armed)
-        if (bot.getHealth() >= 12.0f && bestToolTier(bot.getInventory(), SwordItem.class) >= 1.0) {
-            if (tryHuntEntityForDrop(level, bot, Spider.class, false, moveExec, fallMit, gaze, arbiter)) {
-                return;
-            }
+        // Source 3: Visually perceived Spider / CaveSpider when equipment/EHP TTK survival margin is favorable
+        if (tryHuntEntityForDrop(level, bot, Spider.class, false, moveExec, fallMit, gaze, arbiter)) {
+            return;
         }
 
         // Source 4: Opportunistic open-water fishing during calm daytime if carrying a rod
@@ -3020,6 +3016,7 @@ public final class AutonomyEngine {
             entityClass, bot.getBoundingBox().inflate(26.0, 6.0, 26.0),
             e -> e.isAlive()
                 && TacticalBlackboard.canPerceiveEntityVisually(bot, e) > 0
+                && CombatSurvivalMath.isHuntFavorable(bot, e, bot.distanceTo(e))
                 && (!passiveLivestockRules || (
                     !e.isBaby()
                         && !e.hasCustomName()

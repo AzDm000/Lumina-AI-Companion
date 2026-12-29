@@ -1021,10 +1021,29 @@ public final class HomesteadManager {
         return invFullness * bulkWeight + 0.22 * stackFill - trustDeficit * rarityNorm * 1.15;
     }
 
+    /**
+     * Commute-cost-coupled inventory fullness threshold for returning home to store surplus:
+     * ~0.44 right outside home (5m) -> ~0.56 mid-range (35m) -> ~0.81 on 200m expeditions.
+     */
+    public static double computeDistanceCoupledStoreThreshold(double distToHome) {
+        double d = Math.max(0.0, distToHome);
+        return 0.42 + 0.44 * (1.0 - Math.exp(-d / 95.0));
+    }
+
+    /** Combined homestead insecurity risk blending site physical damage/theft with storage trust deficit. */
+    public static double computeCombinedHomesteadRisk(double siteInsecurity, double storageTrustDeficit) {
+        return 0.70 * Math.max(0.0, siteInsecurity) + 0.30 * Math.max(0.0, storageTrustDeficit);
+    }
+
     public synchronized boolean hasValuableSurplusWorthStoring(AgentPlayer bot) {
-        if (!hasHomestead() || getOwnedChestPos() == null) return false;
+        BlockPos chestPos = getOwnedChestPos();
+        if (!hasHomestead() || chestPos == null) return false;
         double fullness = CompanionDirector.computeInventoryFullnessPressure(bot);
-        if (fullness < 0.55) return false;
+        boolean sameDim = DATA.activeSite != null
+            && bot.serverLevel().dimension().location().toString().equals(DATA.activeSite.dimension);
+        double distToHome = sameDim ? Math.sqrt(bot.blockPosition().distSqr(chestPos)) : 500.0;
+        double storeThreshold = computeDistanceCoupledStoreThreshold(distToHome);
+        if (fullness < storeThreshold) return false;
         Set<Integer> keepSlots = computeEssentialCarrySlots(bot);
         Inventory inv = bot.getInventory();
         double distrust = getStorageTrustDeficit();
@@ -1724,7 +1743,8 @@ public final class HomesteadManager {
      * decides autonomously whether to call relocate_homestead.
      */
     private void maybeEmitInsecurityAlert(AgentPlayer bot) {
-        if (DATA.siteInsecurity < 0.72 || isRelocating() || !hasHomestead()) return;
+        double combinedRisk = computeCombinedHomesteadRisk(DATA.siteInsecurity, DATA.storageTrustDeficit);
+        if (combinedRisk < 0.68 || isRelocating() || !hasHomestead()) return;
         long now = System.currentTimeMillis();
         if (now - lastInsecurityAlertMs < 300_000L) return;
         lastInsecurityAlertMs = now;

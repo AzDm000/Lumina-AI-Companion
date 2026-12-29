@@ -154,8 +154,10 @@ public final class AgentController {
     private boolean selfHpLow = false;
     @Nullable private UUID lastTacticalTargetUuid = null;
     @Nullable private String lastOpponentHpBand = null;
-    private long stalemateStartMs = 0L;
-    private double stalemateRefDist = 0.0;
+    private long stalemateLastSampleMs = 0L;
+    private double stalematePrevDist = 0.0;
+    private double stalemateSignedClosingVelEma = 0.0;
+    private double stalemateAccumSec = 0.0;
     private final Set<UUID> habitShiftNotified = ConcurrentHashMap.newKeySet();
 
     // Active block/pillar/explicit-eat task state + FIFO explicit block action queue (never overwrites multi-block requests!)
@@ -1095,8 +1097,12 @@ public final class AgentController {
                     double enemyDps = bestCombatTarget instanceof ServerPlayer
                         ? (tb != null ? 5.5 + tb.gearScore * 2.4 : 8.5)
                         : (tb != null ? Math.max(2.5, tb.profile.burstThreat() * 5.0) : 3.5);
-                    double armorMitigation = Math.max(0.28, 1.0 - Math.min(20, bot.getArmorValue()) * 0.032);
-                    double expectedDmgDuringChew = enemyDps * exposedSec * armorMitigation;
+                    double enemySingleHitRaw = bestCombatTarget instanceof ServerPlayer
+                        ? (tb != null ? 5.5 + tb.gearScore * 2.0 : 7.5)
+                        : (tb != null ? Math.max(3.0, tb.profile.burstThreat() * 6.0) : 4.0);
+                    double enemyHitsPerSec = enemyDps / Math.max(1.0, enemySingleHitRaw);
+                    double expectedDmgDuringChew = CombatSurvivalMath.netDamageToEntity(bot, enemySingleHitRaw)
+                        * enemyHitsPerSec * exposedSec;
                     double currentEhp = bot.getHealth() + bot.getAbsorptionAmount();
                     double netEhpGain = marginalHeal - expectedDmgDuringChew;
 
@@ -3034,30 +3040,68 @@ public final class AgentController {
         }
     }
 
+    /**
+     * Pure signed-velocity stalemate integrator step:
+     * Uses an EMA of signed closing velocity {@code (prevDist - dist) / dt}. Back-and-forth kiting
+     * oscillations cancel out to {@code |v_ema| ~ 0} so stalemate continues accumulating instead of resetting,
+     * while sustained unidirectional pursuit/escape or actual combat hits smoothly drain it.
+     *
+     * @return {@code double[]{newSignedVelEma, newAccumSec}}
+     */
+    static double[] stepStalemateIntegrator(
+        double prevDist, double dist, double dtSec, double prevSignedVelEma, double prevAccumSec, boolean recentHit
+    ) {
+        double dt = Math.max(0.02, Math.min(0.50, dtSec));
+        double signedClosingVel = (prevDist - dist) / dt;
+        // 3.0s low-pass time constant averages out multi-second +-4m kiting oscillations to |v_ema| ~ 0
+        double alpha = 1.0 - Math.exp(-dt / 3.0);
+        double vEma = (1.0 - alpha) * prevSignedVelEma + alpha * signedClosingVel;
+
+        double accum = prevAccumSec;
+        if (recentHit) {
+            accum = Math.max(0.0, accum - dt * 3.0);
+        } else {
+            double stallRate = UtilityCurves.logistic(1.35 - Math.abs(vEma), 0.0, 4.5);
+            double rate = (stallRate - 0.35) / 0.65;
+            if (rate < 0.0) rate *= 2.2;
+            accum = Math.max(0.0, accum + dt * rate);
+        }
+        return new double[]{ vEma, accum };
+    }
+
     private void maybeEmitTacticalShift(@Nullable LivingEntity target) {
         if (!(target instanceof ServerPlayer) || !target.isAlive()) {
             lastTacticalTargetUuid = null;
             lastOpponentHpBand = null;
             selfHpLow = false;
-            stalemateStartMs = 0L;
+            stalemateLastSampleMs = 0L;
+            stalemateSignedClosingVelEma = 0.0;
+            stalemateAccumSec = 0.0;
             lastEncirclementHigh = false;
             return;
         }
         long now = System.currentTimeMillis();
         UUID uuid = target.getUUID();
+        double dist = bot.distanceTo(target);
         if (lastTacticalTargetUuid == null || !lastTacticalTargetUuid.equals(uuid)) {
             lastTacticalTargetUuid = uuid;
             lastOpponentHpBand = null;
             selfHpLow = bot.getHealth() <= 10.0f;
-            stalemateStartMs = now;
-            stalemateRefDist = bot.distanceTo(target);
+            stalemateLastSampleMs = now;
+            stalematePrevDist = dist;
+            stalemateSignedClosingVelEma = 0.0;
+            stalemateAccumSec = 0.0;
             lastEncirclementHigh = tacticalCombat.getEncirclementIndex() >= 0.68;
-        }
-
-        double dist = bot.distanceTo(target);
-        if (Math.abs(dist - stalemateRefDist) > 3.0) {
-            stalemateStartMs = now;
-            stalemateRefDist = dist;
+        } else {
+            double dtSec = Math.max(0.02, (now - stalemateLastSampleMs) / 1000.0);
+            boolean recentHit = (now - tacticalBlackboard.getLastCombatHitMs()) < 2_500L;
+            double[] next = stepStalemateIntegrator(
+                stalematePrevDist, dist, dtSec, stalemateSignedClosingVelEma, stalemateAccumSec, recentHit
+            );
+            stalemateSignedClosingVelEma = next[0];
+            stalemateAccumSec = next[1];
+            stalematePrevDist = dist;
+            stalemateLastSampleMs = now;
         }
 
         TacticalBlackboard.EntityBelief belief = tacticalBlackboard.getBelief(uuid);
@@ -3082,14 +3126,14 @@ public final class AgentController {
         boolean encSpike = enc >= 0.68 && !lastEncirclementHigh;
         lastEncirclementHigh = enc >= 0.68;
 
-        boolean stalemate = now - stalemateStartMs >= 6_000L && now - tacticalBlackboard.getLastCombatHitMs() >= 6_000L;
+        boolean stalemate = stalemateAccumSec >= 6.0 && now - tacticalBlackboard.getLastCombatHitMs() >= 6_000L;
 
         String reason = encSpike ? "ENCIRCLEMENT_SPIKE"
             : (hpDrop ? "HP_BAND_DROP" : (habitShift ? "OPPONENT_HABIT_SHIFT" : (stalemate ? "STALEMATE" : null)));
         if (reason == null || (lastTacticalShiftMs > 0L && now - lastTacticalShiftMs < 5_000L)) return;
 
         lastTacticalShiftMs = now;
-        stalemateStartMs = now;
+        stalemateAccumSec = 0.0;
         BridgeServer.emitTacticalShiftEvent(bot, reason, target.getName().getString());
     }
 
