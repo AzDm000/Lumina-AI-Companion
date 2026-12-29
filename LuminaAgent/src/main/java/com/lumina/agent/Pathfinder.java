@@ -242,6 +242,7 @@ public final class Pathfinder {
 
         private boolean inTier1 = false;
         private boolean finished = false;
+        private boolean goalReached = false;
         private List<PathStep> result = Collections.emptyList();
 
         private Capabilities activeCaps;
@@ -327,6 +328,11 @@ public final class Pathfinder {
             return finished;
         }
 
+        /** True iff A* actually reached a node satisfying {@link NavigationGoal}, false on partial/frontier fallback. */
+        public boolean didReachGoal() {
+            return goalReached;
+        }
+
         public List<PathStep> getResult() {
             return result;
         }
@@ -370,6 +376,7 @@ public final class Pathfinder {
                             built = List.of(new PathStep(cellPos, cur.surfaceY, StepType.WALK));
                         }
                         result = built;
+                        goalReached = true;
                         finished = true;
                         return true;
                     }

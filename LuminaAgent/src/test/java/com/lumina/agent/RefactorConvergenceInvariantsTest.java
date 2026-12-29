@@ -126,16 +126,21 @@ class RefactorConvergenceInvariantsTest {
             Blocks.DIRT.defaultBlockState(), new MovementPhysics.MiningOption(0, 15, true)),
             "tickPillarUp should allow breaking soft dirt ceiling even without a pickaxe");
 
-        // Subterranean bot running a surface project (e.g. upgrade_homestead 31m away, +14 blocks higher) MUST exit cave first!
-        assertTrue(AutonomyEngine.shouldExitSubterraneanBeforeSurfaceGoal(
-            true, 50, 64, 31.0, AutonomyEngine.ProjectKind.UPGRADE_HOMESTEAD),
-            "Underground bot heading to surface homestead must trigger cave exit first to avoid Euclidean shaft ping-pong");
-        assertFalse(AutonomyEngine.shouldExitSubterraneanBeforeSurfaceGoal(
-            true, 50, 64, 31.0, AutonomyEngine.ProjectKind.CAVE_EXPEDITION),
-            "Active cave expedition must not prematurely trigger surface-project cave exit");
-        assertFalse(AutonomyEngine.shouldExitSubterraneanBeforeSurfaceGoal(
-            true, 64, 64, 5.0, AutonomyEngine.ProjectKind.UPGRADE_HOMESTEAD),
-            "Bot indoors at homestead level must not trigger cave exit");
+        // Layer-2 Hierarchical Navigation local-minimum detector (parameter-free, works for any Y/distance/caller!)
+        assertTrue(MovementExecutor.isLocalMinimumPartial(false, 34.0, 33.8),
+            "Partial A* gaining <1m across its full search horizon must trigger Layer-2 portal routing");
+        assertFalse(MovementExecutor.isLocalMinimumPartial(true, 34.0, 33.8),
+            "Full A* path reaching goal must never trigger portal detour");
+        assertFalse(MovementExecutor.isLocalMinimumPartial(false, 34.0, 18.0),
+            "Healthy long-range partial path advancing 16m closer must continue smoothly without detour");
+
+        // Honest enclosure telemetry: missing wall blocks must NEVER be misreported as unroofed ("未封顶")!
+        String wallOnly = HomesteadManager.formatEnclosureStatus(0, 5, 0);
+        assertTrue(wallOnly.startsWith("已封顶") && wallOnly.contains("墙体待补/换5块") && !wallOnly.contains("屋顶"),
+            "Wall-only deficit must report 已封顶 + 墙体待补/换5块 (got: " + wallOnly + ")");
+        String roofDeficit = HomesteadManager.formatEnclosureStatus(0, 1, 3);
+        assertTrue(roofDeficit.startsWith("未封顶") && roofDeficit.contains("屋顶缺3块"),
+            "Actual roof deficit must report 未封顶 + 屋顶缺3块 (got: " + roofDeficit + ")");
     }
 
     @Test

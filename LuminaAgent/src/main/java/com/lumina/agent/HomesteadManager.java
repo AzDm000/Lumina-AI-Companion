@@ -337,6 +337,9 @@ public final class HomesteadManager {
     private int actionCooldownTicks = 0;
     private boolean lastBuildStepMadeRealProgress = false;
     private volatile int cachedMissingEnclosure = 0;
+    private volatile int cachedMissingFloor = 0;
+    private volatile int cachedMissingWall = 0;
+    private volatile int cachedMissingRoof = 0;
     private boolean storageOverflowDetected = false;
 
     public HomesteadManager(String agentId) {
@@ -593,7 +596,9 @@ public final class HomesteadManager {
         BlockPos center = site.anchorPos();
         Direction out = site.outwardDir();
         HomesteadLayout.LocalBounds bounds = HomesteadLayout.computeUnionBounds(site.rooms);
-        int missing = 0;
+        int missingFloor = 0;
+        int missingWall = 0;
+        int missingRoof = 0;
 
         for (int dy = bounds.dyMin(); dy <= bounds.dyMax(); dy++) {
             for (int u = bounds.uMin(); u <= bounds.uMax(); u++) {
@@ -610,20 +615,23 @@ public final class HomesteadManager {
                     BlockPos wp = localToWorld(center, out, u, dy, v);
                     BlockState cur = level.getBlockState(wp);
                     if (role == HomesteadLayout.CellRole.FLOOR) {
-                        if (cur.isAir() || cur.canBeReplaced() || !cur.isFaceSturdy(level, wp, Direction.UP)) missing++;
+                        if (cur.isAir() || cur.canBeReplaced() || !cur.isFaceSturdy(level, wp, Direction.UP)) missingFloor++;
                     } else if (role == HomesteadLayout.CellRole.WALL) {
                         if (cur.isAir() || cur.canBeReplaced()
                             || (!isOwnedBlockPos(wp) && isSoftNaturalSoilBlock(cur))) {
-                            missing++;
+                            missingWall++;
                         }
                     } else {
-                        if (cur.isAir() || cur.canBeReplaced()) missing++;
+                        if (cur.isAir() || cur.canBeReplaced()) missingRoof++;
                     }
                 }
             }
         }
-        cachedMissingEnclosure = missing;
-        return missing;
+        cachedMissingFloor = missingFloor;
+        cachedMissingWall = missingWall;
+        cachedMissingRoof = missingRoof;
+        cachedMissingEnclosure = missingFloor + missingWall + missingRoof;
+        return cachedMissingEnclosure;
     }
 
     private static boolean isDecorativeWindowCell(SiteSnapshot site, int u, int dy, int v) {
@@ -901,9 +909,7 @@ public final class HomesteadManager {
         }
         SiteSnapshot s = DATA.activeSite;
         s.ensureDefaultsAndMigrate();
-        String enclosureDesc = cachedMissingEnclosure > 0
-            ? ("未封顶(缺" + cachedMissingEnclosure + "块)")
-            : "已封顶";
+        String enclosureDesc = formatEnclosureStatus(cachedMissingFloor, cachedMissingWall, cachedMissingRoof);
         int storageCount = getOwnedStoragePositions().size();
         int occPct = (int) Math.round(getBelievedStorageOccupancy() * 100.0);
         return String.format("基地(%d,%d,%d) 房间=%d 围护=%s 门=%s 仓库=%d个(%d%%满) 熔炉=%s 床=%s 设施总数=%d 账本物品种数=%d 信任赤字=%.2f 不安全度=%.2f",
@@ -919,6 +925,19 @@ public final class HomesteadManager {
             DATA.believedChestStock.size(),
             DATA.storageTrustDeficit,
             DATA.siteInsecurity);
+    }
+
+    /** Honest per-component enclosure status so missing wall/floor blocks are NEVER misreported as missing roof! */
+    static String formatEnclosureStatus(int missingFloor, int missingWall, int missingRoof) {
+        if (missingFloor <= 0 && missingWall <= 0 && missingRoof <= 0) {
+            return "完整(已封顶)";
+        }
+        List<String> parts = new ArrayList<>(3);
+        if (missingRoof > 0) parts.add("屋顶缺" + missingRoof + "块");
+        if (missingWall > 0) parts.add("墙体待补/换" + missingWall + "块");
+        if (missingFloor > 0) parts.add("地板缺" + missingFloor + "块");
+        String prefix = missingRoof > 0 ? "未封顶" : "已封顶";
+        return prefix + "(" + String.join("、", parts) + ")";
     }
 
     /**

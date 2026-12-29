@@ -68,11 +68,12 @@ public final class MovementExecutor {
 
     private final Map<BlockPos, Long> failedWaypoints = new ConcurrentHashMap<>();
 
-    // Macro-detour state to break long-range (>16m) shoreline/peninsula/wall local minima without ping-ponging
+    // Layer-2 Macro / Topological Portal Detour state (breaks 3D cave & 2D peninsula local minima uniformly)
     @Nullable private BlockPos macroTrackedDest = null;
     private double macroBestDistToDest = Double.MAX_VALUE;
     private int macroStagnantTicks = 0;
     @Nullable private BlockPos macroDetourGoal = null;
+    private boolean macroDetourIsPortal = false;
     private int macroDetourTicks = 0;
     private int macroDetourSign = 1;
 
@@ -90,6 +91,7 @@ public final class MovementExecutor {
         macroBestDistToDest = Double.MAX_VALUE;
         macroStagnantTicks = 0;
         macroDetourGoal = null;
+        macroDetourIsPortal = false;
         macroDetourTicks = 0;
     }
 
@@ -274,37 +276,69 @@ public final class MovementExecutor {
             return true;
         }
 
-        // Long-range (>16m) stagnation-aware macro-detour: breaks river-peninsula & wall local minima cleanly
+        // Layer-2 Hierarchical Topological Portal & Macro-Detour State Machine:
+        // Breaks both 3D subterranean/enclosed local minima (e.g. reverse-heading mine shafts & same-Y caves)
+        // and 2D surface river-peninsula local minima uniformly for ALL callers (Autonomy, Homestead, Goto, Follow).
+        SubjectiveWorldView wv = bot.getController().getWorldView();
         double curDestDist = bot.position().distanceTo(Vec3.atBottomCenterOf(dest));
         if (macroTrackedDest == null || macroTrackedDest.distSqr(dest) > 16.0) {
             macroTrackedDest = dest.immutable();
             macroBestDistToDest = curDestDist;
             macroStagnantTicks = 0;
             macroDetourGoal = null;
+            macroDetourIsPortal = false;
             macroDetourTicks = 0;
         } else if (curDestDist + 2.0 < macroBestDistToDest) {
             macroBestDistToDest = curDestDist;
             macroStagnantTicks = 0;
         }
         if (macroDetourGoal != null) {
-            if (bot.position().distanceToSqr(Vec3.atBottomCenterOf(macroDetourGoal)) <= 12.25
-                || --macroDetourTicks <= 0
-                || curDestDist < macroBestDistToDest - 1.5) {
-                macroDetourGoal = null;
-                macroDetourTicks = 0;
+            if (macroDetourIsPortal) {
+                if (wv.isOnTrueOpenSurface(level, bot.blockPosition())) {
+                    // Exited enclosure onto open sky -> hand control straight back to primary goal A*!
+                    macroDetourGoal = null;
+                    macroDetourIsPortal = false;
+                    macroDetourTicks = 0;
+                    macroBestDistToDest = curDestDist;
+                } else if (bot.position().distanceToSqr(Vec3.atBottomCenterOf(macroDetourGoal)) <= 4.0) {
+                    // Reached intermediate portal while still subterranean -> chain smoothly to the next exit portal!
+                    BlockPos nextPortal = selectSubterraneanPortalWaypoint(level, bot);
+                    if (nextPortal != null && !nextPortal.equals(macroDetourGoal)) {
+                        macroDetourGoal = nextPortal;
+                        macroDetourTicks = 160;
+                    } else {
+                        macroDetourGoal = null;
+                        macroDetourIsPortal = false;
+                        macroDetourTicks = 0;
+                    }
+                } else if (--macroDetourTicks <= 0) {
+                    blacklistWaypoint(macroDetourGoal, level.getGameTime() + 400L);
+                    macroDetourGoal = null;
+                    macroDetourIsPortal = false;
+                }
+            } else {
+                if (bot.position().distanceToSqr(Vec3.atBottomCenterOf(macroDetourGoal)) <= 12.25
+                    || --macroDetourTicks <= 0
+                    || curDestDist < macroBestDistToDest - 1.5) {
+                    macroDetourGoal = null;
+                    macroDetourTicks = 0;
+                }
             }
         } else if (curDestDist > 16.0 && activeMiningPos == null && ++macroStagnantTicks >= 140) {
-            BlockPos detour = pickMacroDetourWaypoint(level, bot, dest, macroDetourSign);
+            BlockPos detour = wv.isSubterranean(level, bot.blockPosition())
+                ? selectSubterraneanPortalWaypoint(level, bot)
+                : pickMacroDetourWaypoint(level, bot, dest, macroDetourSign);
             macroDetourSign = -macroDetourSign;
             macroStagnantTicks = 0;
             if (detour != null) {
                 macroDetourGoal = detour;
-                macroDetourTicks = 150;
+                macroDetourIsPortal = wv.isSubterranean(level, bot.blockPosition());
+                macroDetourTicks = 160;
             }
         }
 
         NavigationGoal effectiveGoal = macroDetourGoal != null
-            ? NavigationGoal.StandPoint.near(macroDetourGoal, 2.5)
+            ? NavigationGoal.StandPoint.near(macroDetourGoal, macroDetourIsPortal ? 1.8 : 2.5)
             : navGoal;
         BlockPos effectiveDest = effectiveGoal.anchorPos();
         boolean goalChanged = activeGoal == null || activeGoal.distSqr(effectiveDest) > 2.25;
@@ -332,15 +366,42 @@ public final class MovementExecutor {
         if (inflightSearch != null) {
             if (inflightSearch.step(1.35, 48)) {
                 cancelProgressiveMining(level);
+                boolean reachedGoal = inflightSearch.didReachGoal();
                 List<Pathfinder.PathStep> nextPath = inflightSearch.getResult();
-                path = nextPath;
-                pathIndex = computeForwardSpliceIndex(nextPath, bot.position());
                 inflightSearch = null;
                 repathCooldown = 20;
                 stepStuckTicks = 0;
                 lastProgressPos = bot.position();
                 parkourPhase = ParkourPhase.NONE;
                 pillaringMidair = false;
+
+                // Parameter-free Local-Minimum Detection:
+                // When Layer-1 A* on the primary goal cannot reach dest AND makes < 1.0 block of net progress
+                // across its full search horizon, we are provably trapped in a non-convex pocket -> immediately
+                // escalate to Layer-2 Topological Portal Routing (no arbitrary dy/dist thresholds!).
+                if (macroDetourGoal == null && activeMiningPos == null) {
+                    double pathEndDist = nextPath.isEmpty()
+                        ? curDestDist
+                        : Vec3.atBottomCenterOf(nextPath.get(nextPath.size() - 1).pos()).distanceTo(Vec3.atBottomCenterOf(dest));
+                    if (isLocalMinimumPartial(reachedGoal, curDestDist, pathEndDist)) {
+                        BlockPos portal = wv.isSubterranean(level, bot.blockPosition())
+                            ? selectSubterraneanPortalWaypoint(level, bot)
+                            : (curDestDist > 10.0 ? pickMacroDetourWaypoint(level, bot, dest, macroDetourSign) : null);
+                        if (portal != null) {
+                            macroDetourGoal = portal;
+                            macroDetourIsPortal = wv.isSubterranean(level, bot.blockPosition());
+                            macroDetourTicks = 160;
+                            macroDetourSign = -macroDetourSign;
+                            path = Collections.emptyList();
+                            pathIndex = 0;
+                            repathCooldown = 0;
+                            return false;
+                        }
+                    }
+                }
+
+                path = nextPath;
+                pathIndex = computeForwardSpliceIndex(nextPath, bot.position());
             }
         }
 
@@ -1018,6 +1079,64 @@ public final class MovementExecutor {
             return 1;
         }
         return 0;
+    }
+
+    /**
+     * Exact parameter-free local-minimum predicate: true iff Layer-1 A* did NOT reach its goal AND its best
+     * partial path gained < 1.0 block of Euclidean progress toward {@code dest}.
+     */
+    static boolean isLocalMinimumPartial(boolean reachedGoal, double startDist, double pathEndDist) {
+        return !reachedGoal && (startDist - pathEndDist) < 1.0;
+    }
+
+    /**
+     * Layer-2 Subterranean Topological Portal Selector (zero X-Ray):
+     * 1) Global CaveTopologyGraph Dijkstra route to nearest remembered sky-access node;
+     * 2) LocalVoxelGrid upward Optical Frontier (unexplored staircase/tunnel heading higher);
+     * 3) LocalVoxelGrid highest already-observed climb/sky cell (handles illuminated staircases where unk == 0);
+     * 4) LocalVoxelGrid any unexplored horizontal cave frontier (handles same-Y horizontal dead-end caves!).
+     */
+    @Nullable
+    private BlockPos selectSubterraneanPortalWaypoint(ServerLevel level, AgentPlayer bot) {
+        SubjectiveWorldView wv = bot.getController().getWorldView();
+        BlockPos origin = bot.blockPosition();
+        long nowMs = System.currentTimeMillis();
+        long nowTick = level.getGameTime();
+
+        List<BlockPos> skyRoute = wv.getTopologyGraph().findRouteToNearestSkyAccess(origin, nowMs);
+        for (BlockPos step : skyRoute) {
+            if (!isWaypointBlacklisted(step, nowTick) && step.distSqr(origin) >= 2.25) {
+                return step.immutable();
+            }
+        }
+
+        List<BlockPos> localFrontiers = wv.getVoxelGrid().extractStandableOpticalFrontiers(origin, 12, 4, true);
+        for (BlockPos lf : localFrontiers) {
+            if (lf.getY() > origin.getY() && !isWaypointBlacklisted(lf, nowTick)) {
+                return lf.immutable();
+            }
+        }
+
+        BlockPos climbCell = wv.getVoxelGrid().findHighestObservedClimbCell(
+            level, origin, 12, p -> isWaypointBlacklisted(p, nowTick)
+        );
+        if (climbCell != null) {
+            return climbCell.immutable();
+        }
+
+        for (BlockPos lf : localFrontiers) {
+            if (!isWaypointBlacklisted(lf, nowTick) && lf.distSqr(origin) >= 2.25) {
+                return lf.immutable();
+            }
+        }
+
+        List<BlockPos> topoFrontiers = wv.getTopologyGraph().findRouteToBestFrontier(origin, nowMs, true);
+        for (BlockPos tf : topoFrontiers) {
+            if (!isWaypointBlacklisted(tf, nowTick) && tf.distSqr(origin) >= 2.25) {
+                return tf.immutable();
+            }
+        }
+        return null;
     }
 
     @Nullable
