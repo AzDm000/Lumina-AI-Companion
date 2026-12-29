@@ -40,5 +40,14 @@ npm run test:smoke
 npm start
 ```
 
+## Optional: Custom 3D Avatars for Your AI Companion
+
+By default, `LuminaAgent` runs purely server-side with **zero client mod requirements** (players see the companion as a standard Minecraft player skin).
+
+If you want your server-spawned AI companion (and players) to use custom **Figura 3D avatars** on private or offline-mode servers without relying on the official Figura cloud backend, we recommend pairing this project with our companion architecture repository:
+
+- **[LuminaModels](https://github.com/AzDm000/LuminaModels)** — Server-managed Figura model distribution, tiered content-addressed blob sync (`/model consent`), LuckPerms gating, and a zero-dependency Windows client installer (**architecture only; bring your own self-hosted Figura models**).
+  - `LuminaAgent` automatically detects `LuminaModels` via zero-hard-dependency reflection (`CompatBridge.bindLuminaModel`) and binds the `modelKey` configured in `config/lumina_agent/config.json` (along with matching `hitboxWidth` / `hitboxHeight` / `eyeHeight`) on spawn and player join.
+
 ## License
 All rights reserved unless otherwise specified.
