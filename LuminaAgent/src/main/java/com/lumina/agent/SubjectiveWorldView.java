@@ -6,6 +6,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.block.AnvilBlock;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.BellBlock;
@@ -613,18 +614,35 @@ public final class SubjectiveWorldView {
     }
 
     /**
-     * Frontier-Horizon Gate (1x1x1 Near-Field Voxel Precision + Far-Field Sector Fallback):
+     * Pure O(1) zero-allocation cache check (LocalVoxelGrid in near field, decaying 8x8x8 sectors in far field).
+     * Never allocates BlockPos or queries world lighting.
+     */
+    public boolean isKnownInCache(int blockX, int blockY, int blockZ) {
+        if (voxelGrid.inBounds(blockX, blockY, blockZ)) {
+            return voxelGrid.isKnown(blockX, blockY, blockZ);
+        }
+        return isSectorKnown(blockX, blockY, blockZ);
+    }
+
+    /**
+     * Column-cached zero-allocation Frontier-Horizon check: caller computes {@code columnSkyY}
+     * once per (x, z) column via {@code level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z)}.
+     */
+    public boolean isKnownOrOpenSky(int blockX, int blockY, int blockZ, int columnSkyY) {
+        return isKnownInCache(blockX, blockY, blockZ) || (blockY + 1) >= columnSkyY;
+    }
+
+    /**
+     * Frontier-Horizon Gate (1x1x1 Near-Field Voxel Precision + Far-Field Sector Fallback + O(1) Column Sky Check):
      * - Inside the 33x25x33 local sliding voxel grid, strictly requires voxel-level observation
      *   (or open sky above), completely eliminating 8x8x8 coarse-sector wall-piercing leaks!
      * - Outside the local window, falls back to decaying 8x8x8 memory sectors or open sky.
+     * - Uses O(1) Heightmap column lookup instead of allocating new BlockPos + sky-light engine lookup per voxel.
      */
     public boolean isKnownOrOpenSky(ServerLevel level, int blockX, int blockY, int blockZ) {
-        if (voxelGrid.inBounds(blockX, blockY, blockZ)) {
-            if (voxelGrid.isKnown(blockX, blockY, blockZ)) return true;
-            return level.canSeeSky(new BlockPos(blockX, blockY + 1, blockZ));
-        }
-        if (isSectorKnown(blockX, blockY, blockZ)) return true;
-        return level.canSeeSky(new BlockPos(blockX, blockY + 1, blockZ));
+        if (isKnownInCache(blockX, blockY, blockZ)) return true;
+        if (!level.hasChunk(blockX >> 4, blockZ >> 4)) return false;
+        return (blockY + 1) >= level.getHeight(Heightmap.Types.WORLD_SURFACE, blockX, blockZ);
     }
 
     /** True if the bot recently heard muffled block mutations near {@code pos} and should approach cautiously. */

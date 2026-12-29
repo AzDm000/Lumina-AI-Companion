@@ -543,4 +543,57 @@ class RefactorConvergenceInvariantsTest {
         assertFalse(BridgeServer.isAllowedAdminCommand("tp 0 64 0\nstop", allow));
         assertFalse(BridgeServer.isAllowedAdminCommand("   ", allow));
     }
+
+    @Test
+    void tickBudgetUrgentBypassColumnSkyCacheAndSnapshotInvalidationPreventMainThreadSpikes() {
+        // 1. Column-cached open-sky / known-cache gate (zero BlockPos alloc, zero level.clip)
+        SubjectiveWorldView wv = new SubjectiveWorldView();
+        assertTrue(wv.isKnownOrOpenSky(10, 63, -5, 64), "Surface block below open sky (y+1 == colSkyY) must pass");
+        assertFalse(wv.isKnownOrOpenSky(10, 40, -5, 64), "Unseen underground block (y+1 < colSkyY) must stay hidden");
+        wv.markSectorSeen(10, 40, -5, System.currentTimeMillis());
+        assertTrue(wv.isKnownOrOpenSky(10, 40, -5, 64), "Observed underground sector must be retrievable from cache");
+
+        // 2. High-priority urgent bypass vs budgeted heavy command lane
+        assertTrue(BridgeServer.isUrgentCommand("stop"));
+        assertTrue(BridgeServer.isUrgentCommand("tactical_intent"));
+        assertTrue(BridgeServer.isUrgentCommand("say"));
+        assertTrue(BridgeServer.isUrgentCommand("get_state"));
+        assertFalse(BridgeServer.isUrgentCommand("find_blocks"));
+        assertFalse(BridgeServer.isUrgentCommand("scan_surface"));
+        assertFalse(BridgeServer.isUrgentCommand("goto"));
+        assertEquals(0.0, BridgeServer.commandBudgetCost("stop"), 1e-6);
+        assertEquals(1.0, BridgeServer.commandBudgetCost("find_blocks"), 1e-6);
+        assertEquals(1.0, BridgeServer.commandBudgetCost("scan_surface"), 1e-6);
+        assertEquals(1.0, BridgeServer.commandBudgetCost("goto"), 1e-6);
+        assertEquals(0.35, BridgeServer.commandBudgetCost("follow"), 1e-6);
+
+        // 3. Per-tick cost & 5ms time budget prevents multi-tool bursts from stalling a single 50ms tick
+        assertTrue(BridgeServer.shouldContinueHeavyDrain(0.0, 0L, 1.0, 5_000_000L),
+            "First heavy command in a tick must always make forward progress");
+        assertFalse(BridgeServer.shouldContinueHeavyDrain(1.0, 1_000_000L, 1.0, 5_000_000L),
+            "After 1 heavy scan (cost=1.0), further heavy commands defer to next tick");
+        assertTrue(BridgeServer.shouldContinueHeavyDrain(0.35, 1_000_000L, 1.0, 5_000_000L),
+            "Lightweight budgeted commands under 5ms can pack within the tick budget");
+        assertFalse(BridgeServer.shouldContinueHeavyDrain(0.35, 5_000_000L, 1.0, 5_000_000L),
+            "Exceeding 5ms wall-clock budget immediately defers remaining commands to next tick");
+
+        // 4. Short-TTL snapshot cache strictly invalidates on TTL expiry, lifeEpoch, dimension, HP/hurtTime, or online change
+        var baseKey = new BridgeServer.SnapshotCacheKey(5L, 12L, "minecraft:overworld", 42, 200, false, 20, true);
+        assertTrue(BridgeServer.isSnapshotCacheValid(baseKey, baseKey, 1000L, 1180L, 200L),
+            "Identical key within 200ms TTL should hit snapshot cache");
+        assertFalse(BridgeServer.isSnapshotCacheValid(baseKey, baseKey, 1000L, 1201L, 200L),
+            "Snapshot past 200ms TTL must expire");
+        assertFalse(BridgeServer.isSnapshotCacheValid(baseKey,
+            new BridgeServer.SnapshotCacheKey(6L, 12L, "minecraft:overworld", 42, 200, false, 20, true), 1000L, 1050L, 200L),
+            "lifeEpoch change must immediately invalidate snapshot cache");
+        assertFalse(BridgeServer.isSnapshotCacheValid(baseKey,
+            new BridgeServer.SnapshotCacheKey(5L, 12L, "minecraft:the_nether", 42, 200, false, 20, true), 1000L, 1050L, 200L),
+            "Dimension change must immediately invalidate snapshot cache");
+        assertFalse(BridgeServer.isSnapshotCacheValid(baseKey,
+            new BridgeServer.SnapshotCacheKey(5L, 12L, "minecraft:overworld", 42, 180, true, 20, true), 1000L, 1050L, 200L),
+            "Taking damage (hp/hurtTime) must immediately invalidate snapshot cache");
+        assertFalse(BridgeServer.isSnapshotCacheValid(baseKey,
+            new BridgeServer.SnapshotCacheKey(5L, 12L, "minecraft:overworld", -1, 0, false, 0, false), 1000L, 1050L, 200L),
+            "Online -> offline transition must immediately invalidate snapshot cache");
+    }
 }

@@ -59,7 +59,10 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
             BridgeServer.stop();
         });
 
-        ServerTickEvents.END_SERVER_TICK.register(AgentLifecycleManager::tick);
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            BridgeServer.tickCommandBudget(server);
+            AgentLifecycleManager.tick(server);
+        });
 
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             ServerPlayer player = handler.player;

@@ -32,11 +32,15 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 
@@ -72,6 +76,123 @@ public final class BridgeServer {
         "drop_item", "pursue_project", "set_directive", "travel_dimension"
     );
 
+    /** High-priority lightweight lane: NEVER delayed behind heavy scans (find_blocks / scan_surface / goto). */
+    private static final Set<String> URGENT_BYPASS_COMMANDS = Set.of(
+        "stop", "tactical_intent", "say", "get_state", "update_policy",
+        "set_directive", "cancel_goals", "dismount", "set_gamemode"
+    );
+
+    /** Heavy spatial/pathfinding/command operations capped to at most 1 per server tick (cost = 1.0). */
+    private static final Set<String> HEAVY_COST_COMMANDS = Set.of(
+        "find_blocks", "scan_surface", "goto", "relocate_homestead", "run_command"
+    );
+
+    static final double MAX_HEAVY_COST_PER_TICK = 1.0;
+    static final long TICK_COMMAND_BUDGET_NS = 5_000_000L; // 5ms soft budget per 50ms tick
+    private static final int MAX_URGENT_PER_TICK = 24;
+    private static final long SLOW_OP_WARN_MS = 20L;
+    static final long SNAPSHOT_CACHE_TTL_MS = 200L; // ~4 ticks short-window snapshot reuse
+
+    private record QueuedCommand(ClientSession session, String type, JsonObject msg) {}
+
+    private static final ConcurrentLinkedQueue<QueuedCommand> URGENT_QUEUE = new ConcurrentLinkedQueue<>();
+    private static final ConcurrentLinkedQueue<QueuedCommand> BUDGETED_QUEUE = new ConcurrentLinkedQueue<>();
+
+    /** Strict invalidation fingerprint for short-TTL state snapshot caching (zero stale death/dim/damage state). */
+    record SnapshotCacheKey(
+        long lifeEpoch,
+        long stateSeq,
+        String dimension,
+        int botEntityId,
+        int hpTenths,
+        boolean hurtNow,
+        int foodLevel,
+        boolean online
+    ) {}
+
+    @Nullable private static volatile SnapshotCacheKey cachedSnapshotKey = null;
+    @Nullable private static volatile JsonObject cachedSnapshotPayload = null;
+    private static volatile long cachedSnapshotAtMs = 0L;
+
+    static boolean isUrgentCommand(@Nullable String type) {
+        return type != null && URGENT_BYPASS_COMMANDS.contains(type);
+    }
+
+    static double commandBudgetCost(@Nullable String type) {
+        if (type == null) return 0.35;
+        if (URGENT_BYPASS_COMMANDS.contains(type)) return 0.0;
+        return HEAVY_COST_COMMANDS.contains(type) ? 1.0 : 0.35;
+    }
+
+    /**
+     * Unified cost-time tick drain predicate:
+     * Always guarantees forward progress on at least 1 budgeted command per tick, then continues only while
+     * cumulative cost < maxCostPerTick AND wall-clock elapsed < maxBudgetNs.
+     */
+    static boolean shouldContinueHeavyDrain(double usedCost, long elapsedNs, double maxCostPerTick, long maxBudgetNs) {
+        if (usedCost <= 0.0) return true;
+        return usedCost < maxCostPerTick && elapsedNs < maxBudgetNs;
+    }
+
+    static boolean isSnapshotCacheValid(
+        @Nullable SnapshotCacheKey cachedKey, SnapshotCacheKey curKey, long cachedAtMs, long nowMs, long ttlMs
+    ) {
+        return cachedKey != null && cachedKey.equals(curKey)
+            && nowMs >= cachedAtMs && (nowMs - cachedAtMs) <= ttlMs;
+    }
+
+    public static void invalidateSnapshotCache() {
+        cachedSnapshotKey = null;
+        cachedSnapshotPayload = null;
+        cachedSnapshotAtMs = 0L;
+    }
+
+    /**
+     * Per-tick main-thread bridge command pump (invoked from END_SERVER_TICK):
+     * 1) Immediately drains all urgent/lightweight commands (stop, tactical_intent, say, get_state, ...);
+     * 2) Drains heavy/world-mutating commands within the per-tick cost (<=1.0) and time (<=5ms) budget,
+     *    smoothing multi-tool LLM bursts across 1..3 ticks instead of spiking a single 50ms server tick!
+     */
+    public static void tickCommandBudget(MinecraftServer server) {
+        if (server == null) return;
+        int urgentCount = 0;
+        QueuedCommand cmd;
+        while (urgentCount < MAX_URGENT_PER_TICK && (cmd = URGENT_QUEUE.poll()) != null) {
+            urgentCount++;
+            executeQueuedCommandSafe(server, cmd);
+        }
+
+        if (BUDGETED_QUEUE.isEmpty()) return;
+        long startNs = System.nanoTime();
+        double usedCost = 0.0;
+        while (!BUDGETED_QUEUE.isEmpty()) {
+            long elapsedNs = System.nanoTime() - startNs;
+            if (!shouldContinueHeavyDrain(usedCost, elapsedNs, MAX_HEAVY_COST_PER_TICK, TICK_COMMAND_BUDGET_NS)) {
+                break;
+            }
+            QueuedCommand heavy = BUDGETED_QUEUE.poll();
+            if (heavy == null) break;
+            usedCost += commandBudgetCost(heavy.type());
+            executeQueuedCommandSafe(server, heavy);
+        }
+    }
+
+    private static void executeQueuedCommandSafe(MinecraftServer server, QueuedCommand cmd) {
+        if (cmd.session().closed) return;
+        long t0 = System.nanoTime();
+        try {
+            handleCommand(server, cmd.session(), cmd.type(), cmd.msg());
+        } catch (Exception e) {
+            LOGGER.warn("[LuminaAgent] Malformed bridge command '{}': {}", cmd.type(), e.toString());
+            sendCmdResult(cmd.session(), cmd.msg(), false, "malformed_command");
+        } finally {
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            if (elapsedMs >= SLOW_OP_WARN_MS) {
+                LOGGER.warn("[LuminaAgent][Perf] BridgeServer.handleCommand({}) took {}ms", cmd.type(), elapsedMs);
+            }
+        }
+    }
+
     public static long currentLifeEpoch() {
         return LIFE_EPOCH.get();
     }
@@ -83,11 +204,13 @@ public final class BridgeServer {
     public static long bumpLifeEpoch(String reason) {
         long next = LIFE_EPOCH.incrementAndGet();
         STATE_SEQ.incrementAndGet();
+        invalidateSnapshotCache();
         LOGGER.debug("[LuminaAgent] lifeEpoch -> {} ({})", next, reason);
         return next;
     }
 
     public static long bumpStateSeq() {
+        invalidateSnapshotCache();
         return STATE_SEQ.incrementAndGet();
     }
 
@@ -186,6 +309,9 @@ public final class BridgeServer {
 
     public static void stop() {
         running = false;
+        URGENT_QUEUE.clear();
+        BUDGETED_QUEUE.clear();
+        invalidateSnapshotCache();
         for (ClientSession s : SESSIONS) {
             s.closeQuietly();
         }
@@ -281,16 +407,13 @@ public final class BridgeServer {
                     final ClientSession finalSession = session;
                     final String finalType = type;
                     final JsonObject finalMsg = msg;
-                    MinecraftServer srv = serverRef;
-                    if (srv != null) {
-                        srv.execute(() -> {
-                            try {
-                                handleCommand(srv, finalSession, finalType, finalMsg);
-                            } catch (Exception e) {
-                                LOGGER.warn("[LuminaAgent] Malformed bridge command '{}': {}", finalType, e.toString());
-                                sendCmdResult(finalSession, finalMsg, false, "malformed_command");
-                            }
-                        });
+                    if (serverRef != null) {
+                        QueuedCommand queued = new QueuedCommand(finalSession, finalType, finalMsg);
+                        if (isUrgentCommand(finalType)) {
+                            URGENT_QUEUE.offer(queued);
+                        } else {
+                            BUDGETED_QUEUE.offer(queued);
+                        }
                     }
                 }
             }
@@ -893,6 +1016,7 @@ public final class BridgeServer {
         @Nullable PlayerSabotageTracker.WorldEdit indirectCulprit
     ) {
         if (SESSIONS.isEmpty()) return;
+        invalidateSnapshotCache();
         JsonObject ev = new JsonObject();
         ev.addProperty("type", "damage");
         ev.addProperty("damageType", damageType);
@@ -948,6 +1072,7 @@ public final class BridgeServer {
 
     public static void emitDeathEvent(AgentPlayer bot, String damageType, @Nullable Entity killer) {
         if (SESSIONS.isEmpty()) return;
+        invalidateSnapshotCache();
         JsonObject ev = new JsonObject();
         ev.addProperty("type", "death");
         ev.addProperty("damageType", damageType);
@@ -1016,14 +1141,38 @@ public final class BridgeServer {
     }
 
     public static JsonObject buildStateSnapshot(MinecraftServer server) {
+        long t0 = System.nanoTime();
+        long nowMs = System.currentTimeMillis();
+        AgentPlayer bot = AgentLifecycleManager.getBot();
+        boolean online = bot != null && !bot.isRemoved();
+        SnapshotCacheKey curKey = online
+            ? new SnapshotCacheKey(
+                LIFE_EPOCH.get(),
+                STATE_SEQ.get(),
+                bot.serverLevel().dimension().location().toString(),
+                bot.getId(),
+                Math.round(bot.getHealth() * 10.0f),
+                bot.hurtTime > 0,
+                bot.getFoodData().getFoodLevel(),
+                true
+            )
+            : new SnapshotCacheKey(LIFE_EPOCH.get(), STATE_SEQ.get(), "", -1, 0, false, 0, false);
+
+        JsonObject cached = cachedSnapshotPayload;
+        if (cached != null && isSnapshotCacheValid(cachedSnapshotKey, curKey, cachedSnapshotAtMs, nowMs, SNAPSHOT_CACHE_TTL_MS)) {
+            return cached.deepCopy();
+        }
+
         JsonObject root = new JsonObject();
         root.addProperty("type", "state");
-        root.addProperty("lifeEpoch", LIFE_EPOCH.get());
-        root.addProperty("stateSeq", STATE_SEQ.get());
-        AgentPlayer bot = AgentLifecycleManager.getBot();
-        if (bot == null || bot.isRemoved()) {
+        root.addProperty("lifeEpoch", curKey.lifeEpoch());
+        root.addProperty("stateSeq", curKey.stateSeq());
+        if (!online) {
             root.addProperty("online", false);
-            return root;
+            cachedSnapshotKey = curKey;
+            cachedSnapshotPayload = root;
+            cachedSnapshotAtMs = nowMs;
+            return root.deepCopy();
         }
         root.addProperty("online", true);
         root.addProperty("dimension", bot.serverLevel().dimension().location().toString());
@@ -1107,31 +1256,57 @@ public final class BridgeServer {
         }
         root.add("inventory", allInv);
 
-        // S1 <-> S2 Perceptual Symmetry: serialize LivingEntities strictly from TacticalBlackboard.EntityBelief
-        // (same reaction-lagged coordinates, FOV/LOS filter, and no through-wall isAdmin leaks!).
+        // S1 <-> S2 Perceptual Symmetry (Zero 128x48x128 Full-World Scan!):
+        // Reuse TacticalBlackboard's 20Hz perception beliefs directly for mobs & players, plus a tight 18m vehicle check.
         TacticalBlackboard tbb = bot.getController().getTacticalBlackboard();
-        long nowMs = System.currentTimeMillis();
         Vec3 botLook = bot.getLookAngle().normalize();
+        var level = bot.serverLevel();
         JsonArray entities = new JsonArray();
-        List<Entity> nearby = bot.serverLevel().getEntities(bot, bot.getBoundingBox().inflate(64.0, 24.0, 64.0),
+        List<Entity> nearby = new ArrayList<>(16);
+        Set<UUID> seenEntityIds = new HashSet<>(24);
+
+        // 1. Players in same dimension (O(online players), reusing TBB belief before fallback check)
+        for (ServerPlayer sp : level.players()) {
+            if (sp == bot || !sp.isAlive()) continue;
+            if (bot.distanceToSqr(sp) > 64.0 * 64.0) continue;
+            TacticalBlackboard.EntityBelief pb = tbb.getBelief(sp.getUUID());
+            boolean perceived = (pb != null && (pb.visibleNow || pb.nametagSeenNow))
+                || TacticalBlackboard.canPerceivePlayerSocialOrVisual(bot, sp);
+            if (perceived && seenEntityIds.add(sp.getUUID())) {
+                nearby.add(sp);
+            }
+        }
+
+        // 2. Visible non-player LivingEntities directly from TacticalBlackboard's 20Hz cache (O(beliefs), zero AABB scan!)
+        for (TacticalBlackboard.EntityBelief b : tbb.getAllBeliefs()) {
+            if (!b.visibleNow || b.isPlayer) continue;
+            if (!seenEntityIds.add(b.uuid)) continue;
+            Entity ent = level.getEntity(b.uuid);
+            if (ent instanceof LivingEntity le && le.isAlive() && bot.distanceToSqr(le) <= 28.0 * 28.0) {
+                nearby.add(le);
+            }
+        }
+
+        // 3. Nearby rideable vehicles (tight 18m radius, distance-sorted, capped LOS checks)
+        List<Entity> vehicleCandidates = level.getEntities(bot, bot.getBoundingBox().inflate(18.0, 8.0, 18.0),
             e -> {
-                if (!e.isAlive()) return false;
-                if (e instanceof ServerPlayer sp) {
-                    return TacticalBlackboard.canPerceivePlayerSocialOrVisual(bot, sp);
-                }
-                if (bot.distanceToSqr(e) > 28.0 * 28.0) return false;
-                if (e instanceof LivingEntity le) {
-                    TacticalBlackboard.EntityBelief b = tbb.getBelief(le.getUUID());
-                    return b != null && b.visibleNow;
-                }
-                if (e instanceof AbstractBoat || e instanceof AbstractMinecart) {
-                    Vec3 delta = e.position().subtract(bot.getEyePosition());
-                    double dSq = delta.lengthSqr();
-                    boolean inCone = dSq <= 16.0 || (dSq > 1e-4 && botLook.dot(delta.normalize()) > 0.05);
-                    return inCone && SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.4, 0));
-                }
-                return false;
+                if (!e.isAlive() || !(e instanceof AbstractBoat || e instanceof AbstractMinecart)) return false;
+                Vec3 delta = e.position().subtract(bot.getEyePosition());
+                double dSq = delta.lengthSqr();
+                return dSq <= 16.0 || (dSq > 1e-4 && botLook.dot(delta.normalize()) > 0.05);
             });
+        if (vehicleCandidates.size() > 1) {
+            vehicleCandidates.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
+        }
+        int vehicleRayCap = Math.min(vehicleCandidates.size(), 6);
+        for (int i = 0; i < vehicleRayCap; i++) {
+            Entity veh = vehicleCandidates.get(i);
+            if (SubjectiveWorldView.hasTrueVisualLine(bot, veh.position().add(0, 0.4, 0))
+                && seenEntityIds.add(veh.getUUID())) {
+                nearby.add(veh);
+            }
+        }
+
         nearby.sort((a, b) -> {
             TacticalBlackboard.EntityBelief ba = tbb.getBelief(a.getUUID());
             TacticalBlackboard.EntityBelief bb2 = tbb.getBelief(b.getUUID());
@@ -1147,9 +1322,14 @@ public final class BridgeServer {
             eo.addProperty("name", e.getName().getString());
             eo.addProperty("type", BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath());
 
-            boolean nametagOnly = (e instanceof ServerPlayer sp)
-                && TacticalBlackboard.canPerceiveEntityVisually(bot, sp) == 0;
+            TacticalBlackboard.EntityBelief belief = tbb.getBelief(e.getUUID());
+            boolean nametagOnly = false;
             if (e instanceof ServerPlayer sp) {
+                if (belief != null && (belief.visibleNow || belief.nametagSeenNow)) {
+                    nametagOnly = !belief.visibleNow && belief.nametagSeenNow;
+                } else {
+                    nametagOnly = TacticalBlackboard.canPerceiveEntityVisually(bot, sp) == 0;
+                }
                 eo.addProperty("isPlayer", true);
                 if (nametagOnly) {
                     // Never leak isAdmin or exact coords on a through-wall nametag!
@@ -1161,7 +1341,6 @@ public final class BridgeServer {
                 eo.addProperty("isAdmin", CompatBridge.isAdmin(sp));
             }
 
-            TacticalBlackboard.EntityBelief belief = tbb.getBelief(e.getUUID());
             Vec3 perceivedPos = (belief != null && belief.laggedPos != null) ? belief.laggedPos : e.position();
             eo.addProperty("dist", Math.round(bot.position().distanceTo(perceivedPos) * 10.0) / 10.0);
             eo.addProperty("x", Math.round(perceivedPos.x));
@@ -1186,13 +1365,14 @@ public final class BridgeServer {
                 } else {
                     eo.addProperty("hpBand", "healthy");
                 }
-                ItemStack main = le.getMainHandItem();
+                boolean faintInvisible = belief != null && belief.uncertaintyRadius > 0.0;
+                ItemStack main = faintInvisible ? ItemStack.EMPTY : le.getMainHandItem();
                 if (!main.isEmpty()) {
                     eo.addProperty("mainHand", BuiltInRegistries.ITEM.getKey(main.getItem()).getPath());
                 }
                 if (le.isCrouching()) eo.addProperty("crouching", true);
                 if (tbb.perceptionQueue.didPerceiveSwingRecently(le.getUUID(), nowMs, 600L)) eo.addProperty("swinging", true);
-                if (le.isUsingItem() && !le.getUseItem().isEmpty()) {
+                if (!faintInvisible && le.isUsingItem() && !le.getUseItem().isEmpty()) {
                     eo.addProperty("usingItem", BuiltInRegistries.ITEM.getKey(le.getUseItem().getItem()).getPath());
                 }
                 if (le.isPassenger() && le.getVehicle() != null) {
@@ -1209,22 +1389,25 @@ public final class BridgeServer {
         }
         root.add("nearby", entities);
 
-        // STRICT FOV + LOS Dropped Items (no 360-degree omniscience or cellar/underground X-ray!)
+        // STRICT FOV + LOS Dropped Items: cone-filter & distance-sort FIRST, then cap raycasts to <= 16 nearest!
         JsonArray dropped = new JsonArray();
-        List<ItemEntity> items = bot.serverLevel().getEntitiesOfClass(
+        List<ItemEntity> itemCandidates = level.getEntitiesOfClass(
             ItemEntity.class, bot.getBoundingBox().inflate(14.0),
             e -> {
                 if (!e.isAlive() || e.getItem().isEmpty()) return false;
                 Vec3 delta = e.position().subtract(bot.getEyePosition());
                 double dSq = delta.lengthSqr();
-                boolean inCone = dSq <= 16.0 || (dSq > 1e-4 && botLook.dot(delta.normalize()) > 0.05);
-                return inCone && SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.25, 0));
+                return dSq <= 16.0 || (dSq > 1e-4 && botLook.dot(delta.normalize()) > 0.05);
             }
         );
-        items.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
-        int itemLimit = Math.min(items.size(), 10);
-        for (int i = 0; i < itemLimit; i++) {
-            ItemEntity ie = items.get(i);
+        if (itemCandidates.size() > 1) {
+            itemCandidates.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
+        }
+        int maxItemRays = Math.min(itemCandidates.size(), 16);
+        int collectedItems = 0;
+        for (int i = 0; i < maxItemRays && collectedItems < 10; i++) {
+            ItemEntity ie = itemCandidates.get(i);
+            if (!SubjectiveWorldView.hasTrueVisualLine(bot, ie.position().add(0, 0.25, 0))) continue;
             JsonObject io = new JsonObject();
             io.addProperty("item", BuiltInRegistries.ITEM.getKey(ie.getItem().getItem()).getPath());
             io.addProperty("count", ie.getItem().getCount());
@@ -1233,6 +1416,7 @@ public final class BridgeServer {
             io.addProperty("y", Math.round(ie.getY()));
             io.addProperty("z", Math.round(ie.getZ()));
             dropped.add(io);
+            collectedItems++;
         }
         root.add("droppedItems", dropped);
 
@@ -1253,7 +1437,17 @@ public final class BridgeServer {
                 root.addProperty("egocentricGrid", TacticalCombatSystem.buildEgocentricGrid(bot, bot.getController().getActiveCombatEntity()));
             }
         }
-        return root;
+
+        cachedSnapshotKey = curKey;
+        cachedSnapshotPayload = root;
+        cachedSnapshotAtMs = nowMs;
+
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        if (elapsedMs >= SLOW_OP_WARN_MS) {
+            LOGGER.warn("[LuminaAgent][Perf] BridgeServer.buildStateSnapshot took {}ms (nearby={}, itemCand={})",
+                elapsedMs, entities.size(), itemCandidates.size());
+        }
+        return root.deepCopy();
     }
 
     private static void applyTacticalIntent(AgentPlayer bot, AgentBlackboard bb, JsonObject obj) {
