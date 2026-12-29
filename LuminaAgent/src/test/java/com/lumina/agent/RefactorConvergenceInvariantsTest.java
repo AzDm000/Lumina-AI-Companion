@@ -142,15 +142,63 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(roofDeficit.startsWith("未封顶") && roofDeficit.contains("屋顶缺3块"),
             "Actual roof deficit must report 未封顶 + 屋顶缺3块 (got: " + roofDeficit + ")");
 
-        // Furnace fuel efficiency invariant: when allowRawLogs=false, raw logs must NEVER be inserted into slot 1!
+        // Pre-baked Fuel-Amplification DAG emergence (zero hardcoded log/plank rules!):
+        // Verify Bellman-Ford relaxation over synthetic MC recipes derives oak_log -> 4x oak_planks automatically
+        // while rejecting lossy/neutral transforms (planks -> sticks, planks -> slabs, coal_block -> coal).
+        Map<net.minecraft.world.item.Item, List<TechTreePlanner.CraftRule>> dagRecipes = new HashMap<>();
+        dagRecipes.put(Items.OAK_PLANKS, List.of(new TechTreePlanner.CraftRule(
+            "oak_planks", Items.OAK_PLANKS, 4, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 1, List.of(Items.OAK_LOG)))
+        )));
+        dagRecipes.put(Items.STICK, List.of(new TechTreePlanner.CraftRule(
+            "stick", Items.STICK, 4, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 2, List.of(Items.OAK_PLANKS)))
+        )));
+        dagRecipes.put(Items.OAK_SLAB, List.of(new TechTreePlanner.CraftRule(
+            "oak_slab", Items.OAK_SLAB, 6, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 3, List.of(Items.OAK_PLANKS)))
+        )));
+        dagRecipes.put(Items.COAL, List.of(new TechTreePlanner.CraftRule(
+            "coal_from_block", Items.COAL, 9, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 1, List.of(Items.COAL_BLOCK)))
+        )));
+        var bakedDag = TechTreePlanner.bakeFuelAmplificationDag(dagRecipes, st -> {
+            if (st.is(Items.COAL_BLOCK)) return 16000;
+            if (st.is(Items.COAL)) return 1600;
+            if (st.is(Items.OAK_LOG) || st.is(Items.OAK_PLANKS)) return 300;
+            if (st.is(Items.OAK_SLAB)) return 150;
+            if (st.is(Items.STICK)) return 100;
+            return 0;
+        });
+        assertTrue(bakedDag.containsKey(Items.OAK_LOG),
+            "1 oak_log -> 4 oak_planks (+896t gain) must emerge automatically from the pre-baked fuel DAG");
+        assertEquals(Items.OAK_PLANKS, bakedDag.get(Items.OAK_LOG).rule().outputItem());
+        assertTrue(bakedDag.get(Items.OAK_LOG).netBurnGainPerInput() > 800);
+        assertFalse(bakedDag.containsKey(Items.OAK_PLANKS),
+            "Planks -> sticks/slabs has <= 0 net burn gain and must NOT be upgraded");
+        assertFalse(bakedDag.containsKey(Items.COAL_BLOCK),
+            "Coal block -> 9 coal loses 1600t burn value and must NOT be broken down");
+
+        // Furnace fuel efficiency invariant: DAG-upgradable raw inputs must NEVER be fed directly when deferred!
         var logOnlyInv = new java.util.ArrayList<>(List.of(new net.minecraft.world.item.ItemStack(Items.OAK_LOG, 8)));
         net.minecraft.world.item.ItemStack[] emptySlot1 = { net.minecraft.world.item.ItemStack.EMPTY };
         var noRawRes = TechTreePlanner.topUpFurnaceFuelThermodynamic(
-            4, emptySlot1, 0, logOnlyInv, st -> 300, false
+            4, emptySlot1, 0, logOnlyInv, st -> 300, st -> bakedDag.containsKey(st.getItem())
         );
         assertEquals(0, noRawRes.totalInsertedCount(),
-            "Raw logs must not be fed directly into furnace when allowRawLogs=false (must split into 4x planks first)");
+            "DAG-upgradable raw fuels must not be fed directly into furnace before conversion");
         assertTrue(emptySlot1[0].isEmpty());
+
+        // Continuous Pickaxe-Durability x Depth Extraction Return Model:
+        assertEquals(0.0, AutonomyEngine.computeSubterraneanExtractionReturnPressure(15, 0), 1e-6,
+            "On surface (depth=0), low pickaxe durability must not trigger subterranean extraction pressure");
+        assertEquals(0.0, AutonomyEngine.computeSubterraneanExtractionReturnPressure(60, 14), 1e-6,
+            "Healthy pickaxe durability above depth extraction reserve must have zero return pressure");
+        double midPressure = AutonomyEngine.computeSubterraneanExtractionReturnPressure(38, 20);
+        assertTrue(midPressure > 0.25 && midPressure < 0.85,
+            "Depleting pickaxe reserve at depth=20 must produce smooth intermediate return pressure (got " + midPressure + ")");
+        assertTrue(AutonomyEngine.computeSubterraneanExtractionReturnPressure(20, 25) >= 0.85,
+            "Critical pickaxe durability at depth=25 must trigger proactive surface return before shattering underground");
     }
 
     @Test

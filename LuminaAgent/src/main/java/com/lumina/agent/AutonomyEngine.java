@@ -821,13 +821,15 @@ public final class AutonomyEngine {
             }
         }
 
-        // 7. Natural Cave Expedition (Concave Iron/Coal Saturation -> stops once Iron Kit + 16 ingots saturated!)
+        // 7. Natural Cave Expedition (Concave Iron/Coal Saturation + Pickaxe-Durability × Depth readiness!)
         int totalIron = totalKnownIronEquivalent(hm, inv);
         boolean fullIronArmor = isFullIronOrBetterArmor(bot);
         if (inOverworld && bestPickTier >= 2.0 && (!fullIronArmor || totalIron < 14 || coalKnown < 10)) {
-            // Concave marginal desire: decays exponentially as iron stock approaches saturation!
+            int effPickDur = estimateEffectivePickaxeDurability(level, bot);
+            double durReadiness = Math.min(1.0, effPickDur / 40.0);
+            // Concave marginal desire: decays exponentially as iron stock approaches saturation and scales with pickaxe reserve!
             double ironGap = fullIronArmor ? Math.exp(-totalIron / 10.0) * 0.45 : (0.78 * Math.exp(-totalIron / 22.0));
-            double caveDesire = Math.max(ironGap, coalKnown < 4 ? 0.58 : 0.0);
+            double caveDesire = Math.max(ironGap, coalKnown < 4 ? 0.58 : 0.0) * durReadiness;
             if (caveDesire > 0.22) {
                 addCandidate(candidates, now, "cave_mining_expedition", ProjectKind.CAVE_EXPEDITION,
                     "寻找自然洞穴插火把探矿（煤/铁）", null, 1, caveDesire, 0.15 * wanderlust, 0.6);
@@ -1766,6 +1768,26 @@ public final class AutonomyEngine {
             }
         }
 
+        // 0b. Continuous Pickaxe-Durability x Depth Extraction Return Model:
+        // Digging out of depth d via a 2-block-tall staircase consumes ~2.2*d + 10 durability;
+        // when subterranean effective durability (carried + L1/L2 craftable backup) enters the extraction reserve
+        // envelope (pressure >= 0.85), proactively return to surface BEFORE the last pickaxe shatters underground!
+        if (bot.getController().getWorldView().isSubterranean(level, bot.blockPosition()) && !isEscapeExhaustedNow()) {
+            HomesteadManager hmRef = homesteadOf(bot);
+            int surfaceRefY = (hmRef.hasHomestead() && hmRef.getHomesteadAnchor() != null)
+                ? hmRef.getHomesteadAnchor().getY()
+                : level.getSeaLevel();
+            int depthBelowSurface = Math.max(0, surfaceRefY - bot.blockPosition().getY());
+            int effectivePickDur = estimateEffectivePickaxeDurability(level, bot);
+            double retPressure = computeSubterraneanExtractionReturnPressure(effectivePickDur, depthBelowSurface);
+            if (retPressure >= 0.85) {
+                AgentTelemetryProbe.record("AUTONOMY", "MINE_DURABILITY_DEPTH_RETURN", 2_000L,
+                    "dur=" + effectivePickDur + " depth=" + depthBelowSurface + " p=" + String.format("%.2f", retPressure));
+                beginUnifiedEscapeToSurface(bot, "excavation_durability_return");
+                return;
+            }
+        }
+
         // 1. Place a torch in dark natural caves (brightness < 5) via ChannelArbiter(LOOK + MAINHAND) + useItemOn!
         maybePlaceCaveTorch(level, bot, gaze, arbiter);
 
@@ -2029,6 +2051,16 @@ public final class AutonomyEngine {
                         + ")，已暂停等待脱困条件改善");
             }
             return true;
+        }
+
+        // L1+L2 Emergency Pickaxe Self-Craft before Tier C upward excavation:
+        // If escaping a sealed pit with 0 pickaxes AND L1/L2 carries materials (wood + stone/iron), craft a pickaxe first!
+        if (escapeTierCAttempts >= 1 && bestToolTier(bot.getInventory(), PickaxeItem.class) < 1.0) {
+            if (tryBootstrapToolBeforeHarvest(level, bot, PICKAXE_TIERS, PickaxeItem.class, 1.0,
+                TechTreePlanner.StepKind.EXPLORE_CAVE_MINE, moveExec, fallMit, gaze, arbiter)) {
+                escapeStallTicks = 0;
+                return true;
+            }
         }
 
         // TERRAIN_BLOCK Self-Supply Loop during Tier C climb:
@@ -3286,6 +3318,44 @@ public final class AutonomyEngine {
      * Credits net distance closing (>=0.80m) AND active macro-detour maneuvers so long (>100m) commutes
      * to bed/warehouse never falsely trip the 48s stalled_timeout while genuinely making headway.
      */
+    /** Sums remaining durability across all carried pickaxes in L1+L2 (0..35). */
+    static int countTotalPickaxeDurability(Inventory inv) {
+        int total = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!st.isEmpty() && st.getItem() instanceof PickaxeItem) {
+                total += Math.max(1, st.getMaxDamage() - st.getDamageValue());
+            }
+        }
+        return total;
+    }
+
+    /** Effective pickaxe durability reserve = carried pickaxes + immediately L1/L2-craftable backup pickaxe. */
+    private int estimateEffectivePickaxeDurability(ServerLevel level, AgentPlayer bot) {
+        int carried = countTotalPickaxeDurability(bot.getInventory());
+        TechTreePlanner.PlanStep backup = TechTreePlanner.planHighestImmediateTool(
+            level, bot, PICKAXE_TIERS, 1.0, TechTreePlanner.StepKind.EXPLORE_CAVE_MINE
+        );
+        if (backup != null && backup.targetItem() != null) {
+            int craftedMax = backup.targetItem().getDefaultInstance().getMaxDamage();
+            carried += Math.max(59, craftedMax);
+        }
+        return carried;
+    }
+
+    /**
+     * Continuous subterranean extraction return pressure in [0, 1] coupling remaining pickaxe durability with depth:
+     * escaping depth {@code d} via a 2-block-tall 45° staircase costs ~{@code 2.2 * d + 10} durability.
+     * Pressure rises smoothly from 0 (reserveRatio >= 1.0) to 1.0 (reserveRatio <= 0.45), driving proactive return
+     * to surface BEFORE the final pickaxe shatters underground!
+     */
+    static double computeSubterraneanExtractionReturnPressure(int effectivePickaxeDurability, int depthBelowSurface) {
+        if (depthBelowSurface <= 2) return 0.0;
+        double requiredEscapeDurability = Math.max(8.0, 2.2 * depthBelowSurface + 10.0);
+        double reserveRatio = Math.max(0, effectivePickaxeDurability) / requiredEscapeDurability;
+        return UtilityCurves.clamp01((1.0 - reserveRatio) / 0.55);
+    }
+
     private void navigateTowardGoalWithProgress(
         AgentPlayer bot, MovementExecutor moveExec, BlockPos navGoal,
         double arriveDist, boolean sprint, boolean allowPlace, boolean allowMine,

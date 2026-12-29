@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
 /**
@@ -123,6 +124,16 @@ public final class TechTreePlanner {
     private static volatile boolean indexed = false;
     private static final Map<Item, List<CraftRule>> CRAFT_BY_OUTPUT = new HashMap<>();
     private static final Map<Item, List<SmeltRule>> SMELT_BY_OUTPUT = new HashMap<>();
+    private static final Map<Item, FuelUpgradeRule> PREBAKED_FUEL_UPGRADE = new HashMap<>();
+    private static final double FUEL_DAG_CRAFT_OVERHEAD_TICKS = 4.0;
+
+    /** Pre-baked 2x2 fuel-amplification DAG edge: crafting {@code rule} yields strictly higher burn ticks per input! */
+    public record FuelUpgradeRule(
+        CraftRule rule,
+        int inputCount,
+        int effectiveBurnPerInput,
+        int netBurnGainPerInput
+    ) {}
 
     private TechTreePlanner() {}
 
@@ -130,6 +141,7 @@ public final class TechTreePlanner {
         if (indexed) return;
         CRAFT_BY_OUTPUT.clear();
         SMELT_BY_OUTPUT.clear();
+        PREBAKED_FUEL_UPGRADE.clear();
 
         Collection<RecipeHolder<?>> all = level.recipeAccess().getRecipes();
         int craftCount = 0;
@@ -217,8 +229,67 @@ public final class TechTreePlanner {
             } catch (Exception ignored) {}
         }
 
+        PREBAKED_FUEL_UPGRADE.putAll(bakeFuelAmplificationDag(CRAFT_BY_OUTPUT, st -> burnDurationTicks(level, st)));
         indexed = true;
-        LOGGER.info("[LuminaAgent] TechTreePlanner indexed {} crafting & {} smelting rules from 1.21.4 RecipeManager.", craftCount, smeltCount);
+        LOGGER.info("[LuminaAgent] TechTreePlanner indexed {} crafting, {} smelting rules & {} pre-baked fuel-amplification DAG paths from 1.21.4 RecipeManager.",
+            craftCount, smeltCount, PREBAKED_FUEL_UPGRADE.size());
+    }
+
+    /**
+     * Pre-bakes single-input 2x2 fuel-amplification paths via Bellman-Ford DAG relaxation over real MC recipes
+     * and vanilla FuelValues (zero hardcoded log/plank rules!):
+     * - 1 oak_log (300t) -> 4 oak_planks (1200t - 4t = 1196t) EMERGES naturally (+896t gain);
+     * - 1 bamboo_block (300t) -> 2 bamboo_planks (596t) EMERGES naturally (+296t gain);
+     * - 2 planks (600t) -> 4 sticks (396t), 3 planks (900t) -> 6 slabs (896t), 1 coal_block (16000t) -> 9 coal (14396t)
+     *   all have <= 0 net gain and are automatically rejected!
+     */
+    static Map<Item, FuelUpgradeRule> bakeFuelAmplificationDag(
+        Map<Item, List<CraftRule>> craftByOutput,
+        ToIntFunction<ItemStack> burnFn
+    ) {
+        Map<Item, Double> bestBurn = new HashMap<>();
+        Map<Item, FuelUpgradeRule> upgrades = new HashMap<>();
+        List<CraftRule> singleSlotHandRules = new ArrayList<>();
+
+        for (List<CraftRule> rules : craftByOutput.values()) {
+            for (CraftRule r : rules) {
+                if (r.requires3x3Table() || r.ingredients().size() != 1) continue;
+                IngredientSlot slot = r.ingredients().get(0);
+                if (slot.count() <= 0 || slot.acceptedItems().isEmpty()) continue;
+                singleSlotHandRules.add(r);
+                bestBurn.computeIfAbsent(r.outputItem(), it -> (double) Math.max(0, burnFn.applyAsInt(it.getDefaultInstance())));
+                for (Item inItem : slot.acceptedItems()) {
+                    bestBurn.computeIfAbsent(inItem, it -> (double) Math.max(0, burnFn.applyAsInt(it.getDefaultInstance())));
+                }
+            }
+        }
+
+        for (int pass = 0; pass < 4; pass++) {
+            boolean changed = false;
+            for (CraftRule r : singleSlotHandRules) {
+                double outUnitBurn = bestBurn.getOrDefault(r.outputItem(), 0.0);
+                double outTotalBurn = r.outputCount() * outUnitBurn;
+                if (outTotalBurn <= FUEL_DAG_CRAFT_OVERHEAD_TICKS) continue;
+                IngredientSlot slot = r.ingredients().get(0);
+                int inCount = slot.count();
+                double yieldPerInput = (outTotalBurn - FUEL_DAG_CRAFT_OVERHEAD_TICKS) / (double) inCount;
+                for (Item inItem : slot.acceptedItems()) {
+                    if (inItem == r.outputItem()) continue;
+                    double curBest = bestBurn.getOrDefault(inItem, 0.0);
+                    int directBurn = Math.max(0, burnFn.applyAsInt(inItem.getDefaultInstance()));
+                    // Only index genuine fuel-amplification upgrades (either amplifying an existing fuel or
+                    // converting a raw single-ingredient biomass directly into fuel with net gain > 0)
+                    if (yieldPerInput > curBest + 1e-3 && yieldPerInput > directBurn + 1e-3) {
+                        bestBurn.put(inItem, yieldPerInput);
+                        int effInt = (int) Math.round(yieldPerInput);
+                        upgrades.put(inItem, new FuelUpgradeRule(r, inCount, effInt, Math.max(1, effInt - directBurn)));
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        return upgrades;
     }
 
     private static List<IngredientSlot> toIngredientSlots(Map<Ingredient, Integer> grouped) {
@@ -1134,16 +1205,17 @@ public final class TechTreePlanner {
     }
 
     /**
-     * Sums effective burn ticks across inventory slots, counting each burnable log at its 2x2-crafted plank
-     * yield (4 planks * 300t = 1200t) so thermodynamic checks never underestimate carried wood!
+     * Sums effective burn ticks across inventory slots, consulting the pre-baked Fuel-Amplification DAG
+     * (so any 2x2-amplifiable fuel like logs/bamboo_blocks is valued at its exact DAG-derived yield!).
      */
     public static int estimateEffectiveCarriedFuelBurnTicks(List<ItemStack> slots, ToIntFunction<ItemStack> burnDurationFn) {
         int total = 0;
         for (ItemStack st : slots) {
-            if (!isUsableFurnaceFuel(st)) continue;
-            if (isBurnableLogItem(st)) {
-                total += st.getCount() * 1200;
-            } else {
+            if (st == null || st.isEmpty()) continue;
+            FuelUpgradeRule upg = PREBAKED_FUEL_UPGRADE.get(st.getItem());
+            if (upg != null && st.getCount() >= upg.inputCount()) {
+                total += st.getCount() * upg.effectiveBurnPerInput();
+            } else if (isUsableFurnaceFuel(st)) {
                 total += st.getCount() * Math.max(0, burnDurationFn.applyAsInt(st));
             }
         }
@@ -1156,38 +1228,43 @@ public final class TechTreePlanner {
         return estimateEffectiveCarriedFuelBurnTicks(slots, burnDurationFn);
     }
 
-    /** Converts just enough burnable logs into planks (4x burn value: 300t -> 1200t per log!) for smelting fuel. */
-    public static boolean tryConvertLogsToPlanksForFuel(ServerLevel level, AgentPlayer bot, int neededBurnTicks) {
+    /**
+     * Executes pre-baked Fuel-Amplification DAG upgrades (O(1) lookup, zero hardcoded log/plank rules!)
+     * until {@code neededBurnTicks} is satisfied or no compatible upgradable fuel remains in inventory.
+     */
+    public static boolean tryApplyPrebakedFuelUpgrades(
+        ServerLevel level, AgentPlayer bot, ItemStack slot1Cur, int neededBurnTicks
+    ) {
         if (neededBurnTicks <= 0) return false;
         ensureIndexed(level);
         Inventory inv = bot.getInventory();
-        int logsNeeded = Math.max(1, Math.min(16, (neededBurnTicks + 1199) / 1200));
+        int remaining = neededBurnTicks;
         boolean craftedAny = false;
-        for (int k = 0; k < logsNeeded && countCarriedTag(inv, ItemTags.LOGS_THAT_BURN) >= 1; k++) {
-            boolean stepDone = false;
-            for (var entry : CRAFT_BY_OUTPUT.entrySet()) {
-                Item outItem = entry.getKey();
-                if (!isBurnablePlanksItem(outItem.getDefaultInstance())) continue;
-                for (CraftRule r : entry.getValue()) {
-                    if (!r.requires3x3Table() && executeCraftRule(level, bot, r)) {
-                        stepDone = true;
-                        craftedAny = true;
-                        break;
-                    }
+
+        for (int guard = 0; guard < 16 && remaining > 0; guard++) {
+            FuelUpgradeRule bestUpg = null;
+            for (int i = 0; i < 36; i++) {
+                ItemStack st = inv.getItem(i);
+                if (st.isEmpty()) continue;
+                FuelUpgradeRule upg = PREBAKED_FUEL_UPGRADE.get(st.getItem());
+                if (upg == null || st.getCount() < upg.inputCount()) continue;
+                if (!slot1Cur.isEmpty() && !slot1Cur.is(upg.rule().outputItem())) continue;
+                if (bestUpg == null || upg.netBurnGainPerInput() > bestUpg.netBurnGainPerInput()) {
+                    bestUpg = upg;
                 }
-                if (stepDone) break;
             }
-            if (!stepDone) break;
+            if (bestUpg == null) break;
+            if (!executeCraftRule(level, bot, bestUpg.rule())) break;
+            craftedAny = true;
+            remaining -= bestUpg.inputCount() * bestUpg.effectiveBurnPerInput();
         }
         return craftedAny;
     }
 
     /**
      * Unified Furnace Fuel Preparation & Thermodynamic Loader (shared by both AutonomyEngine and FoodProvisioner!):
-     * 1. Whenever slot 1 is empty or holds planks and non-log fuels cannot cover the cook deficit, converts
-     *    burnable logs into 4x planks in the 2x2 inventory grid (300t -> 1200t per log = 4x fuel efficiency!);
-     * 2. Refuses to feed raw logs directly into slot 1 unless inventory is completely full and conversion failed,
-     *    preventing raw log waste on both ore smelting AND food cooking.
+     * 1. Consults the pre-baked Fuel-Amplification DAG to upgrade raw fuels (e.g. logs -> 4x planks) before loading;
+     * 2. Refuses to burn DAG-upgradable raw inputs directly unless inventory is completely full and crafting failed.
      */
     public static FurnaceFuelAssessment prepareAndLoadFurnaceFuel(
         ServerLevel level,
@@ -1196,38 +1273,45 @@ public final class TechTreePlanner {
         ItemStack[] slot1Ref,
         int estimatedLitRemainingTicks
     ) {
+        ensureIndexed(level);
         Inventory inv = bot.getInventory();
         ItemStack slot1Cur = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
         int reqTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
         int curSlot1Burn = slot1Cur.isEmpty() ? 0 : slot1Cur.getCount() * burnDurationTicks(level, slot1Cur);
         int preDeficit = Math.max(0, reqTicks - (Math.max(0, estimatedLitRemainingTicks) + curSlot1Burn));
 
-        boolean allowRawLogsFallback = false;
-        if (preDeficit > 0 && (slot1Cur.isEmpty() || isBurnablePlanksItem(slot1Cur))) {
-            int nonLogFuelTicks = 0;
-            int logCount = 0;
+        boolean allowUpgradableRawFallback = false;
+        if (preDeficit > 0) {
+            int directReadyFuelTicks = 0;
+            boolean hasCompatibleUpgradable = false;
             for (int i = 0; i < 36; i++) {
                 ItemStack s = inv.getItem(i);
-                if (isBurnableLogItem(s)) {
-                    logCount += s.getCount();
+                if (s.isEmpty()) continue;
+                FuelUpgradeRule upg = PREBAKED_FUEL_UPGRADE.get(s.getItem());
+                if (upg != null && s.getCount() >= upg.inputCount()) {
+                    if (slot1Cur.isEmpty() || slot1Cur.is(upg.rule().outputItem())) {
+                        hasCompatibleUpgradable = true;
+                    }
                 } else if (isUsableFurnaceFuel(s)) {
-                    nonLogFuelTicks += s.getCount() * burnDurationTicks(level, s);
+                    directReadyFuelTicks += s.getCount() * burnDurationTicks(level, s);
                 }
             }
-            if (nonLogFuelTicks < preDeficit && logCount > 0) {
-                boolean converted = tryConvertLogsToPlanksForFuel(level, bot, preDeficit - nonLogFuelTicks);
-                if (!converted) {
-                    // Only fall back to raw logs if backpack was literally 100% full and could not craft planks
-                    allowRawLogsFallback = true;
+            if (directReadyFuelTicks < preDeficit && hasCompatibleUpgradable) {
+                boolean upgraded = tryApplyPrebakedFuelUpgrades(level, bot, slot1Cur, preDeficit - directReadyFuelTicks);
+                if (!upgraded) {
+                    allowUpgradableRawFallback = true;
                 }
             }
         }
 
         List<ItemStack> invView = new ArrayList<>(36);
         for (int i = 0; i < 36; i++) invView.add(inv.getItem(i));
+        Predicate<ItemStack> isUpgradableRaw = allowUpgradableRawFallback
+            ? (st -> false)
+            : (st -> st != null && !st.isEmpty() && PREBAKED_FUEL_UPGRADE.containsKey(st.getItem()));
         return topUpFurnaceFuelThermodynamic(
             inputCount, slot1Ref, estimatedLitRemainingTicks, invView,
-            st -> burnDurationTicks(level, st), allowRawLogsFallback
+            st -> burnDurationTicks(level, st), isUpgradableRaw
         );
     }
 
@@ -1245,7 +1329,7 @@ public final class TechTreePlanner {
         List<ItemStack> invSlots,
         ToIntFunction<ItemStack> burnDurationFn
     ) {
-        return topUpFurnaceFuelThermodynamic(inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, true);
+        return topUpFurnaceFuelThermodynamic(inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, st -> false);
     }
 
     public static FurnaceFuelAssessment topUpFurnaceFuelThermodynamic(
@@ -1254,7 +1338,7 @@ public final class TechTreePlanner {
         int estimatedLitRemainingTicks,
         List<ItemStack> invSlots,
         ToIntFunction<ItemStack> burnDurationFn,
-        boolean allowRawLogs
+        Predicate<ItemStack> deferUpgradableRawFuel
     ) {
         int requiredBurnTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
         ItemStack slot1 = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
@@ -1267,8 +1351,8 @@ public final class TechTreePlanner {
         while (loadedTicks < requiredBurnTicks) {
             int deficit = requiredBurnTicks - loadedTicks;
             if (!slot1.isEmpty()) {
-                if (!allowRawLogs && isBurnableLogItem(slot1)) {
-                    // Never stack more raw logs on top of a leftover raw log; let it finish burning then load 4x planks!
+                if (deferUpgradableRawFuel != null && deferUpgradableRawFuel.test(slot1)) {
+                    // Never stack more DAG-upgradable raw inputs on top of a leftover raw fuel; let it finish burning!
                     break;
                 }
                 int cap = slot1.getMaxStackSize() - slot1.getCount();
@@ -1298,7 +1382,7 @@ public final class TechTreePlanner {
                 for (int i = 0; i < invSlots.size(); i++) {
                     ItemStack st = invSlots.get(i);
                     if (!isUsableFurnaceFuel(st)) continue;
-                    if (!allowRawLogs && isBurnableLogItem(st)) continue;
+                    if (deferUpgradableRawFuel != null && deferUpgradableRawFuel.test(st)) continue;
                     int burn = burnDurationFn.applyAsInt(st);
                     if (burn <= 0) continue;
                     int tier = fuelPriorityTier(st);
