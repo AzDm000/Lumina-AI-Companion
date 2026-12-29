@@ -1079,4 +1079,43 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(simReady >= 12 && simLogs >= 10,
             "Equilibrium must reach healthy ready scaffold (" + simReady + ") while preserving log surplus (" + simLogs + ")");
     }
+
+    @Test
+    void naturalCaveScalePriorConnectedComponentAndCommuteFrictionCoexistenceInvariants() {
+        // 1. Connected-component G_cave: large natural cavern gets high prior; distant tiny pit stays isolated & low!
+        CaveTopologyGraph g = new CaveTopologyGraph();
+        long t = 20_000L;
+        g.observePosition(new BlockPos(0, 64, 0), true, 0, 0f, false, t);
+        for (int i = 1; i <= 10; i++) {
+            g.observePosition(new BlockPos(i * 8, 42, 0), false, 6, 0f, false, t + i * 100);
+        }
+        // Separate tiny pit 250m away
+        BlockPos tinyPit = new BlockPos(250, 50, 250);
+        g.observePosition(tinyPit, false, 1, 0f, false, t + 5000);
+
+        double gSurface = g.computeObservedCaveScalePrior(new BlockPos(0, 64, 0), false, t + 6000);
+        double gLargeCavern = g.computeObservedCaveScalePrior(new BlockPos(40, 42, 0), true, t + 6000);
+        double gTinyPit = g.computeObservedCaveScalePrior(tinyPit, true, t + 6000);
+        assertEquals(0.0, gSurface, 1e-6, "Surface must have G_cave = 0");
+        assertTrue(gLargeCavern > 0.65, "Large connected cavern (10 nodes, 60 frontiers) must yield high G_cave (" + gLargeCavern + ")");
+        assertTrue(gTinyPit < 0.12, "Distant tiny 1-node pit must NOT be polluted by old cavern (" + gTinyPit + ")");
+
+        // 2. Unified C_commute: surface prefers home furnace & dusk sleep; deep cave prefers field furnace & stays mining!
+        double cSurface = TechTreePlanner.computeTotalCommuteFriction(1.4, false, 0.0, 0.0);
+        double cDeepCave = TechTreePlanner.computeTotalCommuteFriction(1.8, true, 22.0, 45.0);
+        assertTrue(cSurface <= 3.8, "Surface 40m commute (" + cSurface + ") should prefer home furnace");
+        assertTrue(cDeepCave > 3.8, "Deep cave (depth=22, homing=45) commute (" + cDeepCave + ") must prefer field furnace");
+
+        double uSleepSurface = 0.64 * AutonomyEngine.computeCommuteDiscountFactor(cSurface);
+        double uSleepDeepCave = 0.64 * AutonomyEngine.computeCommuteDiscountFactor(cDeepCave);
+        assertTrue(uSleepSurface > 0.48, "Surface dusk sleep stays high priority (" + uSleepSurface + ")");
+        assertTrue(uSleepDeepCave < 0.28, "Deep cave dusk sleep yields smoothly to cavern mining (" + uSleepDeepCave + ")");
+
+        // 3. MVT effective cave demand & elastic batch iron horizon
+        double effDemandInBigCave = AutonomyEngine.computeEffectiveCaveMiningDemand(0.08, gLargeCavern);
+        assertTrue(effDemandInBigCave > 0.42, "Large natural cavern must keep cave mining attractive even when kit deficit is low (" + effDemandInBigCave + ")");
+        assertEquals(8, AutonomyEngine.computeCaveExpeditionIronTarget(0.0));
+        assertTrue(AutonomyEngine.computeCaveExpeditionIronTarget(gLargeCavern) >= 16,
+            "Large natural cavern must expand single-trip iron batch target before returning home");
+    }
 }

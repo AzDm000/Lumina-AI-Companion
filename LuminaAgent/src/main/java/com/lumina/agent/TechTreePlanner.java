@@ -519,7 +519,23 @@ public final class TechTreePlanner {
         return resolveMissingRecursive(level, bot, target, missing, allowL3Belief, visiting, memo, 0);
     }
 
-    /** Estimates Weber-Fechner logarithmic round-trip commute friction to L3 homestead storage (zero magic cutoff). */
+    /**
+     * Unified spatial commute friction C_commute combining surface Weber-Fechner travel cost
+     * with real subterranean vertical climb and CaveTopologyGraph homing tortuosity.
+     */
+    public static double computeTotalCommuteFriction(
+        double baseLogCommute, boolean subterranean, double depthBelowHome, double homingDirectedCost
+    ) {
+        double base = Math.max(0.0, baseLogCommute);
+        if (!subterranean) return base;
+        double depthPen = 0.14 * Math.max(0.0, depthBelowHome);
+        double topoPen = Double.isFinite(homingDirectedCost)
+            ? 0.03 * Math.min(120.0, Math.max(0.0, homingDirectedCost))
+            : 3.6;
+        return base + depthPen + topoPen;
+    }
+
+    /** Estimates unified round-trip commute friction to L3 homestead storage (surface + subterranean climb/topology). */
     public static double estimateL3CommuteCost(AgentPlayer bot, @Nullable HomesteadManager hm) {
         if (bot == null || hm == null || !hm.hasHomestead()) return 0.0;
         net.minecraft.core.BlockPos anchor = hm.getHomesteadAnchor() != null
@@ -527,8 +543,15 @@ public final class TechTreePlanner {
             : hm.getOwnedChestPos();
         if (anchor == null) return 0.0;
         SubjectiveWorldView wv = bot.getController().getWorldView();
-        double oneWaySec = wv.estimateOneWayReturnTimeSec(bot.blockPosition(), anchor, System.currentTimeMillis());
-        return SubjectiveWorldView.computeLogCommuteCost(oneWaySec);
+        long now = System.currentTimeMillis();
+        double oneWaySec = wv.estimateOneWayReturnTimeSec(bot.blockPosition(), anchor, now);
+        double baseLog = SubjectiveWorldView.computeLogCommuteCost(oneWaySec);
+        boolean sub = wv.isSubterranean(bot.serverLevel(), bot.blockPosition());
+        double depth = Math.max(0.0, anchor.getY() - bot.getY());
+        double homingCost = sub
+            ? wv.getTopologyGraph().estimateHomingCost(bot.blockPosition(), now).directedCost()
+            : 0.0;
+        return computeTotalCommuteFriction(baseLog, sub, depth, homingCost);
     }
 
     /**

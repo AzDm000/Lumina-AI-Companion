@@ -162,23 +162,31 @@ public final class WorldBeliefStore {
 
         SubjectiveWorldView wv = bot.getController().getWorldView();
         BlockPos origin = bot.blockPosition();
+        int ox = origin.getX();
+        int oy = origin.getY();
+        int oz = origin.getZ();
         BlockPos best = null;
         double bestScore = Double.POSITIVE_INFINITY;
         int dyRange = (kind == WorkstationKind.CRAFTING_TABLE) ? 3 : 4;
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
 
+        // Zero-raycast, column-sky-cached O(1) subjective scan (eliminates 30k+ level.clip/tick cave spikes!):
         for (int dx = -radius; dx <= radius; dx++) {
-            for (int dy = -dyRange; dy <= dyRange; dy++) {
-                for (int dz = -radius; dz <= radius; dz++) {
-                    BlockPos p = origin.offset(dx, dy, dz);
-                    if (!level.hasChunkAt(p)) continue;
-                    // Strict Zero-X-Ray gate BEFORE reading real level block state!
-                    if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
-                        && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
-                        continue;
-                    }
-                    BlockState st = wv.getBelievedState(level, p);
+            int wx = ox + dx;
+            for (int dz = -radius; dz <= radius; dz++) {
+                int wz = oz + dz;
+                if (!level.hasChunk(wx >> 4, wz >> 4)) continue;
+                int colSkyY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, wx, wz);
+                for (int dy = -dyRange; dy <= dyRange; dy++) {
+                    int wy = oy + dy;
+                    // Strict Zero-X-Ray O(1) subjective gate BEFORE reading any block state!
+                    if (!wv.isKnownOrOpenSky(wx, wy, wz, colSkyY)) continue;
+                    mp.set(wx, wy, wz);
+                    BlockState st = wv.getBelievedState(level, mp);
                     if (!matchesKind(st, kind)) continue;
-                    // Re-verify live state only after passing subjective perception gate
+
+                    BlockPos p = mp.immutable();
+                    // Re-verify live state only on rare matched candidates
                     BlockState live = level.getBlockState(p);
                     if (!matchesKind(live, kind)) continue;
 

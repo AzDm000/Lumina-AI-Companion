@@ -472,7 +472,16 @@ public final class AutonomyEngine {
             startProject(bot, fOpt, "brain_fishing");
             return "started:leisure_fishing";
         }
-        if (projectId.toLowerCase().contains("home") || projectId.toLowerCase().contains("camp") || projectId.toLowerCase().contains("base")) {
+        String lowId = projectId.toLowerCase();
+        if (lowId.contains("cave") || lowId.contains("mine") || lowId.contains("ore") || lowId.contains("挖矿") || lowId.contains("探矿")) {
+            FrontierOption mOpt = new FrontierOption(
+                "cave_mining_expedition", ProjectKind.CAVE_EXPEDITION,
+                "深入自然矿洞插火把采矿（煤/铁/钻石）", null, 1, 0.62, "大脑/玩家指定挖矿"
+            );
+            startProject(bot, mOpt, "brain_mining");
+            return "started:cave_mining_expedition";
+        }
+        if (lowId.contains("home") || lowId.contains("camp") || lowId.contains("base")) {
             FrontierOption hOpt = new FrontierOption("establish_homestead", ProjectKind.ESTABLISH_HOMESTEAD, "选址搭建个人小基地", null, 1, 0.50, "大脑选择建家");
             startProject(bot, hOpt, "brain_homestead");
             return "started:establish_homestead";
@@ -866,11 +875,16 @@ public final class AutonomyEngine {
         ExpeditionEconomics.ReadinessBreakdown caveReadiness = ExpeditionEconomics.evaluateBotReadiness(
             level, bot, ExpeditionEconomics.ReadinessProfile.CAVE_MINING, effPickDur
         );
-        if (inOverworld && bestPickTier >= 2.0 && kitDeficit.caveMiningDemand() > 0.18) {
-            double caveDesire = kitDeficit.caveMiningDemand() * (0.25 + 0.75 * caveReadiness.compositeReadiness());
+        SubjectiveWorldView wvEval = bot.getController().getWorldView();
+        boolean isSubNow = wvEval.isSubterranean(level, bot.blockPosition());
+        double caveScalePrior = wvEval.getTopologyGraph().computeObservedCaveScalePrior(bot.blockPosition(), isSubNow, now);
+        double effCaveDemand = computeEffectiveCaveMiningDemand(kitDeficit.caveMiningDemand(), caveScalePrior);
+        if (inOverworld && bestPickTier >= 2.0 && effCaveDemand > 0.18) {
+            double caveDesire = effCaveDemand * (0.25 + 0.75 * caveReadiness.compositeReadiness());
             if (caveDesire > 0.20) {
                 addCandidate(candidates, now, "cave_mining_expedition", ProjectKind.CAVE_EXPEDITION,
-                    "寻找自然洞穴插火把探矿（煤/铁/钻石）", null, 1, caveDesire, 0.15 * wanderlust, 0.6);
+                    caveScalePrior >= 0.35 ? "趁大型天然矿洞暴露矿脉顺势深入扫矿（煤/铁/钻石）" : "寻找自然洞穴插火把探矿（煤/铁/钻石）",
+                    null, 1, caveDesire, 0.15 * wanderlust, 0.6);
             }
             // Prerequisite Pressure Backpropagation: if high mining demand is bottlenecked by wood/torches/bag space,
             // elevate the exact preparation task so she stocks up BEFORE diving underground!
@@ -912,8 +926,10 @@ public final class AutonomyEngine {
         if (sleepWindow && sleepSession.canAttemptSleepToday(dayNumber)
             && hm.getOwnedBedHeadPos() != null
             && bot.blockPosition().distSqr(hm.getOwnedBedHeadPos()) <= 72.0 * 72.0) {
+            double commuteFriction = TechTreePlanner.estimateL3CommuteCost(bot, hm);
+            double sleepScale = computeCommuteDiscountFactor(commuteFriction);
             addCandidate(candidates, now, "sleep_at_homestead", ProjectKind.SLEEP_AT_HOMESTEAD,
-                "天黑回小屋关门躺床上睡觉", null, 1, 0.64, 0.20, 0.2);
+                "天黑回小屋关门躺床上睡觉", null, 1, 0.64 * sleepScale, 0.20 * sleepScale, 0.2);
         }
 
         candidates.sort(Comparator.comparingDouble(FrontierOption::utility).reversed());
@@ -1926,9 +1942,13 @@ public final class AutonomyEngine {
                     "res=" + wantedName + " pos=" + minedOrePos.toShortString());
                 if (minedOrePos.equals(activeOreOrRockPos)) activeOreOrRockPos = null;
                 markProgress();
-                // Complete standalone cave expedition once a healthy haul of iron ore / raw iron is collected
+                // Complete standalone cave expedition once a cave-scale-elastic haul of iron ore / raw iron is collected
+                boolean subNow = bot.getController().getWorldView().isSubterranean(level, bot.blockPosition());
+                double cavePrior = bot.getController().getWorldView().getTopologyGraph()
+                    .computeObservedCaveScalePrior(bot.blockPosition(), subNow, System.currentTimeMillis());
+                int ironBatchTarget = computeCaveExpeditionIronTarget(cavePrior);
                 if (activeProject != null && activeProject.kind() == ProjectKind.CAVE_EXPEDITION
-                    && countSmeltableIronCarried(bot.getInventory()) >= 8) {
+                    && countSmeltableIronCarried(bot.getInventory()) >= ironBatchTarget) {
                     completeCurrentProject(bot, 0.55);
                 }
             });
@@ -3625,6 +3645,23 @@ public final class AutonomyEngine {
         );
     }
 
+    /** Effective cave mining demand blending baseline kit scarcity with observed natural-cave scale prior G_cave. */
+    static double computeEffectiveCaveMiningDemand(double baseKitDemand, double caveScalePrior) {
+        double d = UtilityCurves.clamp01(baseKitDemand);
+        double g = UtilityCurves.clamp01(caveScalePrior);
+        return UtilityCurves.clamp01(d + (1.0 - d) * 0.55 * g);
+    }
+
+    /** Elastic iron batch target for CAVE_EXPEDITION: 8 in small tunnels -> up to 20 in large open caverns. */
+    static int computeCaveExpeditionIronTarget(double caveScalePrior) {
+        return 8 + (int) Math.floor(12.0 * UtilityCurves.clamp01(caveScalePrior));
+    }
+
+    /** Smooth commute-friction discount exp(-C_commute / 6.0) shared by non-urgent surface home chores. */
+    static double computeCommuteDiscountFactor(double commuteFriction) {
+        return Math.exp(-Math.max(0.0, commuteFriction) / 6.0);
+    }
+
     private void navigateTowardGoalWithProgress(
         AgentPlayer bot, MovementExecutor moveExec, NavigationGoal navGoal,
         boolean sprint, boolean allowPlace, boolean allowMine,
@@ -3641,8 +3678,6 @@ public final class AutonomyEngine {
         double curDist = bot.position().distanceTo(Vec3.atBottomCenterOf(anchor));
         if (curDist + 0.80 < withdrawNavBestDist) {
             withdrawNavBestDist = curDist;
-            markProgress();
-        } else if (moveExec.isExecutingMacroDetour() && bot.getDeltaMovement().horizontalDistanceSqr() > 0.004) {
             markProgress();
         }
     }

@@ -81,6 +81,54 @@ public final class CaveTopologyGraph {
         return nodes.size();
     }
 
+    /**
+     * Pure continuous natural-cave openness/scale productivity prior G_cave in [0, 1]:
+     * Larger connected subterranean caverns expose orders of magnitude more free ore wall surface per pickaxe
+     * durability than blind shaft digging, acting as an MVT patch-productivity prior (100% zero-X-Ray).
+     */
+    public static double computeCaveScalePrior(
+        boolean subterranean, int connectedSubterraneanNodes, int connectedOpenFrontiers
+    ) {
+        if (!subterranean || connectedSubterraneanNodes <= 0) return 0.0;
+        double fTerm = UtilityCurves.saturate(Math.max(0, connectedOpenFrontiers), 18.0);
+        double nTerm = UtilityCurves.saturate(Math.max(0, connectedSubterraneanNodes), 8.0);
+        return UtilityCurves.clamp01(0.55 * fTerm + 0.45 * nTerm);
+    }
+
+    /**
+     * Computes G_cave strictly over the currently connected subterranean component around {@code origin}
+     * (prevents distant old caves from polluting a newly dug 1-block pit; O(V+E) < 5us over sparse nodes).
+     */
+    public double computeObservedCaveScalePrior(BlockPos origin, boolean subterranean, long nowMs) {
+        if (!subterranean || origin == null || nodes.isEmpty()) return 0.0;
+        CaveNode start = findNearestNode(origin, 24.0, 12);
+        if (start == null) return 0.0;
+
+        Set<Integer> visited = new HashSet<>(32);
+        java.util.ArrayDeque<CaveNode> queue = new java.util.ArrayDeque<>(16);
+        visited.add(start.id);
+        queue.add(start);
+        int compSubNodes = 0;
+        int compFrontiers = 0;
+
+        while (!queue.isEmpty()) {
+            CaveNode cur = queue.poll();
+            if (!cur.hasSkyAccess) {
+                compSubNodes++;
+                compFrontiers += Math.max(0, cur.residualFrontiers);
+            }
+            for (CaveEdge e : cur.edges) {
+                if (e.blockedUntilMs > nowMs) continue;
+                if (!visited.add(e.toId)) continue;
+                CaveNode nb = nodes.get(e.toId);
+                if (nb != null && !nb.hasSkyAccess) {
+                    queue.add(nb);
+                }
+            }
+        }
+        return computeCaveScalePrior(true, compSubNodes, compFrontiers);
+    }
+
     public int getSkyNodeCount() {
         int c = 0;
         for (CaveNode n : nodes.values()) {

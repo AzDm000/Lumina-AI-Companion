@@ -253,10 +253,23 @@ public final class FoodProvisioner {
         return false;
     }
 
+    private long cachedCanCookUntilTick = -1L;
+    private boolean cachedCanCookResult = false;
+    @Nullable private BlockPos cachedCanCookOrigin = null;
+
     private boolean canCookNearbyOrSetupCampfire(ServerLevel level, AgentPlayer bot, FoodReserveProfile profile) {
-        if (findUsableLitCampfire(level, bot, 20) != null) return true;
-        if (findUsableFurnace(level, bot, 20) != null && (hasSafeFurnaceFuel(bot.getInventory()) || isOwnedFurnaceLit(level))) return true;
-        return profile.rawCookableCount() >= 2 && profile.cookedNutritionTotal() < 24 && canSetupWildernessCampfire(level, bot);
+        long nowTick = level.getGameTime();
+        BlockPos bp = bot.blockPosition();
+        if (nowTick <= cachedCanCookUntilTick && cachedCanCookOrigin != null && cachedCanCookOrigin.distSqr(bp) <= 16.0) {
+            return cachedCanCookResult;
+        }
+        boolean res = findUsableLitCampfire(level, bot, 20) != null
+            || (findUsableFurnace(level, bot, 20) != null && (hasSafeFurnaceFuel(bot.getInventory()) || isOwnedFurnaceLit(level)))
+            || (profile.rawCookableCount() >= 2 && profile.cookedNutritionTotal() < 24 && canSetupWildernessCampfire(level, bot));
+        cachedCanCookResult = res;
+        cachedCanCookUntilTick = nowTick + 20L;
+        cachedCanCookOrigin = bp.immutable();
+        return res;
     }
 
     private boolean tickCooking(
