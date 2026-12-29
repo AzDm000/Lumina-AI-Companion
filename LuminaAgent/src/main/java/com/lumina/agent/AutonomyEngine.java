@@ -167,11 +167,13 @@ public final class AutonomyEngine {
 
     // Unified Subterranean Escape & Geological Down-Exploration State (backed by CaveTopologyGraph + 3D Pathfinder)
     private boolean escapeToSurfaceActive = false;
-    private boolean escapeTriggeredByExcavation = false;
+    private boolean escapeTriggeredByShaftBlockage = false;
+    @Nullable private BlockPos escapeBlockedUndergroundPos = null;
     private long escapeExhaustedUntilMs = 0L;
     private boolean escapeDistressSent = false;
     private int escapeBestY = Integer.MIN_VALUE;
     private int escapeStallTicks = 0;
+    private int escapeNoClimbTicks = 0;
     private int escapeRecheckTicks = 0;
     @Nullable private BlockPos escapeExhaustedStartPos = null;
     @Nullable private BlockPos escapeWaypointPos = null;
@@ -179,6 +181,7 @@ public final class AutonomyEngine {
     private int escapeWaypointTicks = 0;
     private int escapeTierCAttempts = 0;
     @Nullable private BlockPos escapeSupplyRockPos = null;
+    private int shaftBlockedConsecutiveTicks = 0;
 
     @Nullable private BlockPos geologicalDigGoal = null;
     @Nullable private Direction geologicalDigHeading = null;
@@ -347,11 +350,13 @@ public final class AutonomyEngine {
 
     private void resetSubterraneanState() {
         escapeToSurfaceActive = false;
-        escapeTriggeredByExcavation = false;
+        escapeTriggeredByShaftBlockage = false;
+        escapeBlockedUndergroundPos = null;
         escapeExhaustedUntilMs = 0L;
         escapeDistressSent = false;
         escapeBestY = Integer.MIN_VALUE;
         escapeStallTicks = 0;
+        escapeNoClimbTicks = 0;
         escapeRecheckTicks = 0;
         escapeExhaustedStartPos = null;
         escapeWaypointPos = null;
@@ -359,6 +364,7 @@ public final class AutonomyEngine {
         escapeWaypointTicks = 0;
         escapeTierCAttempts = 0;
         escapeSupplyRockPos = null;
+        shaftBlockedConsecutiveTicks = 0;
         geologicalDigGoal = null;
         geologicalDigHeading = null;
         geologicalDigTicks = 0;
@@ -371,15 +377,19 @@ public final class AutonomyEngine {
     private void beginUnifiedEscapeToSurface(AgentPlayer bot, String reason) {
         if (escapeToSurfaceActive || isEscapeExhaustedNow()) return;
         escapeToSurfaceActive = true;
-        escapeTriggeredByExcavation = reason != null && reason.startsWith("excavation_");
+        // Strictly distinguish physical shaft blockage from normal durability/economic return!
+        escapeTriggeredByShaftBlockage = "excavation_unstable_escape".equals(reason);
+        escapeBlockedUndergroundPos = escapeTriggeredByShaftBlockage ? bot.blockPosition().immutable() : null;
         escapeBestY = bot.blockPosition().getY();
         escapeStallTicks = 0;
+        escapeNoClimbTicks = 0;
         escapeWaypointPos = null;
         escapeWaypointBestDist = Double.MAX_VALUE;
         escapeWaypointTicks = 0;
         escapeTierCAttempts = 0;
         escapeSupplyRockPos = null;
         escapeDistressSent = false;
+        shaftBlockedConsecutiveTicks = 0;
         geologicalDigGoal = null;
         AgentTelemetryProbe.record("AUTONOMY", "UNIFIED_ESCAPE_START", 0L,
             "pos=" + bot.blockPosition().toShortString() + " reason=" + reason);
@@ -1805,21 +1815,28 @@ public final class AutonomyEngine {
             }
         }
 
-        // 0b. Continuous Pickaxe-Durability x Depth Extraction Return Model:
-        // Digging out of depth d via a 2-block-tall staircase consumes ~2.2*d + 10 durability;
-        // when subterranean effective durability (carried + L1/L2 craftable backup) enters the extraction reserve
-        // envelope (pressure >= 0.85), proactively return to surface BEFORE the last pickaxe shatters underground!
-        if (bot.getController().getWorldView().isSubterranean(level, bot.blockPosition()) && !isEscapeExhaustedNow()) {
+        // 0b. Topology-Coupled Pickaxe-Durability x Depth x Deepslate Extraction Return Model:
+        // Uses directed homing mutation durability when a walkable natural cave exit exists (avoids premature
+        // retreat from open natural caves!), falling back to deepslate-adjusted staircase reserve when sealed.
+        SubjectiveWorldView expWv = bot.getController().getWorldView();
+        long nowExpMs = System.currentTimeMillis();
+        int effectivePickDur = estimateEffectivePickaxeDurability(level, bot);
+        if (expWv.isSubterranean(level, bot.blockPosition()) && !isEscapeExhaustedNow()) {
             HomesteadManager hmRef = homesteadOf(bot);
             int surfaceRefY = (hmRef.hasHomestead() && hmRef.getHomesteadAnchor() != null)
                 ? hmRef.getHomesteadAnchor().getY()
                 : level.getSeaLevel();
             int depthBelowSurface = Math.max(0, surfaceRefY - bot.blockPosition().getY());
-            int effectivePickDur = estimateEffectivePickaxeDurability(level, bot);
-            double retPressure = computeSubterraneanExtractionReturnPressure(effectivePickDur, depthBelowSurface);
+            CaveTopologyGraph.HomingEstimate homing = expWv.getTopologyGraph().estimateHomingCost(bot.blockPosition(), nowExpMs);
+            double homingMutDur = homing.reachable() ? homing.estimatedMutationDurability() : Double.POSITIVE_INFINITY;
+            double retPressure = computeSubterraneanExtractionReturnPressure(
+                effectivePickDur, depthBelowSurface, bot.blockPosition().getY(), homingMutDur
+            );
             if (retPressure >= 0.85) {
                 AgentTelemetryProbe.record("AUTONOMY", "MINE_DURABILITY_DEPTH_RETURN", 2_000L,
-                    "dur=" + effectivePickDur + " depth=" + depthBelowSurface + " p=" + String.format("%.2f", retPressure));
+                    "dur=" + effectivePickDur + " depth=" + depthBelowSurface + " y=" + bot.blockPosition().getY()
+                        + " homMut=" + (Double.isFinite(homingMutDur) ? Math.round(homingMutDur) : -1)
+                        + " p=" + String.format("%.2f", retPressure));
                 beginUnifiedEscapeToSurface(bot, "excavation_durability_return");
                 return;
             }
@@ -1842,6 +1859,7 @@ public final class AutonomyEngine {
         }
 
         if (activeOreOrRockPos != null) {
+            shaftBlockedConsecutiveTicks = 0;
             // Stop downward geological exploration immediately once an exposed target ore/stone appears!
             if (geologicalDigGoal != null) {
                 geologicalDigGoal = null;
@@ -1923,7 +1941,7 @@ public final class AutonomyEngine {
                 // 7.0m topological exclusion prevents bouncing 1 block adjacent to a visited/stalled waypoint!
                 recentFailedCaveNodes.put(caveWaypointPos.immutable(), nowMs + CAVE_SECTOR_COOLDOWN_MS);
                 if (stalledWp) {
-                    caveWv.getTopologyGraph().markEdgeFailed(bot.blockPosition(), caveWaypointPos, nowMs, CAVE_SECTOR_COOLDOWN_MS);
+                    caveWv.getTopologyGraph().markEdgeFailed(bot.blockPosition(), caveWaypointPos, CAVE_SECTOR_COOLDOWN_MS, nowMs);
                 }
                 caveWaypointPos = null;
                 caveWaypointBestDist = Double.MAX_VALUE;
@@ -1936,9 +1954,11 @@ public final class AutonomyEngine {
                 : (wanted == TechTreePlanner.MineResource.COAL ? 44 : 16);
             boolean needGoDeeper = bot.blockPosition().getY() > targetStratumY + 6;
             if (caveWv.isSubterranean(level, bot.blockPosition())) {
-                // First consult sparse CaveTopologyGraph (6.5m merge radius) for unexplored topological frontiers!
-                // When still above target ore stratum, reject upward-climbing frontiers (prevents y=43 -> y=63 inversion!).
-                List<BlockPos> topoRoute = caveWv.getTopologyGraph().findRouteToBestFrontier(bot.blockPosition(), nowMs, false);
+                // GBPlanner2 Endurance-Constrained Frontier Selection: bound round-trip homing cost by tool durability!
+                double maxRoundTripCost = Math.max(45.0, effectivePickDur * 1.45);
+                List<BlockPos> topoRoute = caveWv.getTopologyGraph().findRouteToBestFrontier(
+                    bot.blockPosition(), nowMs, false, maxRoundTripCost
+                );
                 for (BlockPos step : topoRoute) {
                     if (!isCaveNodeExcluded(step, nowMs)
                         && (!needGoDeeper || step.getY() <= bot.blockPosition().getY() + 1)) {
@@ -1975,18 +1995,25 @@ public final class AutonomyEngine {
             }
         }
         if (caveWaypointPos != null) {
+            shaftBlockedConsecutiveTicks = 0;
             navigateTowardGoalWithProgress(bot, moveExec, caveWaypointPos, 1.8, false, true, true, 0.85, true, fallMit, arbiter);
             return;
         }
 
         // 4. Spatial Geological Prior (Zero X-Ray): pick a clean downward target for unified 0.9m Pathfinder MINE_STAIR_DOWN
-        if (!isNearAbandonedShaft(bot.blockPosition()) && !isCaveNodeExcluded(bot.blockPosition(), nowMs)
+        boolean inSub = bot.getController().getWorldView().isSubterranean(level, bot.blockPosition());
+        if ((inSub || !isNearAbandonedShaft(bot.blockPosition())) && !isCaveNodeExcluded(bot.blockPosition(), nowMs)
             && startUnifiedGeologicalDig(level, bot, wanted)) {
+            shaftBlockedConsecutiveTicks = 0;
             return;
         }
 
-        // If underground where exploration is blocked -> escape upward via shared Topology + 3D Pathfinder!
-        if (bot.getController().getWorldView().isSubterranean(level, bot.blockPosition()) && !isEscapeExhaustedNow()) {
+        // Only retreat from an underground shaft after sustained multi-direction blockage (~2s), never on a 1-tick hiccup!
+        if (inSub && !isEscapeExhaustedNow()) {
+            if (++shaftBlockedConsecutiveTicks < 40) {
+                geologicalDigHeading = null; // Clear locked heading so next tick tests alternative horizontal headings
+                return;
+            }
             beginUnifiedEscapeToSurface(bot, "excavation_unstable_escape");
             return;
         }
@@ -2014,11 +2041,16 @@ public final class AutonomyEngine {
         long now = System.currentTimeMillis();
 
         if (wv.isOnTrueOpenSurface(level, feet)) {
-            boolean fromExcav = escapeTriggeredByExcavation;
-            AgentTelemetryProbe.record("AUTONOMY", "UNIFIED_ESCAPE_SUCCESS", 0L, "pos=" + feet.toShortString());
+            boolean fromBlockage = escapeTriggeredByShaftBlockage;
+            BlockPos blockedDeepPos = escapeBlockedUndergroundPos;
+            AgentTelemetryProbe.record("AUTONOMY", "UNIFIED_ESCAPE_SUCCESS", 0L,
+                "pos=" + feet.toShortString() + " blocked=" + fromBlockage);
             resetSubterraneanState();
-            if (fromExcav) {
-                abandonedShaftRegions.put(feet.immutable(), now + 300_000L);
+            if (fromBlockage) {
+                // Record the ACTUAL underground blockage site (never ban a 48m surface-exit circle on durability return!)
+                if (blockedDeepPos != null) {
+                    recentFailedCaveNodes.put(blockedDeepPos.immutable(), now + 300_000L);
+                }
                 caveWaypointPos = null;
                 activeOreOrRockPos = null;
                 if (activeProject != null && (activeProject.kind() == ProjectKind.CAVE_EXPEDITION
@@ -2044,11 +2076,15 @@ public final class AutonomyEngine {
 
         maybePlaceCaveTorch(level, bot, gaze, arbiter);
 
-        // Multi-dimensional real progress: altitude climb OR converging toward topology/exit waypoint OR actively mining!
+        // Multi-dimensional real progress: altitude climb OR converging toward exit waypoint OR upward mining!
+        // Never let sideways digging at constant Y reset escapeStallTicks indefinitely!
         boolean madeProgress = false;
         if (feet.getY() > escapeBestY) {
             escapeBestY = feet.getY();
+            escapeNoClimbTicks = 0;
             madeProgress = true;
+        } else {
+            escapeNoClimbTicks++;
         }
         if (escapeWaypointPos != null) {
             double curWpDist = bot.position().distanceTo(Vec3.atBottomCenterOf(escapeWaypointPos));
@@ -2057,7 +2093,7 @@ public final class AutonomyEngine {
                 madeProgress = true;
             }
         }
-        if (moveExec.isMiningBlock()) {
+        if (moveExec.isMiningBlock() && (escapeTierCAttempts >= 1 || escapeNoClimbTicks < 180)) {
             madeProgress = true;
         }
 
@@ -2067,11 +2103,11 @@ public final class AutonomyEngine {
             escapeStallTicks++;
         }
 
-        // Before EVER declaring entrapment, ensure Tier C (upward ceiling-break pillar / stair-up + self-supply)
-        // has genuinely been attempted!
-        if (escapeStallTicks > 260 && escapeTierCAttempts < 2) {
+        // Escalate to Tier C (upward ceiling-break pillar / stair-up + self-supply) when stalled OR >220t with 0 Y gain!
+        if ((escapeStallTicks > 240 || (escapeTierCAttempts == 0 && escapeNoClimbTicks > 220)) && escapeTierCAttempts < 2) {
             escapeTierCAttempts++;
             escapeStallTicks = 0;
+            escapeNoClimbTicks = 0;
             escapeWaypointPos = null;
             escapeWaypointBestDist = Double.MAX_VALUE;
             escapeSupplyRockPos = null;
@@ -2135,13 +2171,15 @@ public final class AutonomyEngine {
         }
 
         if (escapeWaypointPos == null) {
-            // Tier A: Backtrack along Global Cave Topology Graph to nearest remembered sky-access exit
-            List<BlockPos> skyRoute = escapeTierCAttempts == 0
-                ? wv.getTopologyGraph().findRouteToNearestSkyAccess(feet, now)
-                : List.of();
+            // Tier A: Backtrack along directed Global Cave Topology Graph to nearest remembered sky-access exit
+            // (re-checked even after Tier C breaks into a known walkable cave corridor!)
+            List<BlockPos> skyRoute = wv.getTopologyGraph().findRouteToNearestSkyAccess(feet, now);
             if (!skyRoute.isEmpty()) {
-                escapeWaypointPos = skyRoute.get(0);
-                escapeWaypointTicks = 180;
+                BlockPos firstSkyStep = skyRoute.get(0);
+                if (!moveExec.isWaypointBlacklisted(firstSkyStep, level.getGameTime())) {
+                    escapeWaypointPos = firstSkyStep;
+                    escapeWaypointTicks = 180;
+                }
             }
             // Tier B: Explore upward local/global Optical Frontiers (preferring strictly higher cells first)
             if (escapeWaypointPos == null && escapeTierCAttempts == 0) {
@@ -2290,11 +2328,11 @@ public final class AutonomyEngine {
                 opportunityConsecutiveCount = 0;
                 return false;
             }
-            boolean isPremium = cand.resourceKey().contains("diamond") || cand.resourceKey().equals("ancient_debris");
-            int maxCluster = isPremium ? 8 : 4;
-            if (opportunityConsecutiveCount >= maxCluster) {
+            // MVT Vein-Cluster Continuity: never interrupt an exposed ore vein at an arbitrary 4-block cap!
+            // Cap only prevents infinite non-vein chain detours (> 14 consecutive blocks in one detour burst).
+            if (opportunityConsecutiveCount >= 14) {
                 opportunityConsecutiveCount = 0;
-                opportunityScanCooldown = 140; // Brief breather before taking another en-route cluster
+                opportunityScanCooldown = 40;
                 return false;
             }
             activeOpportunity = cand;
@@ -2389,21 +2427,26 @@ public final class AutonomyEngine {
     private boolean startUnifiedGeologicalDig(ServerLevel level, AgentPlayer bot, TechTreePlanner.MineResource wanted) {
         BlockPos feet = bot.blockPosition();
         SubjectiveWorldView wv = bot.getController().getWorldView();
+        boolean alreadyUnderground = wv.isSubterranean(level, feet);
         if (bot.isInWater() || bot.isInLava()) return false;
-        if (isCaveSectorOnCooldown(feet, System.currentTimeMillis())) return false;
-        // Never start digging a mine shaft inside or right beside our own homestead!
+        if (!alreadyUnderground && isCaveSectorOnCooldown(feet, System.currentTimeMillis())) return false;
+        // Never START a brand-new mine shaft on surface inside or right beside our own homestead!
         HomesteadManager hm = homesteadOf(bot);
-        if (hm.hasHomestead() && !isOutsideHomesteadMiningBuffer(feet, hm.getHomesteadAnchor())) {
+        if (!alreadyUnderground && hm.hasHomestead() && !isOutsideHomesteadMiningBuffer(feet, hm.getHomesteadAnchor())) {
             return false;
         }
-        if (!CompatBridge.canEditClaim(bot, feet) || wv.sampleAnthropicPotential(level, feet) >= 0.15) return false;
-        if (level.getBlockState(feet.below()).getBlock() instanceof net.minecraft.world.level.block.FallingBlock) return false;
-        // Refuse to start a dry staircase right on a riverbank/shoreline where adjacent sub-feet cells are open water!
-        for (Direction hd : Direction.Plane.HORIZONTAL) {
-            BlockPos shoreProbe = feet.relative(hd).below();
-            if (wv.isKnownOrOpenSky(level, shoreProbe.getX(), shoreProbe.getY(), shoreProbe.getZ())
-                && (Pathfinder.isWater(level, shoreProbe) || Pathfinder.isWater(level, shoreProbe.above()))) {
-                return false;
+        if (!CompatBridge.canEditClaim(bot, feet) || wv.sampleAnthropicPotential(level, feet) >= 0.18) return false;
+        if (!alreadyUnderground && level.getBlockState(feet.below()).getBlock() instanceof net.minecraft.world.level.block.FallingBlock) {
+            return false;
+        }
+        // On surface, refuse to launch a dry staircase right on a riverbank/shoreline where adjacent sub-feet cells are open water!
+        if (!alreadyUnderground) {
+            for (Direction hd : Direction.Plane.HORIZONTAL) {
+                BlockPos shoreProbe = feet.relative(hd).below();
+                if (wv.isKnownOrOpenSky(level, shoreProbe.getX(), shoreProbe.getY(), shoreProbe.getZ())
+                    && (Pathfinder.isWater(level, shoreProbe) || Pathfinder.isWater(level, shoreProbe.above()))) {
+                    return false;
+                }
             }
         }
 
@@ -3476,6 +3519,26 @@ public final class AutonomyEngine {
         if (depthBelowSurface <= 2) return 0.0;
         double requiredEscapeDurability = Math.max(8.0, 2.2 * depthBelowSurface + 10.0);
         double reserveRatio = Math.max(0, effectivePickaxeDurability) / requiredEscapeDurability;
+        return UtilityCurves.clamp01((1.0 - reserveRatio) / 0.55);
+    }
+
+    /**
+     * Generalized Topology-Coupled & Deepslate-Aware Extraction Return Pressure in [0, 1]:
+     * - Applies deepslate tortuosity multiplier {@code eta(y) = 1 + 0.35 * logistic(-y, 0, 0.12)} when y < 0;
+     * - When a known walkable homing route exists in {@link CaveTopologyGraph} ({@code homingMutationDurability < inf}),
+     *   caps required escape durability by {@code min(staircaseDur, homingMutationDurability + 14.0)} so open
+     *   natural caves never trigger premature staircase-reserve panic!
+     */
+    static double computeSubterraneanExtractionReturnPressure(
+        int effectivePickaxeDurability, int depthBelowSurface, int currentY, double homingMutationDurability
+    ) {
+        if (depthBelowSurface <= 2) return 0.0;
+        double deepslateTortuosity = 1.0 + 0.35 * UtilityCurves.logistic(-currentY, 0.0, 0.12);
+        double staircaseDur = Math.max(8.0, (2.2 * depthBelowSurface + 10.0) * deepslateTortuosity);
+        double requiredEscapeDur = Double.isFinite(homingMutationDurability)
+            ? Math.min(staircaseDur, Math.max(12.0, homingMutationDurability + 14.0))
+            : staircaseDur;
+        double reserveRatio = Math.max(0, effectivePickaxeDurability) / requiredEscapeDur;
         return UtilityCurves.clamp01((1.0 - reserveRatio) / 0.55);
     }
 

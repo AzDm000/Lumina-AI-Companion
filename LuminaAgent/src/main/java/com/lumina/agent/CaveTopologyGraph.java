@@ -7,9 +7,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Set;
 
 /**
  * Far-Field Sparse Global Cave Topology Graph (GBPlanner2 / TARE inspired).
@@ -24,7 +26,13 @@ public final class CaveTopologyGraph {
     public static final double NODE_MERGE_RADIUS = 6.5;
     public static final double LOOP_CLOSURE_RADIUS = 10.5;
     public static final double MAX_EDGE_LINK_RADIUS = 16.0;
+    public static final double MAX_DROP_LINK_RADIUS = 28.0;
     public static final int MAX_NODES = 512;
+
+    /** Summary of the shortest directed homing path from a cave node to any sky-accessible exit. */
+    public record HomingEstimate(boolean reachable, double directedCost, double estimatedMutationDurability) {
+        public static final HomingEstimate UNREACHABLE = new HomingEstimate(false, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY);
+    }
 
     public static final class CaveEdge {
         public final int toId;
@@ -116,11 +124,17 @@ public final class CaveTopologyGraph {
         CaveNode created = new CaveNode(nextId++, pos, hasSkyAccess, localOpticalFrontiers, anthropicPhi, nowMs);
         nodes.put(created.id, created);
 
-        // Link to previous active node (temporal trajectory continuity)
+        // Link to previous active node (temporal trajectory continuity + deep ravine drop-off safety!)
         if (activeNodeId >= 0) {
             CaveNode prev = nodes.get(activeNodeId);
-            if (prev != null && prev.pos.distSqr(created.pos) <= MAX_EDGE_LINK_RADIUS * MAX_EDGE_LINK_RADIUS) {
-                linkBidirectional(prev, created, traversedWithMutation);
+            if (prev != null) {
+                double distSq = prev.pos.distSqr(created.pos);
+                boolean isNormalLink = distSq <= MAX_EDGE_LINK_RADIUS * MAX_EDGE_LINK_RADIUS;
+                boolean isDropLink = created.pos.getY() < prev.pos.getY() - 3
+                    && distSq <= MAX_DROP_LINK_RADIUS * MAX_DROP_LINK_RADIUS;
+                if (isNormalLink || isDropLink) {
+                    linkDirected(prev, created, traversedWithMutation, isDropLink);
+                }
             }
         }
 
@@ -144,16 +158,13 @@ public final class CaveTopologyGraph {
         return created;
     }
 
-    /** Temporarily penalizes edges connecting two positions when traversal fails. */
+    /** Temporarily penalizes ONLY the directed edge from -> to when traversal fails (never seals return-to-sky!). */
     public void markEdgeFailed(BlockPos from, BlockPos to, long cooldownMs, long nowMs) {
-        CaveNode a = findNearestNode(from, 8.0, 5);
-        CaveNode b = findNearestNode(to, 8.0, 5);
+        CaveNode a = findNearestNode(from, MAX_EDGE_LINK_RADIUS, 10);
+        CaveNode b = findNearestNode(to, MAX_EDGE_LINK_RADIUS, 10);
         if (a == null || b == null || a.id == b.id) return;
         for (CaveEdge e : a.edges) {
             if (e.toId == b.id) e.blockedUntilMs = nowMs + cooldownMs;
-        }
-        for (CaveEdge e : b.edges) {
-            if (e.toId == a.id) e.blockedUntilMs = nowMs + cooldownMs;
         }
     }
 
@@ -181,20 +192,84 @@ public final class CaveTopologyGraph {
     }
 
     /**
+     * Estimates directed homing cost and required pickaxe mutation durability from {@code from} back to the
+     * nearest sky-accessible exit (zero when a clear walkable cave exit route exists!).
+     */
+    public HomingEstimate estimateHomingCost(BlockPos from, long nowMs) {
+        CaveNode start = findNearestNode(from, MAX_EDGE_LINK_RADIUS, 10);
+        if (start == null) return HomingEstimate.UNREACHABLE;
+        if (start.hasSkyAccess) return new HomingEstimate(true, 0.0, 0.0);
+
+        DijkstraResult res = runDijkstra(start.id, nowMs);
+        CaveNode bestTarget = null;
+        double bestDist = Double.POSITIVE_INFINITY;
+        for (CaveNode n : nodes.values()) {
+            if (!n.hasSkyAccess) continue;
+            Double d = res.dist.get(n.id);
+            if (d != null && d < bestDist) {
+                bestDist = d;
+                bestTarget = n;
+            }
+        }
+        if (bestTarget == null) return HomingEstimate.UNREACHABLE;
+
+        // Sum mutation durability strictly on edges along the homing path requiring excavation/climbing
+        double mutDur = 0.0;
+        Integer cur = bestTarget.id;
+        int guard = 0;
+        while (cur != null && cur != start.id && guard++ < MAX_NODES) {
+            Integer prevId = res.prev.get(cur);
+            if (prevId == null) break;
+            CaveNode pNode = nodes.get(prevId);
+            CaveNode cNode = nodes.get(cur);
+            if (pNode != null && cNode != null) {
+                for (CaveEdge e : pNode.edges) {
+                    if (e.toId == cur) {
+                        if (e.requiresMutation) {
+                            int dyUp = Math.max(1, cNode.pos.getY() - pNode.pos.getY());
+                            mutDur += 2.2 * dyUp + 4.0;
+                        }
+                        break;
+                    }
+                }
+            }
+            cur = prevId;
+        }
+        return new HomingEstimate(true, bestDist, mutDur);
+    }
+
+    /**
      * Finds the highest-value unexplored Optical Frontier node reachable on the global topology graph.
      * Balances frontier information gain against Dijkstra travel cost (and elevation gain when escaping).
      */
     public List<BlockPos> findRouteToBestFrontier(BlockPos from, long nowMs, boolean preferHigher) {
+        return findRouteToBestFrontier(from, nowMs, preferHigher, Double.POSITIVE_INFINITY);
+    }
+
+    /**
+     * GBPlanner2 Endurance-Constrained Frontier Selection:
+     * Rejects frontiers whose round-trip cost {@code cost(cur -> f) + cost_home(f -> sky)} exceeds {@code maxRoundTripCost}.
+     */
+    public List<BlockPos> findRouteToBestFrontier(
+        BlockPos from, long nowMs, boolean preferHigher, double maxRoundTripCost
+    ) {
         CaveNode start = findNearestNode(from, MAX_EDGE_LINK_RADIUS, 10);
         if (start == null) return List.of();
 
         DijkstraResult res = runDijkstra(start.id, nowMs);
+        boolean checkRoundTrip = Double.isFinite(maxRoundTripCost);
+        Map<Integer, Double> homingDistByNode = checkRoundTrip ? computeReverseSkyDistances(nowMs) : Map.of();
+
         CaveNode bestTarget = null;
         double bestScore = 0.0;
         for (CaveNode n : nodes.values()) {
             if (n.id == start.id || n.residualFrontiers <= 0) continue;
             Double cost = res.dist.get(n.id);
             if (cost == null || cost > 180.0) continue;
+            if (checkRoundTrip) {
+                Double homeCost = homingDistByNode.get(n.id);
+                if (homeCost != null && (cost + homeCost) > maxRoundTripCost) continue;
+            }
             double elevBonus = preferHigher ? Math.max(-4.0, (n.pos.getY() - from.getY()) * 0.65) : 0.0;
             double score = (n.residualFrontiers + elevBonus) / (1.0 + 0.08 * cost);
             if (score > bestScore) {
@@ -233,14 +308,31 @@ public final class CaveTopologyGraph {
         return best;
     }
 
-    private void linkBidirectional(CaveNode a, CaveNode b, boolean requiresMutation) {
-        double dx = a.pos.getX() - b.pos.getX();
-        double dy = a.pos.getY() - b.pos.getY();
-        double dz = a.pos.getZ() - b.pos.getZ();
+    /**
+     * Asymmetric directed edge cost model:
+     * Climbing up incurs steep vertical & mutation cost (alpha_up = 2.4 >> alpha_down = 0.35),
+     * capturing Minecraft's jump-down vs stair/pillar-up physics accurately.
+     */
+    public static double computeDirectedEdgeCost(BlockPos from, BlockPos to, boolean requiresMutation) {
+        double dx = to.getX() - from.getX();
+        double dy = to.getY() - from.getY();
+        double dz = to.getZ() - from.getZ();
         double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        double cost = Math.max(1.0, dist + Math.abs(dy) * 0.45 + (requiresMutation ? 6.0 : 0.0));
-        addEdgeIfAbsent(a, b.id, cost, requiresMutation);
-        addEdgeIfAbsent(b, a.id, cost, requiresMutation);
+        double vertCost = dy > 0.0 ? (dy * 2.4) : (Math.abs(dy) * 0.35);
+        double mutCost = requiresMutation ? (dy > 0.0 ? 8.0 : 5.0) : 0.0;
+        return Math.max(1.0, dist + vertCost + mutCost);
+    }
+
+    private void linkBidirectional(CaveNode a, CaveNode b, boolean requiresMutation) {
+        linkDirected(a, b, requiresMutation, false);
+    }
+
+    private void linkDirected(CaveNode from, CaveNode to, boolean traversedWithMutation, boolean steepDropReverseMutation) {
+        double fwdCost = computeDirectedEdgeCost(from.pos, to.pos, traversedWithMutation);
+        boolean revNeedsMut = traversedWithMutation || steepDropReverseMutation || (from.pos.getY() - to.pos.getY() >= 4);
+        double revCost = computeDirectedEdgeCost(to.pos, from.pos, revNeedsMut);
+        addEdgeIfAbsent(from, to.id, fwdCost, traversedWithMutation);
+        addEdgeIfAbsent(to, from.id, revCost, revNeedsMut);
     }
 
     private static void addEdgeIfAbsent(CaveNode from, int toId, double cost, boolean requiresMutation) {
@@ -250,15 +342,90 @@ public final class CaveTopologyGraph {
         from.edges.add(new CaveEdge(toId, cost, requiresMutation));
     }
 
+    /**
+     * Multi-source reverse Dijkstra from all sky-access nodes:
+     * returns both {@code dist[u] = cost_home(u -> sky)} AND {@code nextTowardSky[u]} forming the global
+     * Homing Shortest-Path Tree (SPT) rooted at all sky-access exits!
+     */
+    private record ReverseSkySpt(Map<Integer, Double> dist, Map<Integer, Integer> nextTowardSky) {}
+
+    private Map<Integer, Double> computeReverseSkyDistances(long nowMs) {
+        return computeReverseSkySpt(nowMs).dist();
+    }
+
+    private ReverseSkySpt computeReverseSkySpt(long nowMs) {
+        Map<Integer, List<CaveEdge>> revAdj = new HashMap<>(nodes.size());
+        for (CaveNode u : nodes.values()) {
+            for (CaveEdge e : u.edges) {
+                if (e.blockedUntilMs > nowMs) continue;
+                revAdj.computeIfAbsent(e.toId, k -> new ArrayList<>(4))
+                    .add(new CaveEdge(u.id, e.cost, e.requiresMutation));
+            }
+        }
+        Map<Integer, Double> dist = new HashMap<>(nodes.size());
+        Map<Integer, Integer> nextTowardSky = new HashMap<>(nodes.size());
+        PriorityQueue<DijkstraEntry> pq = new PriorityQueue<>();
+        for (CaveNode n : nodes.values()) {
+            if (n.hasSkyAccess) {
+                dist.put(n.id, 0.0);
+                pq.add(new DijkstraEntry(n.id, 0.0));
+            }
+        }
+        while (!pq.isEmpty()) {
+            DijkstraEntry cur = pq.poll();
+            Double known = dist.get(cur.id);
+            if (known == null || cur.dist > known + 1e-6) continue;
+            List<CaveEdge> incoming = revAdj.get(cur.id);
+            if (incoming == null) continue;
+            for (CaveEdge rev : incoming) {
+                double nd = cur.dist + rev.cost;
+                Double prevD = dist.get(rev.toId);
+                if (prevD == null || nd < prevD) {
+                    dist.put(rev.toId, nd);
+                    nextTowardSky.put(rev.toId, cur.id);
+                    pq.add(new DijkstraEntry(rev.toId, nd));
+                }
+            }
+        }
+        return new ReverseSkySpt(dist, nextTowardSky);
+    }
+
+    /**
+     * Computes ALL pinned Homing Backbone nodes via the global Reverse-Sky Shortest-Path Tree (SPT):
+     * every internal SPT node (any node relied upon as {@code nextTowardSky} by a deeper node) plus
+     * {@code activeNodeId} and all sky exits is protected — evicting only SPT leaves mathematically
+     * guarantees zero connectivity loss for every remaining node in the graph!
+     */
+    Set<Integer> computeHomingBackboneNodeIds(long nowMs) {
+        Set<Integer> pinned = new HashSet<>();
+        if (activeNodeId >= 0 && nodes.containsKey(activeNodeId)) {
+            pinned.add(activeNodeId);
+        }
+        ReverseSkySpt spt = computeReverseSkySpt(nowMs);
+        // Pin every internal bridge node in the global Homing SPT (has >= 1 deeper dependent child!)
+        pinned.addAll(spt.nextTowardSky().values());
+        for (CaveNode n : nodes.values()) {
+            if (n.hasSkyAccess) pinned.add(n.id);
+        }
+        return pinned;
+    }
+
+    /**
+     * GBPlanner2 Global Homing-SPT Leaf-Only Eviction:
+     * Never evicts sky-access exits OR any internal Homing-SPT bridge node!
+     * Prefers evicting disconnected or exhausted leaf nodes (residualFrontiers == 0, not on any homing path).
+     */
     private void evictOldestNonSkyNode(BlockPos currentPos) {
+        long nowMs = System.currentTimeMillis();
+        Set<Integer> backbone = computeHomingBackboneNodeIds(nowMs);
         CaveNode victim = null;
         double worstScore = Double.POSITIVE_INFINITY;
         for (CaveNode n : nodes.values()) {
-            if (n.id == activeNodeId) continue;
-            // Strongly protect sky-access exits & recently visited nodes
-            double skyProtect = n.hasSkyAccess ? 1e9 : 0.0;
+            if (n.id == activeNodeId || n.hasSkyAccess || backbone.contains(n.id)) continue;
+            double frontierProtect = n.residualFrontiers > 0 ? 600_000.0 : 0.0;
+            double bridgeProtect = n.edges.size() >= 2 ? 300_000.0 : 0.0;
             double distPenalty = -Math.sqrt(n.pos.distSqr(currentPos)) * 100.0;
-            double score = n.lastVisitedMs + skyProtect + distPenalty;
+            double score = n.lastVisitedMs + frontierProtect + bridgeProtect + distPenalty;
             if (score < worstScore) {
                 worstScore = score;
                 victim = n;

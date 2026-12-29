@@ -660,4 +660,125 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(fCloseDry > 0.80, "Within 3.05m dry strike reach melee factor must stay high (got " + fCloseDry + ")");
         assertTrue(fUnderwaterBank < 0.45, "Beyond 3.05m across shore-water elevation gap melee factor must decay smoothly (got " + fUnderwaterBank + ")");
     }
+
+    @Test
+    void shadowPricingFuelSubstitutionEscapeProtectionAndTopologyBackboneInvariants() {
+        // 1A. Wood saturated + Coal scarce underground -> Planks must have LOWER burn opportunity cost than Coal!
+        var ctxDarkCave = new ResourceShadowPricing.Context(true, 25, 0, 120.0, 8, 12.0, 0.0);
+        var woodRichCoalScarce = new ResourceShadowPricing.SupplySnapshot(
+            0, 3, 40, // 0 torches, 3 carried coal, 40 home coal (120m away -> heavily discounted!)
+            24, 64, 8, 64, // abundant wood (160+ plank-eq!)
+            32, 4, 0, 0, 0, 0, 0
+        );
+        var pWoodRich = ResourceShadowPricing.solve(woodRichCoalScarce, ctxDarkCave);
+        var plankStack = new net.minecraft.world.item.ItemStack(Items.OAK_PLANKS, 16);
+        var coalStack = new net.minecraft.world.item.ItemStack(Items.COAL, 3);
+        double plankCostRich = pWoodRich.burnOpportunityCostPerTick(plankStack, 300);
+        double coalCostRich = pWoodRich.burnOpportunityCostPerTick(coalStack, 1600);
+        assertTrue(plankCostRich < coalCostRich,
+            "When wood is saturated and coal is scarce in dark cave, burning planks (" + plankCostRich
+                + ") must beat burning coal (" + coalCostRich + ")");
+
+        // Verify thermodynamic loader actually picks Planks and preserves Coal!
+        var invWoodRich = new java.util.ArrayList<>(List.of(coalStack.copy(), plankStack.copy()));
+        net.minecraft.world.item.ItemStack[] slot1A = { net.minecraft.world.item.ItemStack.EMPTY };
+        TechTreePlanner.topUpFurnaceFuelThermodynamic(
+            4, slot1A, 0, invWoodRich,
+            st -> st.is(Items.COAL) ? 1600 : 300,
+            st -> false,
+            st -> pWoodRich.burnOpportunityCostPerTick(st, st.is(Items.COAL) ? 1600 : 300)
+        );
+        assertTrue(slot1A[0].is(Items.OAK_PLANKS), "Furnace must burn Planks and preserve scarce Coal for torches");
+
+        // 1B. Wood scarce + Torches/Lighting saturated -> Coal must have MUCH LOWER burn opportunity cost than Planks!
+        var woodScarceCoalRich = new ResourceShadowPricing.SupplySnapshot(
+            36, 16, 0, // 36 torches (lighting saturated!) + 16 coal
+            1, 4, 2, 0, // scarce wood (only 9 plank-eq!)
+            64, 4, 0, 0, 0, 0, 0
+        );
+        var pWoodScarce = ResourceShadowPricing.solve(woodScarceCoalRich, ctxDarkCave);
+        double plankCostScarce = pWoodScarce.burnOpportunityCostPerTick(plankStack, 300);
+        double coalCostScarce = pWoodScarce.burnOpportunityCostPerTick(coalStack, 1600);
+        assertTrue(coalCostScarce < plankCostScarce * 0.25,
+            "When wood is scarce and lighting is saturated, burning coal (" + coalCostScarce
+                + ") must strongly beat burning planks (" + plankCostScarce + ")");
+
+        var invWoodScarce = new java.util.ArrayList<>(List.of(plankStack.copy(), coalStack.copy()));
+        net.minecraft.world.item.ItemStack[] slot1B = { net.minecraft.world.item.ItemStack.EMPTY };
+        TechTreePlanner.topUpFurnaceFuelThermodynamic(
+            4, slot1B, 0, invWoodScarce,
+            st -> st.is(Items.COAL) ? 1600 : 300,
+            st -> false,
+            st -> pWoodScarce.burnOpportunityCostPerTick(st, st.is(Items.COAL) ? 1600 : 300)
+        );
+        assertTrue(slot1B[0].is(Items.COAL), "Furnace must burn Coal and save scarce Wood for crafting");
+
+        // 2. Dark-cave coal surge + spatial home-chest discount
+        assertTrue(pWoodRich.acquisitionValueForOreKey("coal_ore") > 0.80,
+            "Zero torches underground 120m from home must boost coal value > 0.80 (got "
+                + pWoodRich.acquisitionValueForOreKey("coal_ore") + ")");
+
+        // 3. Emergent escape scaffold protection (protects final cobble stack underground; evicts surplus on surface!)
+        var cobble32 = new net.minecraft.world.item.ItemStack(Items.COBBLESTONE, 32);
+        assertEquals(1.0, pWoodRich.retentionValueForEviction(cobble32), 1e-6,
+            "Underground with only 32 scaffold blocks (below target 61), cobble stack must be protected (1.0)");
+        var surfaceRich = ResourceShadowPricing.solve(
+            new ResourceShadowPricing.SupplySnapshot(16, 16, 0, 16, 32, 8, 0, 256, 20, 0, 0, 0, 0, 0),
+            new ResourceShadowPricing.Context(false, 0, 15, 10.0, 0, 20.0, 0.0)
+        );
+        assertTrue(surfaceRich.retentionValueForEviction(new net.minecraft.world.item.ItemStack(Items.COBBLESTONE, 64)) < 0.20,
+            "On surface with 4 stacks of cobble, surplus cobble must be cheaply evictable");
+
+        // 4. CaveTopologyGraph: asymmetric directed costs, directed markEdgeFailed, drop-off link, & Homing Backbone Pinning!
+        double costUp = CaveTopologyGraph.computeDirectedEdgeCost(new BlockPos(0, 40, 0), new BlockPos(0, 48, 0), false);
+        double costDown = CaveTopologyGraph.computeDirectedEdgeCost(new BlockPos(0, 48, 0), new BlockPos(0, 40, 0), false);
+        assertTrue(costUp > costDown * 2.0, "Climbing +8 blocks (" + costUp + ") must cost >2x dropping -8 (" + costDown + ")");
+
+        CaveTopologyGraph graph = new CaveTopologyGraph();
+        long t = 10_000L;
+        // Build a 4-node backbone from surface sky exit (0,64,0) down to deep cave (30,44,0)
+        graph.observePosition(new BlockPos(0, 64, 0), true, 0, 0f, false, t);
+        graph.observePosition(new BlockPos(10, 58, 0), false, 0, 0f, false, t + 100);
+        graph.observePosition(new BlockPos(20, 51, 0), false, 0, 0f, false, t + 200);
+        BlockPos deepPos = new BlockPos(30, 44, 0);
+        graph.observePosition(deepPos, false, 12, 0f, false, t + 300);
+
+        // Directed markEdgeFailed(20->30) must NOT sever the reverse homing route (30->20->10->0)!
+        graph.markEdgeFailed(new BlockPos(20, 51, 0), deepPos, 120_000L, t + 400);
+        assertFalse(graph.findRouteToNearestSkyAccess(deepPos, t + 500).isEmpty(),
+            "Directed outbound failure must NOT block return-to-sky homing edge!");
+
+        // Fill graph beyond MAX_NODES with exhausted distant leaf nodes -> Homing Backbone MUST survive eviction!
+        for (int i = 0; i < CaveTopologyGraph.MAX_NODES + 20; i++) {
+            int lx = 200 + (i % 40) * 10;
+            int lz = 200 + (i / 40) * 10;
+            graph.observePosition(new BlockPos(lx, 44, lz), false, 0, 0f, false, t + 1000 + i);
+            // Re-anchor activeNodeId at deepPos right before eviction threshold
+            if (i == CaveTopologyGraph.MAX_NODES - 10) {
+                graph.observePosition(deepPos, false, 12, 0f, false, t + 50_000);
+            }
+        }
+        graph.observePosition(deepPos, false, 12, 0f, false, t + 100_000);
+        assertFalse(graph.findRouteToNearestSkyAccess(deepPos, t + 100_100).isEmpty(),
+            "Homing Backbone Pinning must preserve sky-access connectivity even after MAX_NODES eviction!");
+
+        // Deep ravine drop (dy = -20) must still link back to rim instead of stranding in an island
+        CaveTopologyGraph dropGraph = new CaveTopologyGraph();
+        dropGraph.observePosition(new BlockPos(0, 64, 0), true, 0, 0f, false, t);
+        dropGraph.observePosition(new BlockPos(2, 44, 0), false, 8, 0f, false, t + 500);
+        CaveTopologyGraph.HomingEstimate dropHoming = dropGraph.estimateHomingCost(new BlockPos(2, 44, 0), t + 600);
+        assertTrue(dropHoming.reachable(), "20-block ravine drop must remain linked to rim");
+        assertTrue(dropHoming.estimatedMutationDurability() > 30.0,
+            "Climbing back up a 20-block sheer drop must account for pillar/stair mutation durability");
+
+        // 5. Topology-coupled & deepslate-aware extraction return pressure
+        double pOpenCave = AutonomyEngine.computeSubterraneanExtractionReturnPressure(30, 30, 34, 0.0);
+        double pSealedStone = AutonomyEngine.computeSubterraneanExtractionReturnPressure(30, 30, 34, Double.POSITIVE_INFINITY);
+        double pSealedDeepslate = AutonomyEngine.computeSubterraneanExtractionReturnPressure(60, 30, -30, Double.POSITIVE_INFINITY);
+        double pSealedShallow = AutonomyEngine.computeSubterraneanExtractionReturnPressure(60, 30, 34, Double.POSITIVE_INFINITY);
+        assertEquals(0.0, pOpenCave, 1e-6, "Walkable open cave exit (homingMut=0) must NOT trigger premature durability retreat");
+        assertTrue(pSealedStone >= 0.85, "Sealed depth=30 shaft with 30 durability must trigger proactive return");
+        assertTrue(pSealedDeepslate > pSealedShallow,
+            "Deepslate layer (y=-30) must apply higher tortuosity reserve than shallow stone (y=34)");
+    }
 }

@@ -15,10 +15,16 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.PickaxeItem;
 import net.minecraft.world.item.ShovelItem;
 import net.minecraft.world.item.SwordItem;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.ArrayDeque;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Zero-Magic-Number Common-Currency Marginal Opportunity Evaluator.
@@ -151,8 +157,14 @@ public final class MarginalOpportunityEvaluator {
         return opportunityUtility > Math.max(0.18, currentTaskUtility) * 1.04;
     }
 
-    /** Computes competitive slot displacement cost across all 36 main slots. */
+    /** Computes competitive slot displacement cost across all 36 main slots using optional dual shadow prices. */
     public static SlotDisplacement computeSlotDisplacement(Inventory inv, Item expectedDropItem) {
+        return computeSlotDisplacement(inv, expectedDropItem, null);
+    }
+
+    public static SlotDisplacement computeSlotDisplacement(
+        Inventory inv, Item expectedDropItem, @Nullable ResourceShadowPricing.PriceVector prices
+    ) {
         if (inv == null) return SlotDisplacement.FREE;
         // 1. Free if any empty slot or non-full matching stack exists
         for (int i = 0; i < 36; i++) {
@@ -162,17 +174,19 @@ public final class MarginalOpportunityEvaluator {
                 return SlotDisplacement.FREE;
             }
         }
-        // 2. Full bag -> find cheapest evictable slot (never evict essential weapons, tools, food, water, torches)
+        // 2. Full bag -> find cheapest evictable slot (shadow-priced retention naturally protects last escape blocks!)
         int cheapestSlot = -1;
         double cheapestVal = 1.0;
         int cobbleStacks = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)) cobbleStacks++;
+        if (prices == null) {
+            for (int i = 0; i < 36; i++) {
+                ItemStack st = inv.getItem(i);
+                if (ResourceShadowPricing.isScaffoldBlock(st)) cobbleStacks++;
+            }
         }
         for (int i = 0; i < 36; i++) {
             ItemStack st = inv.getItem(i);
-            double v = estimateEvictableStackValue(st, cobbleStacks);
+            double v = prices != null ? prices.retentionValueForEviction(st) : estimateEvictableStackValue(st, cobbleStacks);
             if (v < cheapestVal) {
                 cheapestVal = v;
                 cheapestSlot = i;
@@ -217,6 +231,9 @@ public final class MarginalOpportunityEvaluator {
             || st.is(Items.ANDESITE) || st.is(Items.DIORITE) || st.is(Items.GRANITE) || st.is(Items.TUFF)
             || ((st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)) && totalCobbleStacks >= 2)) {
             return 0.12;
+        }
+        if ((st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)) && totalCobbleStacks <= 1) {
+            return 1.0; // Protect final escape/pillar scaffold block stack!
         }
         if (st.is(Items.COAL) || st.is(Items.RAW_COPPER) || st.is(Items.REDSTONE) || st.is(Items.LAPIS_LAZULI)) {
             return 0.28;
@@ -273,8 +290,9 @@ public final class MarginalOpportunityEvaluator {
     }
 
     /**
-     * Scans immediate zero-X-Ray visual surroundings ({@code <= 6m}) for the highest-utility en-route
-     * exposed mineral opportunity competing on common currency against {@code currentTaskUtility}.
+     * Scans zero-X-Ray observed surroundings ({@code <= 7m}, {@code dy in [-4, 5]}) using column sky cache &
+     * {@link SubjectiveWorldView} (zero per-voxel {@code level.clip()}!), dual {@link ResourceShadowPricing},
+     * reachable threat {@code R_eff(e)}, and visible ore-vein cluster amortization.
      */
     @Nullable
     public static OpportunityCandidate findBestEnRouteOpportunity(
@@ -289,17 +307,18 @@ public final class MarginalOpportunityEvaluator {
         AquaticPhysics.AquaticProfile aquaProfile = AquaticPhysics.AquaticProfile.fromBot(bot);
         double moodMu = bot.getController().getCompanion().getMoodWanderlust();
 
-        // Compute continuous ActiveThreat in [0, 1] from perceived hostiles + immediate lethal hazards
+        // Compute continuous reachable ActiveThreat in [0, 1] using R_eff(e) so trapped/walled mobs never suppress mining!
         long nowMs = System.currentTimeMillis();
-        double nearestHostile = 999.0;
+        double maxEffectiveThreat = 0.0;
         for (TacticalBlackboard.EntityBelief b : tbb.getAllBeliefs()) {
-            if (b.isHostile()) {
-                nearestHostile = Math.min(nearestHostile, bot.position().distanceTo(b.predictedPos(nowMs)));
-            }
+            if (!b.isHostile()) continue;
+            double dist = bot.position().distanceTo(b.predictedPos(nowMs));
+            if (dist > 22.0) continue;
+            double rEff = TacticalBlackboard.computeEffectiveThreatReachability(bot, b, nowMs);
+            double proxThreat = UtilityCurves.linear(22.0 - dist, 0.0, 18.0) * rEff;
+            maxEffectiveThreat = Math.max(maxEffectiveThreat, proxThreat);
         }
-        double activeThreat = UtilityCurves.clamp01(
-            UtilityCurves.linear(22.0 - nearestHostile, 0.0, 18.0) + (bot.hurtTime > 0 ? 0.55 : 0.0)
-        );
+        double activeThreat = UtilityCurves.clamp01(maxEffectiveThreat + (bot.hurtTime > 0 ? 0.55 : 0.0));
         boolean immediateLethal = bot.isInLava() || bot.isInWall()
             || (bot.isEyeInFluid(FluidTags.WATER)
                 && aquaProfile.needsEmergencySurface(
@@ -310,93 +329,93 @@ public final class MarginalOpportunityEvaluator {
         if (expectedRisk >= 0.92) return null;
 
         Inventory inv = bot.getInventory();
-        double diamondEquip = computeEquippedTierEquivalent(bot, "diamond");
-        double ironEquip = computeEquippedTierEquivalent(bot, "iron");
-        double diamondStock = TechTreePlanner.countCarried(inv, Items.DIAMOND) + hm.getBelievedItemCount(Items.DIAMOND);
-        double ironStock = TechTreePlanner.countCarried(inv, Items.IRON_INGOT)
-            + TechTreePlanner.countCarried(inv, Items.RAW_IRON)
-            + TechTreePlanner.countCarried(inv, Items.IRON_ORE)
-            + TechTreePlanner.countCarried(inv, Items.DEEPSLATE_IRON_ORE)
-            + hm.getBelievedItemCount(Items.IRON_INGOT) + hm.getBelievedItemCount(Items.RAW_IRON);
-        double coalStock = TechTreePlanner.countCarried(inv, Items.COAL) + hm.getBelievedItemCount(Items.COAL);
-        double goldStock = TechTreePlanner.countCarried(inv, Items.GOLD_INGOT)
-            + TechTreePlanner.countCarried(inv, Items.RAW_GOLD)
-            + hm.getBelievedItemCount(Items.GOLD_INGOT) + hm.getBelievedItemCount(Items.RAW_GOLD);
-        double emeraldStock = TechTreePlanner.countCarried(inv, Items.EMERALD) + hm.getBelievedItemCount(Items.EMERALD);
+        int pendingSmelt = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getItem(i);
+            if (!s.isEmpty() && (s.is(Items.RAW_IRON) || s.is(Items.RAW_GOLD) || s.is(Items.IRON_ORE)
+                || s.is(Items.DEEPSLATE_IRON_ORE) || FoodProvisioner.isRawCookable(level, s))) {
+                pendingSmelt += s.getCount();
+            }
+        }
+        ResourceShadowPricing.Context priceCtx = ResourceShadowPricing.buildContextForBot(bot, hm, pendingSmelt);
+        ResourceShadowPricing.PriceVector prices = ResourceShadowPricing.evaluate(bot, hm, priceCtx);
 
         BlockPos origin = bot.blockPosition();
+        int cx = origin.getX();
+        int cy = origin.getY();
+        int cz = origin.getZ();
         OpportunityCandidate best = null;
-        int radius = 5;
+        int radius = 7;
+        int rSq = radius * radius;
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos nb = new BlockPos.MutableBlockPos();
 
         for (int dx = -radius; dx <= radius; dx++) {
+            int wx = cx + dx;
             for (int dz = -radius; dz <= radius; dz++) {
-                if (dx * dx + dz * dz > radius * radius) continue;
-                for (int dy = -2; dy <= 3; dy++) {
-                    BlockPos p = origin.offset(dx, dy, dz);
-                    if (excludePos != null && excludePos.equals(p)) continue;
-                    BlockState st = level.getBlockState(p);
+                if (dx * dx + dz * dz > rSq) continue;
+                int wz = cz + dz;
+                if (!level.hasChunk(wx >> 4, wz >> 4)) continue;
+                int colSkyY = level.getHeight(Heightmap.Types.WORLD_SURFACE, wx, wz);
+                for (int dy = -4; dy <= 5; dy++) {
+                    int wy = cy + dy;
+                    // Gate 1 (O(1), zero raycast, zero X-Ray): must be inside SubjectiveWorldView known cache or open sky!
+                    if (!wv.isKnownOrOpenSky(wx, wy, wz, colSkyY)) continue;
+
+                    mp.set(wx, wy, wz);
+                    if (excludePos != null && excludePos.equals(mp)) continue;
+                    BlockState st = wv.getBelievedState(level, mp);
                     if (st.isAir()) continue;
                     String id = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
                     if (!id.endsWith("_ore") && !id.equals("ancient_debris")) continue;
 
-                    double resMarginalVal;
-                    Item dropItem;
-                    if (id.contains("diamond") || id.equals("ancient_debris")) {
-                        resMarginalVal = computeKitReserveMarginalValue(0.96, diamondStock, diamondEquip);
-                        dropItem = Items.DIAMOND;
-                    } else if (id.contains("emerald")) {
-                        resMarginalVal = computeConsumableMarginalValue(0.84, emeraldStock, 48.0, 48.0);
-                        dropItem = Items.EMERALD;
-                    } else if (id.contains("iron")) {
-                        resMarginalVal = computeKitReserveMarginalValue(0.76, ironStock, ironEquip);
-                        dropItem = Items.RAW_IRON;
-                    } else if (id.contains("gold")) {
-                        resMarginalVal = computeConsumableMarginalValue(0.70, goldStock, 32.0, 32.0);
-                        dropItem = Items.RAW_GOLD;
-                    } else if (id.contains("coal")) {
-                        resMarginalVal = computeConsumableMarginalValue(0.56, coalStock, 24.0, 28.0);
-                        dropItem = Items.COAL;
-                    } else {
-                        continue; // Copper/Redstone/Lapis not urgent enough unless explicitly demanded
-                    }
-
+                    double resMarginalVal = prices.acquisitionValueForOreKey(id);
                     if (resMarginalVal <= 0.15) continue;
 
-                    // Zero X-Ray exposure & visibility check
-                    boolean dryExposed = isExposedToDryAir(level, p);
-                    boolean waterExposed = !dryExposed && isExposedToWater(level, p);
-                    if (!dryExposed && !waterExposed) continue;
-                    if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
-                        && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
-                        continue;
-                    }
-                    if (!CompatBridge.canEditClaim(bot, p)) continue;
-                    if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, p, st)) continue;
-                    if (wv.sampleAnthropicPotential(level, p) >= 0.22) continue;
-                    if (hm.isOwnedBlockPos(p)) continue;
+                    Item dropItem;
+                    if (id.contains("diamond") || id.equals("ancient_debris")) dropItem = Items.DIAMOND;
+                    else if (id.contains("emerald")) dropItem = Items.EMERALD;
+                    else if (id.contains("iron")) dropItem = Items.RAW_IRON;
+                    else if (id.contains("gold")) dropItem = Items.RAW_GOLD;
+                    else if (id.contains("coal")) dropItem = Items.COAL;
+                    else continue;
 
-                    MovementPhysics.MiningOption toolOpt = MovementPhysics.evaluateBestMiningTool(bot, level, p, st);
+                    // Gate 2 (Zero X-Ray exposure via SubjectiveWorldView believed state)
+                    boolean dryExposed = isExposedToDryAir(level, wv, mp, nb);
+                    boolean waterExposed = !dryExposed && isExposedToWater(level, wv, mp, nb);
+                    if (!dryExposed && !waterExposed) continue;
+                    if (!CompatBridge.canEditClaim(bot, mp)) continue;
+                    if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, mp, st)) continue;
+                    if (wv.sampleAnthropicPotential(level, mp) >= 0.22) continue;
+                    if (hm.isOwnedBlockPos(mp)) continue;
+
+                    MovementPhysics.MiningOption toolOpt = MovementPhysics.evaluateBestMiningTool(bot, level, mp, st);
                     if (!toolOpt.willDrop() || toolOpt.mineTicks() > 160) continue;
 
-                    double dist = Math.sqrt(p.distSqr(origin));
+                    double dist = Math.sqrt(mp.distSqr(origin));
                     int mineTicks = toolOpt.mineTicks();
                     if (waterExposed) {
-                        mineTicks = AquaticPhysics.predictMiningTicksInContext(bot, level, p, st, aquaProfile, true, false);
-                        double depthToBreath = AquaticPhysics.estimateObservedDepthToBreath(wv.getVoxelGrid(), level, wv, p);
+                        mineTicks = AquaticPhysics.predictMiningTicksInContext(bot, level, mp, st, aquaProfile, true, false);
+                        double depthToBreath = AquaticPhysics.estimateObservedDepthToBreath(wv.getVoxelGrid(), level, wv, mp);
                         if (!AquaticPhysics.canSafelyExecuteUnderwater(aquaProfile, dist, mineTicks, depthToBreath)) {
                             continue;
                         }
                     }
 
-                    SlotDisplacement disp = computeSlotDisplacement(inv, dropItem);
-                    double totalSec = (dist * 0.45) + (mineTicks / 20.0) + 0.6;
-                    double uOpp = computeOpportunityUtility(resMarginalVal, disp.displacementCost(), totalSec, expectedRisk, moodMu);
+                    // Visible Ore-Vein Cluster Amortization (MVT patch value): amortize walk-over cost across adjacent visible ore!
+                    int visibleVeinSize = countAdjacentVisibleOreCluster(level, wv, mp, st.getBlock(), 8);
+                    double amortizedApproachSec = (dist * 0.45) / Math.sqrt(visibleVeinSize);
+                    double totalSec = amortizedApproachSec + (mineTicks / 20.0) + 0.45;
+                    double clusterBoostedVal = UtilityCurves.clamp01(resMarginalVal + Math.min(0.08, (visibleVeinSize - 1) * 0.02));
+
+                    SlotDisplacement disp = computeSlotDisplacement(inv, dropItem, prices);
+                    double uOpp = computeOpportunityUtility(clusterBoostedVal, disp.displacementCost(), totalSec, expectedRisk, moodMu);
                     if (!shouldTakeOpportunity(uOpp, currentTaskUtility)) continue;
 
                     if (best == null || uOpp > best.utility()) {
-                        double netV = Math.max(0.0, resMarginalVal - disp.displacementCost());
+                        double netV = Math.max(0.0, clusterBoostedVal - disp.displacementCost());
                         best = new OpportunityCandidate(
-                            OpportunityKind.EXPOSED_RESOURCE, p.immutable(), id, uOpp, netV, totalSec, disp.evictSlot()
+                            OpportunityKind.EXPOSED_RESOURCE, mp.immutable(), id, uOpp, netV, totalSec, disp.evictSlot()
                         );
                     }
                 }
@@ -405,20 +424,51 @@ public final class MarginalOpportunityEvaluator {
         return best;
     }
 
-    private static boolean isExposedToDryAir(ServerLevel level, BlockPos pos) {
+    /** Counts connected known-visible blocks of the same ore type (capped at {@code maxCount}, strictly zero X-Ray). */
+    private static int countAdjacentVisibleOreCluster(
+        ServerLevel level, SubjectiveWorldView wv, BlockPos seed, Block targetBlock, int maxCount
+    ) {
+        Set<Long> visited = new HashSet<>(16);
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>(12);
+        BlockPos start = seed.immutable();
+        visited.add(start.asLong());
+        queue.add(start);
+        BlockPos.MutableBlockPos nb = new BlockPos.MutableBlockPos();
+        int count = 0;
+
+        while (!queue.isEmpty() && count < maxCount) {
+            BlockPos cur = queue.poll();
+            count++;
+            for (Direction d : Direction.values()) {
+                BlockPos next = cur.relative(d);
+                long key = next.asLong();
+                if (!visited.add(key)) continue;
+                if (!wv.isKnownInCache(next.getX(), next.getY(), next.getZ())) continue;
+                BlockState ns = wv.getBelievedState(level, next);
+                if (ns.getBlock() == targetBlock && (isExposedToDryAir(level, wv, next, nb) || isExposedToWater(level, wv, next, nb))) {
+                    queue.add(next);
+                }
+            }
+        }
+        return Math.max(1, count);
+    }
+
+    private static boolean isExposedToDryAir(ServerLevel level, SubjectiveWorldView wv, BlockPos pos, BlockPos.MutableBlockPos nb) {
+        int x = pos.getX(), y = pos.getY(), z = pos.getZ();
         for (Direction d : Direction.values()) {
-            BlockPos nb = pos.relative(d);
-            BlockState adj = level.getBlockState(nb);
+            nb.set(x + d.getStepX(), y + d.getStepY(), z + d.getStepZ());
+            BlockState adj = wv.getBelievedState(level, nb);
             if (adj.getFluidState().is(FluidTags.WATER) || adj.getFluidState().is(FluidTags.LAVA)) continue;
             if (adj.isAir() || adj.getCollisionShape(level, nb).isEmpty()) return true;
         }
         return false;
     }
 
-    private static boolean isExposedToWater(ServerLevel level, BlockPos pos) {
+    private static boolean isExposedToWater(ServerLevel level, SubjectiveWorldView wv, BlockPos pos, BlockPos.MutableBlockPos nb) {
+        int x = pos.getX(), y = pos.getY(), z = pos.getZ();
         for (Direction d : Direction.values()) {
-            BlockPos nb = pos.relative(d);
-            BlockState adj = level.getBlockState(nb);
+            nb.set(x + d.getStepX(), y + d.getStepY(), z + d.getStepZ());
+            BlockState adj = wv.getBelievedState(level, nb);
             if (adj.getFluidState().is(FluidTags.WATER) && adj.getCollisionShape(level, nb).isEmpty()) return true;
         }
         return false;

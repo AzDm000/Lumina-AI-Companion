@@ -43,6 +43,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.ToDoubleFunction;
 import java.util.function.ToIntFunction;
 
 /**
@@ -1263,8 +1264,11 @@ public final class TechTreePlanner {
 
     /**
      * Unified Furnace Fuel Preparation & Thermodynamic Loader (shared by both AutonomyEngine and FoodProvisioner!):
-     * 1. Consults the pre-baked Fuel-Amplification DAG to upgrade raw fuels (e.g. logs -> 4x planks) before loading;
-     * 2. Refuses to burn DAG-upgradable raw inputs directly unless inventory is completely full and crafting failed.
+     * 1. Evaluates dual shadow prices ({@link ResourceShadowPricing}) to pick the minimum-opportunity-cost fuel
+     *    (burns Planks when Wood is saturated & Coal scarce; burns Coal when Wood is scarce & Lighting saturated!);
+     * 2. Consults the pre-baked Fuel-Amplification DAG to upgrade raw fuels (e.g. logs -> 4x planks) whenever
+     *    upgraded planks are cheaper per burn tick than alternative fuels or direct fuel is insufficient;
+     * 3. Refuses to burn DAG-upgradable raw inputs directly unless inventory is completely full and crafting failed.
      */
     public static FurnaceFuelAssessment prepareAndLoadFurnaceFuel(
         ServerLevel level,
@@ -1275,6 +1279,10 @@ public final class TechTreePlanner {
     ) {
         ensureIndexed(level);
         Inventory inv = bot.getInventory();
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        ResourceShadowPricing.Context priceCtx = ResourceShadowPricing.buildContextForBot(bot, hm, Math.max(0, inputCount));
+        ResourceShadowPricing.PriceVector prices = ResourceShadowPricing.evaluate(bot, hm, priceCtx);
+
         ItemStack slot1Cur = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
         int reqTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
         int curSlot1Burn = slot1Cur.isEmpty() ? 0 : slot1Cur.getCount() * burnDurationTicks(level, slot1Cur);
@@ -1284,6 +1292,8 @@ public final class TechTreePlanner {
         if (preDeficit > 0) {
             int directReadyFuelTicks = 0;
             boolean hasCompatibleUpgradable = false;
+            double cheapestUpgradedCostPerTick = Double.POSITIVE_INFINITY;
+            double cheapestDirectCostPerTick = Double.POSITIVE_INFINITY;
             for (int i = 0; i < 36; i++) {
                 ItemStack s = inv.getItem(i);
                 if (s.isEmpty()) continue;
@@ -1291,14 +1301,29 @@ public final class TechTreePlanner {
                 if (upg != null && s.getCount() >= upg.inputCount()) {
                     if (slot1Cur.isEmpty() || slot1Cur.is(upg.rule().outputItem())) {
                         hasCompatibleUpgradable = true;
+                        ItemStack outSample = new ItemStack(upg.rule().outputItem());
+                        int outBurn = burnDurationTicks(level, outSample);
+                        if (outBurn > 0) {
+                            cheapestUpgradedCostPerTick = Math.min(
+                                cheapestUpgradedCostPerTick, prices.burnOpportunityCostPerTick(outSample, outBurn)
+                            );
+                        }
                     }
                 } else if (isUsableFurnaceFuel(s)) {
-                    directReadyFuelTicks += s.getCount() * burnDurationTicks(level, s);
+                    int b = burnDurationTicks(level, s);
+                    directReadyFuelTicks += s.getCount() * b;
+                    if (b > 0) {
+                        cheapestDirectCostPerTick = Math.min(
+                            cheapestDirectCostPerTick, prices.burnOpportunityCostPerTick(s, b)
+                        );
+                    }
                 }
             }
-            if (directReadyFuelTicks < preDeficit && hasCompatibleUpgradable) {
-                boolean upgraded = tryApplyPrebakedFuelUpgrades(level, bot, slot1Cur, preDeficit - directReadyFuelTicks);
-                if (!upgraded) {
+            boolean upgradedIsCheaper = hasCompatibleUpgradable && cheapestUpgradedCostPerTick < cheapestDirectCostPerTick;
+            if (hasCompatibleUpgradable && (directReadyFuelTicks < preDeficit || upgradedIsCheaper)) {
+                int craftBudget = upgradedIsCheaper ? preDeficit : (preDeficit - directReadyFuelTicks);
+                boolean upgraded = tryApplyPrebakedFuelUpgrades(level, bot, slot1Cur, craftBudget);
+                if (!upgraded && directReadyFuelTicks < preDeficit) {
                     allowUpgradableRawFallback = true;
                 }
             }
@@ -1311,7 +1336,8 @@ public final class TechTreePlanner {
             : (st -> st != null && !st.isEmpty() && PREBAKED_FUEL_UPGRADE.containsKey(st.getItem()));
         return topUpFurnaceFuelThermodynamic(
             inputCount, slot1Ref, estimatedLitRemainingTicks, invView,
-            st -> burnDurationTicks(level, st), isUpgradableRaw
+            st -> burnDurationTicks(level, st), isUpgradableRaw,
+            st -> prices.burnOpportunityCostPerTick(st, burnDurationTicks(level, st))
         );
     }
 
@@ -1329,7 +1355,7 @@ public final class TechTreePlanner {
         List<ItemStack> invSlots,
         ToIntFunction<ItemStack> burnDurationFn
     ) {
-        return topUpFurnaceFuelThermodynamic(inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, st -> false);
+        return topUpFurnaceFuelThermodynamic(inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, st -> false, null);
     }
 
     public static FurnaceFuelAssessment topUpFurnaceFuelThermodynamic(
@@ -1339,6 +1365,18 @@ public final class TechTreePlanner {
         List<ItemStack> invSlots,
         ToIntFunction<ItemStack> burnDurationFn,
         Predicate<ItemStack> deferUpgradableRawFuel
+    ) {
+        return topUpFurnaceFuelThermodynamic(inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, deferUpgradableRawFuel, null);
+    }
+
+    public static FurnaceFuelAssessment topUpFurnaceFuelThermodynamic(
+        int inputCount,
+        ItemStack[] slot1Ref,
+        int estimatedLitRemainingTicks,
+        List<ItemStack> invSlots,
+        ToIntFunction<ItemStack> burnDurationFn,
+        Predicate<ItemStack> deferUpgradableRawFuel,
+        @Nullable ToDoubleFunction<ItemStack> burnOpportunityCostFn
     ) {
         int requiredBurnTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
         ItemStack slot1 = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
@@ -1376,6 +1414,7 @@ public final class TechTreePlanner {
                 loadedTicks += take * slot1UnitBurn;
             } else {
                 int bestIdx = -1;
+                double bestCostPerTick = Double.POSITIVE_INFINITY;
                 int bestTier = -1;
                 int bestBurn = -1;
                 int bestCount = -1;
@@ -1385,12 +1424,24 @@ public final class TechTreePlanner {
                     if (deferUpgradableRawFuel != null && deferUpgradableRawFuel.test(st)) continue;
                     int burn = burnDurationFn.applyAsInt(st);
                     if (burn <= 0) continue;
-                    int tier = fuelPriorityTier(st);
-                    if (tier > bestTier || (tier == bestTier && (burn > bestBurn || (burn == bestBurn && st.getCount() > bestCount)))) {
-                        bestTier = tier;
-                        bestBurn = burn;
-                        bestCount = st.getCount();
-                        bestIdx = i;
+                    if (burnOpportunityCostFn != null) {
+                        double cost = burnOpportunityCostFn.applyAsDouble(st);
+                        boolean better = cost < bestCostPerTick - 1e-7
+                            || (Math.abs(cost - bestCostPerTick) <= 1e-7 && (burn > bestBurn || (burn == bestBurn && st.getCount() > bestCount)));
+                        if (better) {
+                            bestCostPerTick = cost;
+                            bestBurn = burn;
+                            bestCount = st.getCount();
+                            bestIdx = i;
+                        }
+                    } else {
+                        int tier = fuelPriorityTier(st);
+                        if (tier > bestTier || (tier == bestTier && (burn > bestBurn || (burn == bestBurn && st.getCount() > bestCount)))) {
+                            bestTier = tier;
+                            bestBurn = burn;
+                            bestCount = st.getCount();
+                            bestIdx = i;
+                        }
                     }
                 }
                 if (bestIdx < 0) break;
