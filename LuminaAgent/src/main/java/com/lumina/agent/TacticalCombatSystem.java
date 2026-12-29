@@ -217,9 +217,10 @@ public final class TacticalCombatSystem {
             }
         }
 
-        // 2. Project local terrain hazards using MovementPhysics dynamic jump height
+        // 2. Project local terrain hazards using MovementPhysics dynamic jump height (medium-aware: water != cliff!)
         double botY = bot.getY();
         double maxJump = MovementPhysics.maxPlannableJumpHeight(MovementPhysics.getJumpBoostLevel(bot));
+        boolean aquaticEngagement = bot.isInWater() || (primaryTarget != null && primaryTarget.isInWater());
         for (int s = 0; s < SECTORS; s++) {
             double sAng = s * (Math.PI * 2.0 / SECTORS);
             double sx = Math.cos(sAng);
@@ -230,10 +231,15 @@ public final class TacticalCombatSystem {
             BlockPos step2 = BlockPos.containing(bot.getX() + sx * 2.6, botY, bot.getZ() + sz * 2.6);
             BlockPos step3 = BlockPos.containing(bot.getX() + sx * 3.8, botY, bot.getZ() + sz * 3.8);
             double surf1 = Pathfinder.findBestSurfaceInColumn(level, x1, z1, botY - 3.05, botY + maxJump, botY);
+            boolean step1Water = Pathfinder.isWater(level, step1) || Pathfinder.isWater(level, step1.below());
             if (Pathfinder.isHazard(level, step1) || Pathfinder.isHazard(level, step1.below()) || isNearCliffOrLava(level, step1)) {
                 hardVetoRing[s] = true;
                 dangerRing[s] += 2.5;
-            } else if (Double.isNaN(surf1) && !Pathfinder.isWater(level, step1)) {
+            } else if (step1Water) {
+                if (!aquaticEngagement) {
+                    dangerRing[s] += 0.35; // Mild dry-land preference only when both sides are on land (never cliff-veto!)
+                }
+            } else if (Double.isNaN(surf1)) {
                 dangerRing[s] += 1.0;
             }
             if (Pathfinder.isHazard(level, step2) || isNearCliffOrLava(level, step2)) {
@@ -913,10 +919,18 @@ public final class TacticalCombatSystem {
             {3, 3}, {-3, 3}, {3, -3}, {-3, -3}
         };
 
+        boolean allowAquatic = (stance == CombatStance.PRESSURE || stance == CombatStance.DUEL_TRADE)
+            && (bot.isInWater() || target.isInWater());
+
         for (int[] off : offsets) {
             for (int dy = 1; dy >= -1; dy--) {
                 BlockPos cand = origin.offset(off[0], dy, off[1]);
-                if (!Pathfinder.isStandable(level, cand, false) || Pathfinder.isHazard(level, cand) || Pathfinder.isHazard(level, cand.below())) {
+                boolean dryStandable = Pathfinder.isStandable(level, cand, false);
+                boolean aquaticSwimmable = !dryStandable && allowAquatic
+                    && Pathfinder.isWater(level, cand)
+                    && Pathfinder.isPassable(level, cand.above())
+                    && !Pathfinder.isHazard(level, cand.above());
+                if ((!dryStandable && !aquaticSwimmable) || Pathfinder.isHazard(level, cand) || Pathfinder.isHazard(level, cand.below())) {
                     continue;
                 }
                 Vec3 cPos = Vec3.atBottomCenterOf(cand);
@@ -1069,13 +1083,33 @@ public final class TacticalCombatSystem {
         return 'V';
     }
 
+    /**
+     * Pure physics cliff definition: a 4-block drop column is ONLY a lethal air cliff when all 4 cells
+     * are passable AND none of them is water (water cushions all fall damage to 0 and is a navigable swim medium!).
+     */
+    static boolean isAirCliffColumn(boolean p0, boolean p1, boolean p2, boolean p3, boolean anyWater) {
+        return !anyWater && p0 && p1 && p2 && p3;
+    }
+
     private static boolean isNearCliffOrLava(ServerLevel level, BlockPos pos) {
         int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
         for (int[] d : dirs) {
             BlockPos adj = pos.offset(d[0], 0, d[1]);
-            if (Pathfinder.isHazard(level, adj) || Pathfinder.isHazard(level, adj.below())) return true;
-            if (Pathfinder.isPassable(level, adj) && Pathfinder.isPassable(level, adj.below())
-                && Pathfinder.isPassable(level, adj.below(2)) && Pathfinder.isPassable(level, adj.below(3))) {
+            BlockPos b1 = adj.below();
+            if (Pathfinder.isHazard(level, adj) || Pathfinder.isHazard(level, b1)) return true;
+            BlockPos b2 = adj.below(2);
+            BlockPos b3 = adj.below(3);
+            boolean anyWater = Pathfinder.isWater(level, adj)
+                || Pathfinder.isWater(level, b1)
+                || Pathfinder.isWater(level, b2)
+                || Pathfinder.isWater(level, b3);
+            if (isAirCliffColumn(
+                Pathfinder.isPassable(level, adj),
+                Pathfinder.isPassable(level, b1),
+                Pathfinder.isPassable(level, b2),
+                Pathfinder.isPassable(level, b3),
+                anyWater
+            )) {
                 return true;
             }
         }

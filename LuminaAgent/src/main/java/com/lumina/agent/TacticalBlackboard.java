@@ -18,6 +18,7 @@ import net.minecraft.world.item.BowItem;
 import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ShieldItem;
+import net.minecraft.world.item.TridentItem;
 import net.minecraft.world.item.component.ChargedProjectiles;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.phys.Vec3;
@@ -257,7 +258,9 @@ public final class TacticalBlackboard {
         public long rangedSuppressedUntilMs = 0L;
 
         // Continuous empirical engagement activity a_interact in [0.15, 1.0] (exponential relaxation, zero step timers!)
-        public double engagementActivity = 1.0;
+        // Neutral-cautious prior (0.30) avoids false interruptions on newly spotted distant idle mobs while charging
+        // to >0.80 in <0.6s (tau=0.5s) as soon as a hostile actually closes in, aims ranged, or deals damage.
+        public double engagementActivity = 0.30;
         public double lastActivityDist = Double.NaN;
         public long lastActivityUpdateMs = 0L;
         public long lastTrueHurtMeMs = 0L;
@@ -1197,10 +1200,16 @@ public final class TacticalBlackboard {
 
     private static boolean isAimingRanged(LivingEntity le) {
         ItemStack main = le.getMainHandItem();
-        if (main.getItem() instanceof BowItem && le.isUsingItem()) return true;
-        if (main.getItem() instanceof CrossbowItem) {
-            ChargedProjectiles cp = main.get(DataComponents.CHARGED_PROJECTILES);
-            return cp != null && !cp.isEmpty();
+        ItemStack off = le.getOffhandItem();
+        if (le.isUsingItem() && (main.getItem() instanceof BowItem || off.getItem() instanceof BowItem
+            || main.getItem() instanceof TridentItem || off.getItem() instanceof TridentItem)) {
+            return true;
+        }
+        for (ItemStack st : new ItemStack[]{ main, off }) {
+            if (st.getItem() instanceof CrossbowItem) {
+                ChargedProjectiles cp = st.get(DataComponents.CHARGED_PROJECTILES);
+                if (cp != null && !cp.isEmpty()) return true;
+            }
         }
         return false;
     }
@@ -1251,7 +1260,12 @@ public final class TacticalBlackboard {
 
         double cap = UtilityCurves.clamp01(capabilityManifold);
         double act = Math.max(0.15, UtilityCurves.clamp01(engagementActivity));
-        double externalReach = cap + (1.0 - cap) * rTerrain * act;
+        // Orthogonal separation of Terrain Penetration vs Empirical Engagement:
+        // - Players (cap >= 0.99) can snap-aim, pearl, or bridge instantaneously -> full external reach (1.0).
+        // - Ranged/Flying NPCs bypass water/elevation barriers via cap, yet STILL scale by empirical engagement
+        //   activity so a distant idle Trident Drowned / Skeleton that isn't aiming or approaching won't stall fishing!
+        double rEffTerrain = cap + (1.0 - cap) * rTerrain;
+        double externalReach = (cap >= 0.99) ? 1.0 : (rEffTerrain * act);
 
         return UtilityCurves.clamp01(Math.max(insideEnvelope, externalReach));
     }

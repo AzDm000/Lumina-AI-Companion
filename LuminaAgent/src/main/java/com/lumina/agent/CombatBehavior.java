@@ -85,6 +85,7 @@ public final class CombatBehavior {
     @Nullable private UUID reachProgressTargetUuid = null;
     private double bestObservedReachDist = Double.POSITIVE_INFINITY;
     private int noReachProgressTicks = 0;
+    private int meleePathCommitTicks = 0;
 
     // Coupled Mobility-Defense-Perception escape locomotion state
     private Vec3 smoothedEscapeDir = Vec3.ZERO;
@@ -798,10 +799,11 @@ public final class CombatBehavior {
                 steeringStuckTicks = 0;
                 lastSteerCheckPos = bot.position();
             }
-            if (!target.getUUID().equals(reachProgressTargetUuid) || reachDist <= 3.05) {
+            if (!target.getUUID().equals(reachProgressTargetUuid) || reachDist <= 3.15) {
                 reachProgressTargetUuid = target.getUUID();
                 bestObservedReachDist = reachDist;
                 noReachProgressTicks = 0;
+                meleePathCommitTicks = 0;
             } else if (reachDist < bestObservedReachDist - 0.15) {
                 bestObservedReachDist = reachDist;
                 noReachProgressTicks = 0;
@@ -809,16 +811,25 @@ public final class CombatBehavior {
                 noReachProgressTicks++;
             }
 
+            boolean aquaticMeleePursuit = (bot.isInWater() || target.isInWater())
+                && (finalStance == TacticalCombatSystem.CombatStance.PRESSURE
+                    || finalStance == TacticalCombatSystem.CombatStance.DUEL_TRADE);
             if (!canHitPhysically && reachDist <= 4.5) {
                 ctrl.navigateToward(target.blockPosition(), false, false);
             } else {
-                BlockPos eqsGoal = (reachDist > 4.2 || finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER)
+                // During aquatic melee pursuit, track the water target directly instead of snapping navGoal back to shore at 4.2m!
+                BlockPos eqsGoal = (!aquaticMeleePursuit
+                    && (reachDist > 4.2 || finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER))
                     ? tc.pickTacticalMovePos(bot, target, finalStance, desiredDist, finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER, bb)
                     : null;
                 BlockPos navGoal = eqsGoal != null ? eqsGoal : target.blockPosition();
-                // Eliminates the 3.05m..3.60m dead zone & shore-strafe deadlock: escalate to 3D Pathfinder whenever
-                // outside real melee strike reach (> 3.05m) and 3D reach fails to converge!
-                if (reachDist > 3.05 && (noReachProgressTicks > 14 || steeringStuckTicks > 18)) {
+                // Eliminates the 3.05m..3.60m dead zone & shore-water ping-pong: once escalated to 3D Pathfinder,
+                // hold commitment hysteresis (meleePathCommitTicks) until entering strike reach instead of snapping back at 0.15m!
+                if (reachDist > 3.15 && (noReachProgressTicks > 14 || steeringStuckTicks > 18)) {
+                    meleePathCommitTicks = Math.max(meleePathCommitTicks, aquaticMeleePursuit ? 24 : 12);
+                }
+                if (reachDist > 3.05 && (meleePathCommitTicks > 0 || noReachProgressTicks > 14 || steeringStuckTicks > 18)) {
+                    if (meleePathCommitTicks > 0) meleePathCommitTicks--;
                     ctrl.navigateToward(navGoal, false, false);
                 } else {
                     boolean wantCritJump = !suppressMainHand && !bot.isBlocking() && canHitPhysically && reachDist <= 3.15
@@ -1197,9 +1208,9 @@ public final class CombatBehavior {
             && plannedStack.getItem() instanceof CrossbowItem && CrossbowItem.isCharged(plannedStack);
         boolean isTridentThrow = choice.mode() == WeaponArsenal.WeaponMode.THROW_TRIDENT;
 
-        // Bow and uncharged Crossbow suffer severe drag in water -> prefer shore;
+        // Bow and uncharged Crossbow suffer severe drag in water -> prefer shore when engaging at range or pinned;
         // Trident fights natively in water (Impaling + zero water projectile drag)!
-        if (bot.isInWater() && !isPreloadedCrossbow && !isTridentThrow) {
+        if (bot.isInWater() && !isPreloadedCrossbow && !isTridentThrow && (reachDist > 5.0 || bot.horizontalCollision)) {
             BlockPos shore = ctrl.findNearestSafeShore(bot.serverLevel(), bot.blockPosition(), 4);
             if (shore != null && (bot.horizontalCollision || bot.blockPosition().distSqr(shore) <= 9.0)) {
                 cancelRangedDraw();

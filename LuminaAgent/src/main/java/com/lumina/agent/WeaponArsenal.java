@@ -371,6 +371,7 @@ public final class WeaponArsenal {
             }
             if (e.kind == WeaponKind.BOW && arrows > 0) {
                 double u = utilityBow(e, reachDist, meleeEngageTimeSec, airborneOrHigh, arrows, targetFireImmune)
+                    * computeAquaticSelfRangedFactor(botInWater, e.kind, false)
                     * arrowFluidFactor * empiricalHitFactor * rangedSuppressionFactor;
                 if (isL2) {
                     if (u > bestL2U) {
@@ -391,6 +392,7 @@ public final class WeaponArsenal {
             }
             if (e.kind == WeaponKind.CROSSBOW && (e.charged || arrows > 0)) {
                 double u = utilityCrossbow(e, reachDist, meleeEngageTimeSec, airborneOrHigh, pShield, nearbyEnemyCount, safelyPillared)
+                    * computeAquaticSelfRangedFactor(botInWater, e.kind, e.charged)
                     * arrowFluidFactor * empiricalHitFactor * rangedSuppressionFactor;
                 if (isL2) {
                     if (u > bestL2U) {
@@ -626,6 +628,18 @@ public final class WeaponArsenal {
         double punchBonus = (e.punch > 0 && dist < 10.0) ? 1.10 : 1.0;
         double readinessFactor = UtilityCurves.clamp01(ammoFactor * e.durabilityMultiplier() * punchBonus);
         return UtilityCurves.combine(powerFactor, rangeFactor, readinessFactor);
+    }
+
+    /**
+     * Honest aquatic self-use factor aligning WeaponArsenal with CombatBehavior's shore-exit drag physics:
+     * Drawing a Bow or reloading an uncharged Crossbow while swimming incurs shore-exit/drag penalty (0.52),
+     * whereas a pre-charged Crossbow or Trident operates at full efficiency (1.0) in water.
+     */
+    static double computeAquaticSelfRangedFactor(boolean botInWater, WeaponKind kind, boolean charged) {
+        if (!botInWater) return 1.0;
+        if (kind == WeaponKind.TRIDENT) return 1.0;
+        if (kind == WeaponKind.CROSSBOW && charged) return 1.0;
+        return 0.52;
     }
 
     static double computeCrossbowReloadExposureFactor(

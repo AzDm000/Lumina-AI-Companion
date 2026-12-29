@@ -2,7 +2,10 @@ package com.lumina.agent;
 
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.monster.AbstractSkeleton;
 import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.Drowned;
+import net.minecraft.world.entity.monster.Pillager;
 import net.minecraft.world.entity.monster.RangedAttackMob;
 import net.minecraft.world.item.BowItem;
 import net.minecraft.world.item.CrossbowItem;
@@ -32,6 +35,22 @@ public record ThreatProfile(
         this(effectiveReach, hasRanged, verticalMobility, burstThreat, speed, explosive, false);
     }
 
+    /**
+     * Pure vanilla ranged-capability rule: weapon-gated RangedAttackMobs (Drowned, Skeleton, Pillager)
+     * ONLY possess ranged capability when actually holding a ranged weapon (eliminates false ranged flags on unarmed Drowned!).
+     */
+    static boolean inferHasRangedCapability(
+        boolean holdingRangedWeapon, boolean isRangedAttackMob, boolean isWeaponGatedRangedMob
+    ) {
+        return holdingRangedWeapon || (!isWeaponGatedRangedMob && isRangedAttackMob);
+    }
+
+    private static boolean isRangedWeaponStack(ItemStack st) {
+        return !st.isEmpty() && (st.getItem() instanceof BowItem
+            || st.getItem() instanceof CrossbowItem
+            || st.getItem() instanceof TridentItem);
+    }
+
     /** Centralized trait inference — the single place allowed to inspect mob archetype traits. */
     public static ThreatProfile infer(LivingEntity le) {
         double speed = 0.23;
@@ -45,11 +64,11 @@ public record ThreatProfile(
         // Effective melee reach scales naturally with bounding box width & height
         double effectiveReach = Math.max(2.2, Math.min(4.8, 1.5 + le.getBbWidth() * 0.9 + le.getBbHeight() * 0.35));
 
-        ItemStack main = le.getMainHandItem();
-        boolean holdingRanged = main.getItem() instanceof BowItem
-            || main.getItem() instanceof CrossbowItem
-            || main.getItem() instanceof TridentItem;
-        boolean hasRanged = holdingRanged || (le instanceof RangedAttackMob);
+        boolean holdingRanged = isRangedWeaponStack(le.getMainHandItem()) || isRangedWeaponStack(le.getOffhandItem());
+        boolean weaponGatedRanged = (le instanceof Drowned)
+            || (le instanceof AbstractSkeleton)
+            || (le instanceof Pillager);
+        boolean hasRanged = inferHasRangedCapability(holdingRanged, le instanceof RangedAttackMob, weaponGatedRanged);
         boolean canManipulateBlocks = (le instanceof net.minecraft.world.entity.player.Player);
 
         // Vertical mobility estimate: flyers/climbers/players vs heavy ground brutes

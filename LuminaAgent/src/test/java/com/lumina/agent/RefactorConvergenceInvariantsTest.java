@@ -879,4 +879,52 @@ class RefactorConvergenceInvariantsTest {
         }
         assertTrue(accumChase < 1.0, "Sustained unidirectional chase must keep stalemate near zero (got " + accumChase + ")");
     }
+
+    @Test
+    void drownedRangedGatingOrthogonalActivityReachabilityAndAquaticNonCliffInvariants() {
+        // 1. Weapon-gated RangedAttackMob inference: unarmed Drowned must NOT be flagged ranged!
+        assertFalse(ThreatProfile.inferHasRangedCapability(false, true, true),
+            "Unarmed Drowned/Skeleton/Pillager must NOT be marked hasRanged");
+        assertTrue(ThreatProfile.inferHasRangedCapability(true, true, true),
+            "Trident-holding Drowned or Bow Skeleton must be marked hasRanged");
+        assertTrue(ThreatProfile.inferHasRangedCapability(false, true, false),
+            "Innate RangedAttackMob (e.g. Witch/Breeze) must remain hasRanged");
+
+        // 2. Orthogonal R_eff decoupling: idle distant Trident Drowned yields to fishing; aiming Trident Drowned triggers combat!
+        double rIdleTridentDrowned = TacticalBlackboard.computeEffectiveThreatReachability(
+            14.0, 64.0, 61.5, false, true, true, false, 2.7, 0.85, 0.15
+        );
+        double rAimingTridentDrowned = TacticalBlackboard.computeEffectiveThreatReachability(
+            14.0, 64.0, 61.5, false, true, true, false, 2.7, 0.85, 1.0
+        );
+        double uFishing = 0.48;
+        double uIdleDrowned = AgentController.computeCombatUtility(false, true, 14.0, rIdleTridentDrowned, 0.0, 1.0);
+        double uAimingDrowned = AgentController.computeCombatUtility(false, true, 14.0, rAimingTridentDrowned, 0.0, 1.0);
+        assertTrue(rIdleTridentDrowned <= 0.14, "Idle distant Trident Drowned must drop below 0.14 (got " + rIdleTridentDrowned + ")");
+        assertTrue(uIdleDrowned < uFishing - 0.18,
+            "Idle distant Trident Drowned uCombat (" + uIdleDrowned + ") must NOT interrupt fishing (" + uFishing + ")");
+        assertTrue(rAimingTridentDrowned >= 0.84 && uAimingDrowned > uFishing + 0.15,
+            "Actively aiming Trident Drowned must immediately dominate fishing (r=" + rAimingTridentDrowned + ", u=" + uAimingDrowned + ")");
+
+        // Neutral-cautious initial belief prior (0.30) charges rapidly (>0.75 in 0.6s) when hostile actively aims/closes
+        var freshBelief = new TacticalBlackboard.EntityBelief(
+            java.util.UUID.randomUUID(), "Drowned", "drowned", false, new net.minecraft.world.phys.Vec3(0, 62, 14)
+        );
+        assertEquals(0.30, freshBelief.engagementActivity, 1e-6);
+        double fastCharge = TacticalBlackboard.updateEngagementActivity(freshBelief.engagementActivity, 0.0, true, false, 0.6);
+        assertTrue(fastCharge > 0.75, "Aiming ranged must charge engagementActivity rapidly from 0.30 prior (got " + fastCharge + ")");
+
+        // 3. Deep water column is NEVER an air cliff (prevents water hardVeto ping-pong!)
+        assertFalse(TacticalCombatSystem.isAirCliffColumn(true, true, true, true, true),
+            "4-block deep water column must NOT be classified as a lethal cliff");
+        assertTrue(TacticalCombatSystem.isAirCliffColumn(true, true, true, true, false),
+            "4-block dry air drop must still be classified as a cliff");
+
+        // 4. Aquatic self-ranged alignment: Bow & uncharged Crossbow penalized in water; Trident & charged Crossbow stay 1.0
+        assertTrue(WeaponArsenal.computeAquaticSelfRangedFactor(true, WeaponArsenal.WeaponKind.BOW, false) < 0.60);
+        assertTrue(WeaponArsenal.computeAquaticSelfRangedFactor(true, WeaponArsenal.WeaponKind.CROSSBOW, false) < 0.60);
+        assertEquals(1.0, WeaponArsenal.computeAquaticSelfRangedFactor(true, WeaponArsenal.WeaponKind.CROSSBOW, true), 1e-6);
+        assertEquals(1.0, WeaponArsenal.computeAquaticSelfRangedFactor(true, WeaponArsenal.WeaponKind.TRIDENT, false), 1e-6);
+        assertEquals(1.0, WeaponArsenal.computeAquaticSelfRangedFactor(false, WeaponArsenal.WeaponKind.BOW, false), 1e-6);
+    }
 }
