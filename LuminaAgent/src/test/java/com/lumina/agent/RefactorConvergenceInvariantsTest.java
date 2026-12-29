@@ -161,6 +161,54 @@ class RefactorConvergenceInvariantsTest {
     }
 
     @Test
+    void foreignBlockPolicyPreservesNonInterferingAndClearsObstructions() {
+        SimpleMapWorld house = new SimpleMapWorld();
+        BlockPos anchor = new BlockPos(-2, 64, 134);
+        HomesteadLayout.RoomVolume env = new HomesteadLayout.RoomVolume("core", "CORE_LIVING", -2, 4, 0, 3, -2, 2);
+        for (int x = -6; x <= 0; x++) {
+            for (int z = 132; z <= 136; z++) {
+                house.set(new BlockPos(x, 63, z), Blocks.STONE.defaultBlockState());
+            }
+        }
+        BlockPos chest = new BlockPos(-3, 64, 133);
+        BlockPos furnace = new BlockPos(-3, 64, 134);
+        house.set(chest, Blocks.CHEST.defaultBlockState());
+        house.set(furnace, Blocks.FURNACE.defaultBlockState());
+
+        // 1. Player's blue bed perched harmlessly at y=65 above furnace (off walkway, not locking chest lid) -> PRESERVE!
+        BlockPos harmlessBed = new BlockPos(-3, 65, 134);
+        house.set(harmlessBed, Blocks.BLUE_BED.defaultBlockState());
+        HomesteadTopology.BreakCostEvaluator eval = (p, st) -> st.isAir() ? 0 : 12;
+        var none = HomesteadTopology.findForeignObstruction(
+            house, env, anchor, net.minecraft.core.Direction.SOUTH,
+            p -> p.equals(chest) || p.equals(furnace), List.of(chest, furnace), eval
+        );
+        assertNull(none, "Non-interfering foreign blue_bed above furnace must be preserved untouched");
+
+        // 2. Foreign bed blocking doorway aisle (-2,64,135) -> CLEAR (territorial defense)!
+        BlockPos aisleBed = new BlockPos(-2, 64, 135);
+        house.set(aisleBed, Blocks.BLUE_BED.defaultBlockState());
+        var aisleHit = HomesteadTopology.findForeignObstruction(
+            house, env, anchor, net.minecraft.core.Direction.SOUTH,
+            p -> p.equals(chest) || p.equals(furnace), List.of(chest, furnace), eval
+        );
+        assertNotNull(aisleHit, "Foreign bed blocking doorway aisle must be flagged for territorial clearing");
+        assertEquals(aisleBed, aisleHit.pos());
+
+        // 3. Remove aisle bed, place cobblestone locking chest lid at (-3,65,133) -> CLEAR!
+        house.set(aisleBed, Blocks.AIR.defaultBlockState());
+        BlockPos lidBlocker = new BlockPos(-3, 65, 133);
+        house.set(lidBlocker, Blocks.COBBLESTONE.defaultBlockState());
+        var lidHit = HomesteadTopology.findForeignObstruction(
+            house, env, anchor, net.minecraft.core.Direction.SOUTH,
+            p -> p.equals(chest) || p.equals(furnace), List.of(chest, furnace), eval
+        );
+        assertNotNull(lidHit, "Foreign block locking owned chest lid must be flagged for clearing");
+        assertEquals(lidBlocker, lidHit.pos());
+        assertEquals("chest_lid_blocked", lidHit.reason());
+    }
+
+    @Test
     void compactHitboxGeometryAllowsOneBlockHighStandabilityAndUnifiedEyeHeight() {
         assertEquals(0.90, MovementPhysics.entityHeight(), 0.05, "Compact hitbox height should be 0.90m");
         assertEquals(MovementPhysics.entityEyeHeight(), WorkstationSession.standingEyeHeight(), 1e-6,

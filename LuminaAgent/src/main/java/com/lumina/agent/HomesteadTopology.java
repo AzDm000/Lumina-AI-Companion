@@ -138,6 +138,45 @@ public final class HomesteadTopology {
     }
 
     /**
+     * Territorial evaluator used strictly for verified interfering obstructions INSIDE Deepseek's own homestead
+     * (doorway/porch/aisle blockers, floor splitters, chest-lid locks, station sightline occluders):
+     * - Allows reclaiming territory from intrusive non-container player blocks (e.g. a bed or lantern blocking her doorway);
+     * - Still strictly protects bedrock, lava, out-of-claim areas, owned stations, portals, and foreign containers/shulkers!
+     */
+    public static BreakCostEvaluator territorialLiveEvaluator(
+        ServerLevel level,
+        AgentPlayer bot,
+        @Nullable HomesteadManager hm,
+        boolean protectOwnedStations
+    ) {
+        return (pos, state) -> {
+            if (state == null || state.isAir() || state.canBeReplaced() || state.getBlock() instanceof DoorBlock) {
+                return 0;
+            }
+            if (state.getFluidState().is(FluidTags.LAVA) || state.getDestroySpeed(level, pos) < 0.0f) {
+                return UNBREAKABLE_COST;
+            }
+            if (!CompatBridge.canBreakInClaim(bot, pos)) {
+                return UNBREAKABLE_COST;
+            }
+            // Never destroy another player's container / block-entity / shulker / portal even on territorial conflict
+            if (state.hasBlockEntity()
+                || state.is(net.minecraft.tags.BlockTags.SHULKER_BOXES)
+                || state.is(net.minecraft.tags.BlockTags.PORTALS)) {
+                return UNBREAKABLE_COST;
+            }
+            if (protectOwnedStations && hm != null && hm.isOwnedStationPos(pos)) {
+                return OWNED_STATION_PENALTY;
+            }
+            MovementPhysics.MiningOption opt = MovementPhysics.evaluateBestMiningTool(bot, level, pos, state);
+            if (opt.bestToolSlot() < 0 || opt.mineTicks() >= 999_999) {
+                return UNBREAKABLE_COST;
+            }
+            return Math.max(1, opt.mineTicks());
+        };
+    }
+
+    /**
      * True if the agent (respecting {@link MovementPhysics#entityHeight()}) can stand safely at {@code pos}
      * under an optional {@code virtualBlocked} overlay. For compact 0.90m hitbox height, only single-block
      * vertical clearance at {@code pos} is required (avoiding split-brain with Pathfinder in 1-high tunnels).
@@ -417,12 +456,17 @@ public final class HomesteadTopology {
         ObstructionFinding bestAffordable = null;
         ObstructionFinding firstProhibitive = null;
         int doorU = Math.max(env.uMin + 1, Math.min(env.uMax - 1, 0));
+        boolean requiresHeadCell = MovementPhysics.entityHeight() > 0.98;
+        int walkHeadMaxDy = requiresHeadCell ? Math.min(env.dyMax - 1, env.dyMin + 1) : env.dyMin;
+        Set<BlockPos> baseFloorWalk = computeFloorWalkableGraph(level, env, center, out, null, null);
 
-        // Pass A: non-owned solid blocks inside INTERIOR, DOORWAY, or FRONT_APPROACH porch
+        // Pass A (Interference-Only Territorial Audit):
+        // Preserve harmless foreign decor/beds placed off the walkway; ONLY flag blocks that actually interfere with
+        // porch/doorway entry, the doorway spine walkway, or floor-level room connectivity!
         for (int dy = env.dyMin; dy < env.dyMax; dy++) {
             for (int u = env.uMin; u <= env.uMax; u++) {
                 for (int v = env.vMin - 1; v <= env.vMax; v++) {
-                    boolean isPorch = (v == env.vMin - 1 && u == doorU && dy >= env.dyMin && dy <= env.dyMin + 1);
+                    boolean isPorch = (v == env.vMin - 1 && u == doorU && dy >= env.dyMin && dy <= walkHeadMaxDy);
                     HomesteadLayout.CellRole role = HomesteadLayout.classifyLocalCell(env, u, dy, v);
                     if (!isPorch && role != HomesteadLayout.CellRole.INTERIOR && role != HomesteadLayout.CellRole.DOORWAY) {
                         continue;
@@ -432,14 +476,29 @@ public final class HomesteadTopology {
                     BlockState st = level.getBlockState(p);
                     if (st.isAir() || st.canBeReplaced() || st.getBlock() instanceof DoorBlock) continue;
 
+                    boolean inDoorwayOrPorch = isPorch || (role == HomesteadLayout.CellRole.DOORWAY && dy <= walkHeadMaxDy);
+                    boolean inDoorwayAisle = (role == HomesteadLayout.CellRole.INTERIOR && u == doorU && dy <= walkHeadMaxDy);
+                    boolean splitsFloorCorridor = false;
+                    if (!inDoorwayOrPorch && !inDoorwayAisle && role == HomesteadLayout.CellRole.INTERIOR && dy == env.dyMin) {
+                        Set<BlockPos> openedWalk = computeFloorWalkableGraph(level, env, center, out, null, Set.of(p));
+                        if (openedWalk.size() - baseFloorWalk.size() >= 2) {
+                            splitsFloorCorridor = true;
+                        }
+                    }
+                    if (!inDoorwayOrPorch && !inDoorwayAisle && !splitsFloorCorridor) {
+                        continue; // Non-interfering foreign block -> preserve peacefully!
+                    }
+
                     int ticks = costEval.breakTicks(p, st);
                     if (ticks <= 0) continue;
                     String blockId = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
                     boolean unbreakable = ticks >= UNBREAKABLE_COST;
                     boolean affordable = ticks <= AFFORDABLE_CLEAR_TICKS;
+                    String reason = isPorch ? "doorway_approach_blocked"
+                        : (role == HomesteadLayout.CellRole.DOORWAY ? "doorway_blocked"
+                            : (splitsFloorCorridor ? "corridor_blocked" : "aisle_blocked"));
                     ObstructionFinding f = new ObstructionFinding(
-                        p.immutable(), blockId, ticks, affordable, unbreakable,
-                        isPorch ? "doorway_approach_blocked" : "interior_foreign_obstruction"
+                        p.immutable(), blockId, ticks, affordable, unbreakable, reason
                     );
                     if (affordable) {
                         if (bestAffordable == null || ticks < bestAffordable.breakTicks()) {

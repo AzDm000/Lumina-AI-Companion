@@ -2034,7 +2034,7 @@ public final class HomesteadManager {
         if (findOwnedCorridorBlockerToRelocate(level, site) != null) {
             return true;
         }
-        HomesteadTopology.BreakCostEvaluator costEval = HomesteadTopology.liveEvaluator(level, bot, this, true);
+        HomesteadTopology.BreakCostEvaluator costEval = HomesteadTopology.territorialLiveEvaluator(level, bot, this, true);
         HomesteadTopology.ObstructionFinding obs = HomesteadTopology.findForeignObstruction(
             level, site.envelope(), anchor, site.outwardDir(),
             this::isOwnedBlockPos, collectLiveStationPositions(level, site), costEval
@@ -2390,11 +2390,13 @@ public final class HomesteadManager {
             return true;
         }
 
-        // 0a. Active Foreign Obstruction Clearing (interior / doorway / porch / station sightline & chest-lid blockers)
+        // 0a. Active Foreign Obstruction Clearing (territorial defense ONLY against blocks that actually block
+        //     doorway/porch/aisle/corridor/chest-lid/station sightline; harmless foreign decor/beds are preserved!)
         GazeController gaze = bot.getController().getGaze();
         HomesteadTopology.BreakCostEvaluator costEval = HomesteadTopology.liveEvaluator(level, bot, this, true);
+        HomesteadTopology.BreakCostEvaluator territorialEval = HomesteadTopology.territorialLiveEvaluator(level, bot, this, true);
         HomesteadTopology.ObstructionFinding foreignObs = HomesteadTopology.findForeignObstruction(
-            level, core, center, out, this::isOwnedBlockPos, collectLiveStationPositions(level, site), costEval
+            level, core, center, out, this::isOwnedBlockPos, collectLiveStationPositions(level, site), territorialEval
         );
         if (foreignObs != null && foreignObs.affordable()) {
             BlockPos obsPos = foreignObs.pos();
@@ -2410,7 +2412,9 @@ public final class HomesteadManager {
                         lastBuildStepMadeRealProgress = true;
                         return true;
                     }
-                    moveExec.tickProgressiveMineBlock(bot, level, gaze, obsPos, arbiter, "homestead_clear_obstruction", true, true);
+                    // territorialEval already verified claim safety & non-container protection -> autonomous=false lets
+                    // her clear an interfering foreign bed/lantern blocking her doorway/chest-lid cleanly!
+                    moveExec.tickProgressiveMineBlock(bot, level, gaze, obsPos, arbiter, "homestead_clear_obstruction", false, true);
                     lastBuildStepMadeRealProgress = true;
                 }
                 return true;
@@ -2504,13 +2508,10 @@ public final class HomesteadManager {
                     if (site.reuseNaturalWalls && isPerimeterOrRoof && isReusableNaturalWall(level, clearPos, cur)) {
                         continue;
                     }
-                    boolean isOwnedInteriorOrDoor = isFrontApproach
-                        || role == HomesteadLayout.CellRole.INTERIOR
-                        || role == HomesteadLayout.CellRole.DOORWAY;
                     if (cur.getBlock() instanceof DoorBlock || cur.getBlock() instanceof BedBlock
-                        || (!isOwnedInteriorOrDoor && (SubjectiveWorldView.isFunctionalAnchorBlock(cur)
-                            || SubjectiveWorldView.craftednessPrior(cur) >= 0.85))) {
-                        continue;
+                        || SubjectiveWorldView.isFunctionalAnchorBlock(cur)
+                        || SubjectiveWorldView.craftednessPrior(cur) >= 0.85) {
+                        continue; // Preserve non-interfering player furniture/decor; real obstructions are cleared in Step 0a!
                     }
                     if (!CompatBridge.canEditClaim(bot, clearPos)
                         || SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, clearPos, cur)) {
