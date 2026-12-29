@@ -1612,6 +1612,7 @@ public final class AgentController {
         if (state.isAir()) {
             BlockPos done = blockTaskPos;
             movementExecutor.cancelProgressiveMining(level);
+            homesteadManager.onSelfBrokeBlock(done);
             autonomyEngine.recordSelfHarvestSpot(done);
             completedQueuedActionsInBatch++;
             BridgeServer.emitActionEvent(bot, "block_broken", "Finished breaking block at " + done.toShortString());

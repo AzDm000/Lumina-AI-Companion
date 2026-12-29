@@ -66,9 +66,16 @@ public final class TacticalCombatSystem {
     private double composure = 0.82;
     private float lastBotHp = 20.0f;
 
-    // Reactive shield, axe-feint resistance & strafe rhythm
+    // Reactive shield, 5-tick vanilla warmup awareness, axe-feint resistance, knockback-stall breaker & strafe rhythm
+    public static final int VANILLA_SHIELD_WARMUP_TICKS = 5;
+    public static final int MELEE_SHIELD_HOLD_TICKS = VANILLA_SHIELD_WARMUP_TICKS + 6;   // 11t = 5t warmup + 6t active block
+    public static final int RANGED_SHIELD_HOLD_TICKS = VANILLA_SHIELD_WARMUP_TICKS + 7;  // 12t = 5t warmup + 7t active block
     private int shieldHoldTicks = 0;
     private int axeReactionDelayTicks = 0;
+    @Nullable private UUID shieldStallTargetUuid = null;
+    private double shieldStallBestDist = Double.POSITIVE_INFINITY;
+    private int shieldStallTicks = 0;
+    private long shieldStallSuppressUntilMs = 0L;
     private int strafeDir = 1;
     private int strafeFlipCooldown = 0;
     private int lastPhaseJukeTick = -100;
@@ -698,11 +705,25 @@ public final class TacticalCombatSystem {
     }
 
     /**
+     * Pure ranged shield-flash timing rule accounting for vanilla's 5-tick shield warmup:
+     * - Preloaded Crossbow -> immediate block (can fire on any tick).
+     * - Bow / Trident -> raise at drawTicks >= 7 so 5-tick warmup finishes right before release (12..20t),
+     *   leaving the inter-volley cooldown free for full-speed sprint advance!
+     * - Knockback standing-wave suppression -> temporarily drops non-lethal shield so the agent breaks out
+     *   of Trident/Bow knockback loops instead of burning shield durability at zero net progress.
+     */
+    static boolean shouldFlashRangedShield(
+        boolean preloadedCrossbow, int drawTicks, boolean suppressForStallBreak, boolean lethalRisk
+    ) {
+        if (suppressForStallBreak && !lethalRisk) return false;
+        return preloadedCrossbow || drawTicks >= 7;
+    }
+
+    /**
      * Phase-aware & Mindgame Shield Logic:
-     * - Against archers: flashes shield primarily as bow draw enters full-power window (>=12 ticks) or preloaded crossbow,
-     *   avoiding walking permanently slow while archer hasn't drawn yet!
-     * - Against axe swaps: requires 4-6 ticks of sustained perceived axe hold before dropping shield (so a 2-tick axe-flash
-     *   into instant crossbow shot can genuinely bait/test her commitment!).
+     * - Pure query ({@code mutateState = false}) vs authoritative tick update ({@code mutateState = true})
+     *   prevents double-incrementing {@code axeReactionDelayTicks} when called from both wouldRaiseShield and updateReactiveShield!
+     * - Explicitly models vanilla's 5-tick shield warmup and breaks knockback-stall loops against Trident Drowned / Punch bows.
      */
     private ShieldIntent decideReactiveShield(
         AgentPlayer bot,
@@ -710,7 +731,8 @@ public final class TacticalCombatSystem {
         @Nullable LivingEntity swellingCreeper,
         double reachDist,
         boolean mainHandDrawing,
-        @Nullable TacticalBlackboard tbb
+        @Nullable TacticalBlackboard tbb,
+        boolean mutateState
     ) {
         ItemStack offhand = bot.getOffhandItem();
         boolean hasShield = offhand.getItem() instanceof ShieldItem
@@ -731,17 +753,39 @@ public final class TacticalCombatSystem {
         long now = System.currentTimeMillis();
         TacticalBlackboard.EntityBelief belief = tbb != null ? tbb.getBelief(target.getUUID()) : null;
         boolean perceivedAxe = tbb != null && tbb.perceptionQueue.isPerceivedHoldingAxe(target.getUUID(), now) && reachDist <= 4.3;
-        if (perceivedAxe) {
-            axeReactionDelayTicks++;
-        } else {
-            axeReactionDelayTicks = 0;
+        int effectiveAxeDelay = perceivedAxe ? (axeReactionDelayTicks + 1) : 0;
+        if (mutateState) {
+            axeReactionDelayTicks = effectiveAxeDelay;
         }
+
+        // Knockback standing-wave detector: tracks whether holding shield while trying to close > 3.2m
+        // has stalled net closing progress for >= 28 ticks (1.4s), e.g. repeated Trident Drowned knockback!
+        if (mutateState) {
+            if (shieldStallTargetUuid == null || !shieldStallTargetUuid.equals(target.getUUID()) || reachDist <= 3.15) {
+                shieldStallTargetUuid = target.getUUID();
+                shieldStallBestDist = reachDist;
+                shieldStallTicks = 0;
+            } else if (bot.isBlocking() || shieldHoldTicks > 0) {
+                if (reachDist < shieldStallBestDist - 0.6) {
+                    shieldStallBestDist = reachDist;
+                    shieldStallTicks = 0;
+                } else if (++shieldStallTicks >= 28) {
+                    shieldStallSuppressUntilMs = now + 1_300L; // 26 ticks of unobstructed sprint-advance breakout!
+                    shieldStallTicks = 0;
+                    shieldStallBestDist = reachDist;
+                }
+            } else {
+                shieldStallTicks = Math.max(0, shieldStallTicks - 1);
+                if (reachDist < shieldStallBestDist) shieldStallBestDist = reachDist;
+            }
+        }
+        boolean suppressForStallBreak = now < shieldStallSuppressUntilMs;
 
         double pHeal = getIntentProbability(OpponentIntent.RETREATING_HEAL);
         double pRush = getIntentProbability(OpponentIntent.AGGRESSIVE_RUSH);
 
         // Human commitment delay: takes ~4 ticks (200ms) after perceiving axe to consciously drop shield (can be baited!)
-        if (axeReactionDelayTicks >= 4 || pHeal >= 0.72) {
+        if (effectiveAxeDelay >= 4 || pHeal >= 0.72) {
             return ShieldIntent.NONE_RESET;
         }
 
@@ -749,9 +793,11 @@ public final class TacticalCombatSystem {
             ? tbb.perceptionQueue.isPerceivedAimingRanged(target.getUUID(), now)
             : isEnemyAimingRanged(target);
         if (perceivedAimRanged && reachDist <= 24.0 && belief != null && belief.visibleNow) {
-            int bowPhase = belief.habits.estimatedBowDrawTicks;
-            // Flash shield right when bow nears release phase (>= 11 ticks) or against preloaded crossbow (bowPhase == 0)
-            if (bowPhase == 0 || bowPhase >= 11) {
+            int drawPhase = belief.habits.estimatedBowDrawTicks;
+            boolean preloadedXbow = belief.habits.observedPreloadedCrossbow;
+            double estNetShot = CombatSurvivalMath.netDamageToEntity(bot, belief.isPlayer ? 9.0 : 6.0);
+            boolean lethalRisk = estNetShot >= (bot.getHealth() + bot.getAbsorptionAmount()) * 0.45;
+            if (shouldFlashRangedShield(preloadedXbow, drawPhase, suppressForStallBreak, lethalRisk)) {
                 return ShieldIntent.RANGED_WINDOW;
             }
         }
@@ -771,10 +817,13 @@ public final class TacticalCombatSystem {
             pHeal,
             perceivedSwing
         );
-        if (shieldMargin > 0.0) {
+        if (shieldMargin > 0.0 && (!suppressForStallBreak || netHalfSecDmg >= (bot.getHealth() + bot.getAbsorptionAmount()) * 0.40)) {
             return ShieldIntent.MELEE;
         }
 
+        if (suppressForStallBreak && shieldHoldTicks > 0 && reachDist > 3.4) {
+            return ShieldIntent.NONE_RESET;
+        }
         return shieldHoldTicks > 0 ? ShieldIntent.HOLD_TARGET : ShieldIntent.NONE;
     }
 
@@ -786,7 +835,7 @@ public final class TacticalCombatSystem {
         boolean mainHandDrawing,
         @Nullable TacticalBlackboard tbb
     ) {
-        ShieldIntent intent = decideReactiveShield(bot, target, swellingCreeper, reachDist, mainHandDrawing, tbb);
+        ShieldIntent intent = decideReactiveShield(bot, target, swellingCreeper, reachDist, mainHandDrawing, tbb, false);
         return intent != ShieldIntent.NONE && intent != ShieldIntent.NONE_RESET;
     }
 
@@ -798,19 +847,19 @@ public final class TacticalCombatSystem {
         boolean mainHandDrawing,
         @Nullable TacticalBlackboard tbb
     ) {
-        switch (decideReactiveShield(bot, target, swellingCreeper, reachDist, mainHandDrawing, tbb)) {
+        switch (decideReactiveShield(bot, target, swellingCreeper, reachDist, mainHandDrawing, tbb, true)) {
             case CREEPER -> {
-                shieldHoldTicks = 12;
+                shieldHoldTicks = Math.max(shieldHoldTicks, 14);
                 startBlocking(bot);
                 return true;
             }
             case RANGED_WINDOW -> {
-                shieldHoldTicks = Math.max(shieldHoldTicks, 10);
+                shieldHoldTicks = Math.max(shieldHoldTicks, RANGED_SHIELD_HOLD_TICKS);
                 startBlocking(bot);
                 return true;
             }
             case MELEE -> {
-                shieldHoldTicks = 6;
+                shieldHoldTicks = Math.max(shieldHoldTicks, MELEE_SHIELD_HOLD_TICKS);
                 startBlocking(bot);
                 return true;
             }

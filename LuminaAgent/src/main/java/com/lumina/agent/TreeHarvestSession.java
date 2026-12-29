@@ -64,6 +64,11 @@ public final class TreeHarvestSession implements ExecutionSession {
     private int reachStallTicks = 0;
     private double approachBestDist = Double.MAX_VALUE;
     private int approachNoProgressTicks = 0;
+    private boolean paused = false;
+    private long pausedAtMs = 0L;
+    @Nullable private String sessionDimension = null;
+    private boolean trunkSubstantiallyTouched = false;
+    private boolean finalizerOnly = false;
     private boolean completed = false;
     private final Map<BlockPos, Long> failedTreeCooldowns = new HashMap<>();
 
@@ -78,7 +83,64 @@ public final class TreeHarvestSession implements ExecutionSession {
 
     @Override
     public boolean isActive() {
-        return phase != Phase.NONE;
+        return phase != Phase.NONE && !paused;
+    }
+
+    public boolean isPaused() {
+        return phase != Phase.NONE && paused;
+    }
+
+    /** True once at least 1 trunk log was actually broken and replanting teardown has not yet finished. */
+    public boolean needsFinalizerTeardown() {
+        return phase != Phase.NONE && soilPos != null && trunkSubstantiallyTouched;
+    }
+
+    /**
+     * RAII Finalizer transition: skips chopping any remaining logs when the parent wood goal is already
+     * satisfied, and runs the mandatory CLEAR_LEAVES_FOR_SAPLING -> COLLECT_DROPS -> REPLANT_SAPLING teardown.
+     */
+    public void enterFinalizerTeardown() {
+        if (!needsFinalizerTeardown()) {
+            resetState();
+            return;
+        }
+        finalizerOnly = true;
+        paused = false;
+        if (phase == Phase.CHOP_TRUNK) {
+            phase = Phase.CLEAR_LEAVES_FOR_SAPLING;
+            activeBlockPos = null;
+            reachStallTicks = 0;
+        }
+    }
+
+    /**
+     * Continuous spatial-temporal resume utility U_resume in [0, 0.85]:
+     * Higher commitment once the trunk was actually cut (0.85 vs 0.45), decaying smoothly with
+     * commute distance (28m scale) and pause duration (90s scale).
+     */
+    public static double computeResumeUtility(double distBlocks, double pausedSec, boolean trunkSubstantiallyTouched) {
+        double base = trunkSubstantiallyTouched ? 0.85 : 0.45;
+        return base * Math.exp(-Math.max(0.0, distBlocks) / 28.0) * Math.exp(-Math.max(0.0, pausedSec) / 90.0);
+    }
+
+    /** Checks whether an active or paused tree session remains within its spatial-temporal validity envelope. */
+    public boolean hasResumableOrFinalizerWork(ServerLevel level, AgentPlayer bot, long nowMs) {
+        if (phase == Phase.NONE || soilPos == null) return false;
+        if (sessionDimension != null && !sessionDimension.equals(level.dimension().location().toString())) {
+            resetState();
+            return false;
+        }
+        if (!paused) return true;
+        double dist = bot.position().distanceTo(Vec3.atBottomCenterOf(soilPos.above()));
+        double pausedSec = Math.max(0.0, (nowMs - pausedAtMs) / 1000.0);
+        if (computeResumeUtility(dist, pausedSec, trunkSubstantiallyTouched) < 0.22) {
+            AgentTelemetryProbe.record("AUTONOMY", "TREE_PAUSE_EXPIRED", 0L,
+                String.format("soil=%s dist=%.1f pausedSec=%.1f touched=%s",
+                    soilPos.toShortString(), dist, pausedSec, trunkSubstantiallyTouched));
+            resetState();
+            return false;
+        }
+        return true;
     }
 
     @Override
@@ -111,14 +173,30 @@ public final class TreeHarvestSession implements ExecutionSession {
         reachStallTicks = 0;
         approachBestDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(baseLogPos));
         approachNoProgressTicks = 0;
+        paused = false;
+        pausedAtMs = 0L;
+        sessionDimension = level.dimension().location().toString();
+        trunkSubstantiallyTouched = false;
+        finalizerOnly = false;
         completed = false;
         AgentTelemetryProbe.record("AUTONOMY", "TREE_SESSION_START", 0L,
             "base=" + baseLogPos.toShortString() + " log=" + BuiltInRegistries.BLOCK.getKey(baseLog.getBlock()).getPath());
     }
 
+    /**
+     * True suspend (Pause != Cancel): freezes transient approach counters and clears stale target lock
+     * while preserving phase, soilPos, saplingItem, and trunkSubstantiallyTouched so combat interruptions
+     * resume chopping & replanting once the threat clears!
+     */
     @Override
     public void onPause() {
-        resetState();
+        if (phase == Phase.NONE) return;
+        paused = true;
+        pausedAtMs = System.currentTimeMillis();
+        activeBlockPos = null;
+        reachStallTicks = 0;
+        approachNoProgressTicks = 0;
+        approachBestDist = Double.MAX_VALUE;
     }
 
     @Override
@@ -138,6 +216,11 @@ public final class TreeHarvestSession implements ExecutionSession {
         reachStallTicks = 0;
         approachBestDist = Double.MAX_VALUE;
         approachNoProgressTicks = 0;
+        paused = false;
+        pausedAtMs = 0L;
+        sessionDimension = null;
+        trunkSubstantiallyTouched = false;
+        finalizerOnly = false;
     }
 
     @Override
@@ -157,6 +240,25 @@ public final class TreeHarvestSession implements ExecutionSession {
         if (soilPos == null || ++sessionTicks > 520) {
             resetState();
             return false;
+        }
+        if (paused) {
+            if (!hasResumableOrFinalizerWork(level, bot, System.currentTimeMillis())) {
+                return false;
+            }
+            paused = false;
+            pausedAtMs = 0L;
+            sessionTicks = Math.min(sessionTicks, 260);
+            if (!level.getBlockState(soilPos).is(BlockTags.DIRT)
+                && findNextReachableTreeLog(level, bot, soilPos) == null) {
+                resetState();
+                return false;
+            }
+            AgentTelemetryProbe.record("AUTONOMY", "TREE_SESSION_RESUME", 0L,
+                "soil=" + soilPos.toShortString() + " phase=" + phase.name() + " touched=" + trunkSubstantiallyTouched);
+        }
+        if (finalizerOnly && phase == Phase.CHOP_TRUNK) {
+            phase = Phase.CLEAR_LEAVES_FOR_SAPLING;
+            activeBlockPos = null;
         }
 
         BlockPos stumpPos = soilPos.above();
@@ -220,6 +322,7 @@ public final class TreeHarvestSession implements ExecutionSession {
                 int prevInvTotal = host.countTotalInventoryItems(bot.getInventory());
                 moveExec.tickProgressiveMineBlock(bot, level, gaze, activeBlockPos, arbiter, "autonomy_chop_tree", true, true);
                 if (level.getBlockState(activeBlockPos).isAir()) {
+                    trunkSubstantiallyTouched = true;
                     host.recordSelfHarvestSpot(activeBlockPos, 7.5, 50);
                     host.recordPendingHarvestAttribution(level, activeBlockPos, preBreakLog, prevInvTotal);
                     host.pickupDropsAroundWithEviction(level, bot, activeBlockPos, 3.2);

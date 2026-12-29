@@ -927,4 +927,44 @@ class RefactorConvergenceInvariantsTest {
         assertEquals(1.0, WeaponArsenal.computeAquaticSelfRangedFactor(true, WeaponArsenal.WeaponKind.TRIDENT, false), 1e-6);
         assertEquals(1.0, WeaponArsenal.computeAquaticSelfRangedFactor(false, WeaponArsenal.WeaponKind.BOW, false), 1e-6);
     }
+
+    @Test
+    void homesteadCapabilitySelfHealingShieldWarmupTridentPhaseAndResumableTreeInvariants() {
+        // 1. Declarative Homestead Capability Restore Urgency (Crafting & Smelting never silently skipped!)
+        double uHealthy = HomesteadManager.computeHomesteadRestoreUrgency(false, false, false, false, false, false, 0, false);
+        double uMissingCraft = HomesteadManager.computeHomesteadRestoreUrgency(false, true, false, false, false, false, 0, false);
+        double uMissingSmelt = HomesteadManager.computeHomesteadRestoreUrgency(false, false, true, false, false, false, 0, false);
+        double uMultiMissing = HomesteadManager.computeHomesteadRestoreUrgency(false, true, true, true, false, false, 0, false);
+        assertEquals(0.0, uHealthy, 1e-6, "Complete homestead should have 0 restore urgency");
+        assertTrue(uMissingCraft >= 0.58, "Missing Crafting Table alone must trigger UPGRADE_HOMESTEAD (" + uMissingCraft + ")");
+        assertTrue(uMissingSmelt >= 0.54, "Missing Furnace alone must trigger UPGRADE_HOMESTEAD even without carried cobble (" + uMissingSmelt + ")");
+        assertTrue(uMultiMissing > uMissingCraft, "Multiple simultaneous station deficits must escalate urgency smoothly");
+
+        // 2. Vanilla 5-tick shield warmup coverage + Trident phase separation + knockback-stall breakout
+        assertTrue(TacticalCombatSystem.MELEE_SHIELD_HOLD_TICKS >= TacticalCombatSystem.VANILLA_SHIELD_WARMUP_TICKS + 5,
+            "Melee shield hold must leave >=5 active blocking ticks after 5-tick vanilla warmup");
+        assertTrue(TacticalCombatSystem.RANGED_SHIELD_HOLD_TICKS >= TacticalCombatSystem.VANILLA_SHIELD_WARMUP_TICKS + 5,
+            "Ranged shield hold must leave >=5 active blocking ticks after 5-tick vanilla warmup");
+
+        assertFalse(TacticalCombatSystem.shouldFlashRangedShield(false, 0, false, false),
+            "Inter-volley Trident/Bow cooldown (drawTicks=0, not preloaded crossbow) must NOT lock shield up!");
+        assertTrue(TacticalCombatSystem.shouldFlashRangedShield(true, 0, false, false),
+            "Preloaded Crossbow must immediately trigger ranged shield flash");
+        assertTrue(TacticalCombatSystem.shouldFlashRangedShield(false, 8, false, false),
+            "Bow/Trident at drawTicks>=7 must pre-raise shield ahead of 5-tick vanilla warmup");
+        assertFalse(TacticalCombatSystem.shouldFlashRangedShield(false, 12, true, false),
+            "Knockback standing-wave suppression must drop non-lethal ranged shield to sprint-close");
+        assertTrue(TacticalCombatSystem.shouldFlashRangedShield(false, 12, true, true),
+            "Lethal incoming shot must STILL override stall suppression to save life");
+
+        // 3. Resumable TreeHarvestSession spatial-temporal utility (Pause != Cancel + RAII teardown)
+        double uNearbyChopped = TreeHarvestSession.computeResumeUtility(14.0, 20.0, true);
+        double uFarChopped = TreeHarvestSession.computeResumeUtility(60.0, 20.0, true);
+        double uStaleChopped = TreeHarvestSession.computeResumeUtility(10.0, 240.0, true);
+        double uFarUntouched = TreeHarvestSession.computeResumeUtility(26.0, 45.0, false);
+        assertTrue(uNearbyChopped >= 0.22, "Nearby chopped tree after 20s zombie fight must resume (" + uNearbyChopped + ")");
+        assertTrue(uFarChopped < 0.22, "Tree 60m away must expire cleanly (" + uFarChopped + ")");
+        assertTrue(uStaleChopped < 0.22, "Tree paused for 4 minutes must expire cleanly (" + uStaleChopped + ")");
+        assertTrue(uFarUntouched < 0.22, "Untouched tree 26m away after 45s should not force backtracking (" + uFarUntouched + ")");
+    }
 }

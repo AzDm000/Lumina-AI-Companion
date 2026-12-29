@@ -72,7 +72,8 @@ public final class TacticalBlackboard {
         public long lastShieldEventMs = 0L;
         public long lastSwingEventMs = 0L;
         public long lastEnterLosMs = 0L;
-        public int estimatedBowDrawTicks = 0; // Phase tracker for pre-release dodge/shield flash!
+        public int estimatedBowDrawTicks = 0; // Phase tracker for Bow/Trident pre-release dodge & shield flash!
+        public boolean observedPreloadedCrossbow = false; // True ONLY for charged Crossbow (instant release threat)
         public final ArrayDeque<Long> peekTimestampsMs = new ArrayDeque<>();
         public int samples = 0;
 
@@ -947,12 +948,18 @@ public final class TacticalBlackboard {
                     b.observedShieldDisabledUntilMs = 0L;
                 }
 
-                // Track opponent bow draw phase for timed pre-release dodge/shield flash!
-                if (!faintParticleOnly && main.getItem() instanceof BowItem && le.isUsingItem()) {
+                // Track opponent Bow OR Trident draw phase for timed pre-release dodge/shield flash,
+                // and distinguish preloaded Crossbow so Trident Drowned no longer traps shield in permanent bowPhase==0!
+                ItemStack off = faintParticleOnly ? ItemStack.EMPTY : le.getOffhandItem();
+                boolean drawingChargedRanged = !faintParticleOnly && le.isUsingItem()
+                    && (main.getItem() instanceof BowItem || off.getItem() instanceof BowItem
+                        || main.getItem() instanceof TridentItem || off.getItem() instanceof TridentItem);
+                if (drawingChargedRanged) {
                     b.habits.estimatedBowDrawTicks = Math.min(40, b.habits.estimatedBowDrawTicks + 2);
                 } else {
                     b.habits.estimatedBowDrawTicks = 0;
                 }
+                b.habits.observedPreloadedCrossbow = !faintParticleOnly && isHoldingChargedCrossbow(main, off);
 
                 if (aimingRanged) {
                     if (!b.habits.prevAimingRanged || now - b.habits.lastAimEventMs >= CUE_KEEPALIVE_MS) {
@@ -1198,13 +1205,7 @@ public final class TacticalBlackboard {
         h.samples = Math.min(10000, h.samples + 1);
     }
 
-    private static boolean isAimingRanged(LivingEntity le) {
-        ItemStack main = le.getMainHandItem();
-        ItemStack off = le.getOffhandItem();
-        if (le.isUsingItem() && (main.getItem() instanceof BowItem || off.getItem() instanceof BowItem
-            || main.getItem() instanceof TridentItem || off.getItem() instanceof TridentItem)) {
-            return true;
-        }
+    private static boolean isHoldingChargedCrossbow(ItemStack main, ItemStack off) {
         for (ItemStack st : new ItemStack[]{ main, off }) {
             if (st.getItem() instanceof CrossbowItem) {
                 ChargedProjectiles cp = st.get(DataComponents.CHARGED_PROJECTILES);
@@ -1212,6 +1213,16 @@ public final class TacticalBlackboard {
             }
         }
         return false;
+    }
+
+    private static boolean isAimingRanged(LivingEntity le) {
+        ItemStack main = le.getMainHandItem();
+        ItemStack off = le.getOffhandItem();
+        if (le.isUsingItem() && (main.getItem() instanceof BowItem || off.getItem() instanceof BowItem
+            || main.getItem() instanceof TridentItem || off.getItem() instanceof TridentItem)) {
+            return true;
+        }
+        return isHoldingChargedCrossbow(main, off);
     }
 
     /**

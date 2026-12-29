@@ -1318,58 +1318,164 @@ public final class HomesteadManager {
     }
 
     /**
-     * Checks when Deepseek arrives near her homestead whether someone physically broke her chest or bed!
+     * Unified declarative Homestead Capability Restore urgency in [0, 0.68]:
+     * Replaces scattered ad-hoc boolean checks with a single continuous deficit urgency across
+     * STORAGE, CRAFTING, SMELTING, DOOR, enclosure, expansion, and topology obstructions.
+     */
+    public static double computeHomesteadRestoreUrgency(
+        boolean missingStorage,
+        boolean missingCrafting,
+        boolean missingSmelting,
+        boolean missingDoor,
+        boolean needStorageExp,
+        boolean hasUnplacedStation,
+        int missingEnclosure,
+        boolean hasTopologyObstruction
+    ) {
+        double base = 0.0;
+        if (hasTopologyObstruction) base = Math.max(base, 0.64);
+        if (missingStorage) base = Math.max(base, 0.64);
+        if (missingEnclosure > 0) base = Math.max(base, 0.62);
+        if (needStorageExp) base = Math.max(base, 0.60);
+        if (missingCrafting) base = Math.max(base, 0.58);
+        if (missingDoor || hasUnplacedStation) base = Math.max(base, 0.56);
+        if (missingSmelting) base = Math.max(base, 0.54);
+        if (base <= 0.0) return 0.0;
+        int deficitCount = (missingStorage ? 1 : 0)
+            + (missingCrafting ? 1 : 0)
+            + (missingSmelting ? 1 : 0)
+            + (missingDoor ? 1 : 0);
+        double multiBonus = deficitCount > 1 ? Math.min(0.08, 0.025 * (deficitCount - 1)) : 0.0;
+        return Math.min(0.68, base + multiBonus);
+    }
+
+    /**
+     * Reconciles the station/door ledger when the bot herself intentionally broke a block (e.g. via break_block),
+     * removing any stale StationRecord WITHOUT triggering external-vandalism siteInsecurity spikes!
+     */
+    public synchronized void onSelfBrokeBlock(BlockPos pos) {
+        if (pos == null || !hasHomestead()) return;
+        SiteSnapshot site = DATA.activeSite;
+        site.ensureDefaultsAndMigrate();
+        boolean changed = false;
+        boolean wasStation = false;
+        for (HomesteadLayout.StationRecord sr : site.stations) {
+            if (sr != null && sr.occupies(pos)) {
+                wasStation = true;
+                break;
+            }
+        }
+        if (wasStation) {
+            site.removeStationAt(pos);
+            String pk = HomesteadLayout.posKey(pos);
+            DATA.containerBeliefs.remove(pk);
+            DATA.furnaceBeliefs.remove(pk);
+            changed = true;
+        }
+        if (site.doorPos != null) {
+            BlockPos dp = site.doorPos.toPos();
+            if (dp.equals(pos) || dp.above().equals(pos)) {
+                site.doorPos = null;
+                changed = true;
+            }
+        }
+        if (changed) {
+            AgentTelemetryProbe.record("HOMESTEAD", "SELF_BROKE_STATION", 0L, "pos=" + pos.toShortString());
+            saveAsync();
+        }
+    }
+
+    /**
+     * Zero-X-Ray visual integrity reconciliation across ALL registered Homestead stations (STORAGE, CRAFTING,
+     * SMELTING, SLEEP, CAMPFIRE, UTILITY) and door: removes any ghost StationRecord as soon as its missing
+     * block enters the bot's vision cone with clear LOS, enabling full autonomous self-healing!
      */
     public synchronized void checkVisualBaseIntegrity(AgentPlayer bot) {
         if (!hasHomestead() || isRelocating()) return;
         ServerLevel level = bot.serverLevel();
-        if (!HomeGravityField.primaryHomeDim().equals(level.dimension().location().toString())) return;
-
         SiteSnapshot site = DATA.activeSite;
-        if (site.chestPos != null) {
-            BlockPos cp = site.chestPos.toPos();
-            if (bot.blockPosition().distSqr(cp) <= 10.0 * 10.0
-                && SubjectiveWorldView.classifyVisionCone(bot, Vec3.atCenterOf(cp)) > 0
-                && SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(cp))) {
-                BlockState cur = level.getBlockState(cp);
-                if (!(cur.getBlock() instanceof ChestBlock) && !(cur.getBlock() instanceof BarrelBlock)) {
-                    boolean hadLoot = !DATA.believedChestStock.isEmpty();
-                    String stolenSummary = summarizeStockTopItems(DATA.believedChestStock);
-                    site.chestPos = null;
-                    DATA.believedChestStock.clear();
-                    DATA.storageTrustDeficit = Math.min(1.0, DATA.storageTrustDeficit + 0.78);
-                    DATA.siteInsecurity = Math.min(1.0, DATA.siteInsecurity + 0.52);
-                    String suspectNote = buildWitnessedSuspectClause();
-                    DATA.witnessedVisitorsSinceAudit.clear();
-                    saveAsync();
+        if (!site.dimension.equals(level.dimension().location().toString())) return;
+        site.ensureDefaultsAndMigrate();
 
-                    long now = System.currentTimeMillis();
-                    if (now - lastIntegrityWarnMs > 25_000L) {
-                        lastIntegrityWarnMs = now;
-                        AgentTelemetryProbe.record("HOMESTEAD", "CHEST_DESTROYED", 0L,
-                            "pos=" + cp.toShortString() + " hadLoot=" + hadLoot + " distrust=" + String.format("%.2f", DATA.storageTrustDeficit));
-                        BridgeServer.emitActionEvent(bot, "chest_theft_discovered",
-                            String.format("基地储物箱 (%d,%d,%d) 已被破坏消失，%s（账本记录：%s）；%s",
-                                cp.getX(), cp.getY(), cp.getZ(),
-                                hadLoot ? "原记录物资已不在" : "箱体缺失",
-                                stolenSummary.isBlank() ? "空/杂物" : stolenSummary,
-                                suspectNote));
-                    }
-                    maybeEmitInsecurityAlert(bot);
+        boolean changed = false;
+        boolean insecurityRaised = false;
+        List<HomesteadLayout.StationRecord> snapshot = new ArrayList<>(site.stations);
+
+        for (HomesteadLayout.StationRecord sr : snapshot) {
+            if (sr == null || sr.pos == null) continue;
+            BlockPos sp = sr.pos.toPos();
+            if (bot.blockPosition().distSqr(sp) > 10.0 * 10.0) continue;
+            if (SubjectiveWorldView.classifyVisionCone(bot, Vec3.atCenterOf(sp)) <= 0) continue;
+            if (!SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(sp))) continue;
+
+            HomesteadLayout.StationCapability cap = sr.capabilityEnum();
+            Block curBlock = level.getBlockState(sp).getBlock();
+            if (HomesteadLayout.classifyBlock(curBlock) == cap) continue;
+
+            // Missing or replaced station visually confirmed -> evict ghost record from ledger!
+            site.removeStationAt(sp);
+            String pk = HomesteadLayout.posKey(sp);
+            DATA.containerBeliefs.remove(pk);
+            DATA.furnaceBeliefs.remove(pk);
+            changed = true;
+
+            if (cap == HomesteadLayout.StationCapability.STORAGE) {
+                boolean hadLoot = !DATA.believedChestStock.isEmpty();
+                String stolenSummary = summarizeStockTopItems(DATA.believedChestStock);
+                if (getOwnedStoragePositions().isEmpty()) {
+                    DATA.believedChestStock.clear();
                 }
+                DATA.storageTrustDeficit = Math.min(1.0, DATA.storageTrustDeficit + 0.78);
+                DATA.siteInsecurity = Math.min(1.0, DATA.siteInsecurity + 0.52);
+                insecurityRaised = true;
+                String suspectNote = buildWitnessedSuspectClause();
+                DATA.witnessedVisitorsSinceAudit.clear();
+
+                long now = System.currentTimeMillis();
+                if (now - lastIntegrityWarnMs > 25_000L) {
+                    lastIntegrityWarnMs = now;
+                    AgentTelemetryProbe.record("HOMESTEAD", "CHEST_DESTROYED", 0L,
+                        "pos=" + sp.toShortString() + " hadLoot=" + hadLoot + " distrust=" + String.format("%.2f", DATA.storageTrustDeficit));
+                    BridgeServer.emitActionEvent(bot, "chest_theft_discovered",
+                        String.format("基地储物箱 (%d,%d,%d) 已被破坏消失，%s（账本记录：%s）；%s",
+                            sp.getX(), sp.getY(), sp.getZ(),
+                            hadLoot ? "原记录物资已不在" : "箱体缺失",
+                            stolenSummary.isBlank() ? "空/杂物" : stolenSummary,
+                            suspectNote));
+                }
+            } else {
+                double inc = switch (cap) {
+                    case SLEEP -> 0.25;
+                    case CRAFTING, SMELTING -> 0.20;
+                    default -> 0.12;
+                };
+                DATA.siteInsecurity = Math.min(1.0, DATA.siteInsecurity + inc);
+                insecurityRaised = true;
+                AgentTelemetryProbe.record("HOMESTEAD", "STATION_MISSING_OBSERVED", 0L,
+                    "cap=" + cap.name() + " pos=" + sp.toShortString() + " blockId=" + sr.blockId);
             }
         }
-        if (site.bedHeadPos != null) {
-            BlockPos bp = site.bedHeadPos.toPos();
-            if (bot.blockPosition().distSqr(bp) <= 9.0 * 9.0
-                && SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(bp))
-                && !(level.getBlockState(bp).getBlock() instanceof BedBlock)) {
-                site.bedHeadPos = null;
-                site.bedFootPos = null;
-                DATA.siteInsecurity = Math.min(1.0, DATA.siteInsecurity + 0.25);
-                saveAsync();
-                maybeEmitInsecurityAlert(bot);
+
+        // Also reconcile door ledger visually
+        if (site.doorPos != null) {
+            BlockPos dp = site.doorPos.toPos();
+            if (bot.blockPosition().distSqr(dp) <= 10.0 * 10.0
+                && SubjectiveWorldView.classifyVisionCone(bot, Vec3.atCenterOf(dp)) > 0
+                && SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(dp))
+                && !(level.getBlockState(dp).getBlock() instanceof DoorBlock)) {
+                site.doorPos = null;
+                DATA.siteInsecurity = Math.min(1.0, DATA.siteInsecurity + 0.15);
+                insecurityRaised = true;
+                changed = true;
+                AgentTelemetryProbe.record("HOMESTEAD", "DOOR_MISSING_OBSERVED", 0L, "pos=" + dp.toShortString());
             }
+        }
+
+        if (changed) {
+            saveAsync();
+        }
+        if (insecurityRaised) {
+            maybeEmitInsecurityAlert(bot);
         }
     }
 

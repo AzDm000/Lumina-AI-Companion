@@ -738,9 +738,15 @@ public final class CombatBehavior {
             );
             submitCoupledEscapeLocomotion(arbiter, escapeDir, laggedEye, 70, 68, "disengage", false, false);
         } else {
-            // LOOK channel: track perceptually lagged eye position via 2nd-order GazeController (NEVER raw 0-tick position!)
+            // LOOK channel: track perceptually lagged eye position via 2nd-order GazeController.
+            // While actively raising offhand shield, tighten tracking blend toward live attacker bearing
+            // (still bounded by GazeController's physical spring angular speed — zero snap!) to prevent close-range flank leaks.
+            boolean raisingShieldNow = shieldWanted || (bot.isUsingItem() && bot.getUsedItemHand() == InteractionHand.OFF_HAND);
+            Vec3 shieldTrackEye = raisingShieldNow
+                ? laggedEye.lerp(target.getEyePosition(), 0.65)
+                : laggedEye;
             arbiter.submit(ChannelArbiter.Channel.LOOK, 70, 0, "combat_look",
-                () -> tc.smoothLookAt(bot, laggedEye));
+                () -> tc.smoothLookAt(bot, shieldTrackEye));
         }
 
         // MAINHAND channel: Attack Commitment + Fast-Combo Interruption + Genuine Whiff Possibility!

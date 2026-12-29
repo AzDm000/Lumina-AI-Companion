@@ -307,8 +307,8 @@ public final class AutonomyEngine {
         for (ExecutionSession s : registeredSessions) {
             s.onPause();
         }
-        // Clear transient tree, smelt, cave, commute & micro-opportunity sub-states so resuming re-anchors cleanly
-        resetTreeHarvestSession();
+        // Preserve paused treeSession across priority combat interruptions (resumes if within spatial-temporal domain)!
+        // Clear transient smelt, cave, commute & micro-opportunity sub-states so resuming re-anchors cleanly.
         activeOreOrRockPos = null;
         caveWaypointPos = null;
         caveWaypointTimeout = 0;
@@ -525,6 +525,11 @@ public final class AutonomyEngine {
             return Math.max(0.42, Math.min(0.54, activeProject.utility() + 0.05));
         }
 
+        // Resumable paused tree session or RAII replant finalizer completes promptly after combat!
+        if (treeSession.hasResumableOrFinalizerWork(level, bot, System.currentTimeMillis())) {
+            return 0.46;
+        }
+
         if (--frontierEvalCooldown <= 0) {
             frontierEvalCooldown = 40;
             cachedFrontier = evaluateFrontier(level, bot);
@@ -573,8 +578,8 @@ public final class AutonomyEngine {
             return;
         }
 
-        // 2. Atomic tree-felling lifecycle (delegated to TreeHarvestSession)
-        if (treeSession.isActive()) {
+        // 2. Atomic tree-felling lifecycle & RAII sapling finalizer (resumes cleanly after combat if still nearby!)
+        if (treeSession.hasResumableOrFinalizerWork(level, bot, System.currentTimeMillis())) {
             if (treeSession.tickAndCheckActive(new ExecutionSession.SessionContext(level, bot, moveExec, fallMit, gaze, arbiter))) return;
         }
 
@@ -813,19 +818,22 @@ public final class AutonomyEngine {
             boolean needStorageExp = hm.needsStorageExpansion();
             boolean hasUnplacedStation = hm.hasCarriedUnplacedStation(bot);
             boolean hasTopologyObstruction = hm.hasObservedTopologyCompromise(level, bot);
-            boolean missingCoreStation = !hm.hasStation(HomesteadLayout.StationCapability.STORAGE)
-                || (!hm.hasStation(HomesteadLayout.StationCapability.SMELTING) && TechTreePlanner.countCarried(inv, Items.COBBLESTONE) >= 8)
-                || hasUnplacedStation
-                || needStorageExp
-                || hasTopologyObstruction;
-            if (missingCoreStation || missingEnclosure > 0 || missingDoor) {
-                double uUpgrade = hasTopologyObstruction ? 0.64
-                    : (missingEnclosure > 0 ? 0.62 : (needStorageExp ? 0.60 : 0.56));
+            boolean missingStorage = !hm.hasStation(HomesteadLayout.StationCapability.STORAGE);
+            boolean missingCrafting = !hm.hasStation(HomesteadLayout.StationCapability.CRAFTING);
+            boolean missingSmelting = !hm.hasStation(HomesteadLayout.StationCapability.SMELTING);
+            double uUpgrade = HomesteadManager.computeHomesteadRestoreUrgency(
+                missingStorage, missingCrafting, missingSmelting, missingDoor,
+                needStorageExp, hasUnplacedStation, missingEnclosure, hasTopologyObstruction
+            );
+            if (uUpgrade > 0.0) {
                 String title = hasTopologyObstruction
                     ? "清理庇护所内外的阻挡方块并恢复设施可达性"
                     : (missingEnclosure > 0
                         ? "补充建材并把庇护所/扩建附屋的墙体屋顶与门盖完"
-                        : (needStorageExp ? "扩容仓库木桶/箱子并在空间不足时扩建庇护所" : "回基地添置与完善床/箱子/工作站设施"));
+                        : (needStorageExp ? "扩容仓库木桶/箱子并在空间不足时扩建庇护所"
+                            : (missingCrafting || missingSmelting
+                                ? "补齐并重新摆放基地缺失的工作台/熔炉等核心设施"
+                                : "回基地添置与完善床/箱子/工作站设施")));
                 addCandidate(candidates, now, "upgrade_homestead", ProjectKind.UPGRADE_HOMESTEAD,
                     title, null, 1, uUpgrade, 0.0, 0.3);
             }
@@ -3247,35 +3255,35 @@ public final class AutonomyEngine {
             return;
         }
 
-        // Capacity-driven storage expansion: use ready-made L3 Barrel/Chest FIRST, then craft via allowL3Belief=true!
+        // Unified 3-step Homestead Station Self-Healing Pipeline (missing -> withdraw L3 or craft via TechTreePlanner -> place):
+        // 1) Storage (Barrel / Chest)
         if (hm.needsStorageExpansion()
             && HomesteadManager.findItemInInventory(inv, s -> s.is(Items.BARREL) || s.is(Items.CHEST)) < 0) {
-            TechTreePlanner.PlanStep bStep;
-            if (hm.getBelievedItemCount(Items.BARREL) > 0) {
-                bStep = new TechTreePlanner.PlanStep(
-                    TechTreePlanner.StepKind.WITHDRAW_L3_CHEST, null, null, Items.BARREL, 1, null, 1.2
-                );
-            } else if (hm.getBelievedItemCount(Items.CHEST) > 0) {
-                bStep = new TechTreePlanner.PlanStep(
-                    TechTreePlanner.StepKind.WITHDRAW_L3_CHEST, null, null, Items.CHEST, 1, null, 1.2
-                );
-            } else {
-                bStep = TechTreePlanner.planForItem(level, bot, Items.BARREL, 1, true);
-                if (bStep.kind() == TechTreePlanner.StepKind.UNREACHABLE) {
-                    bStep = TechTreePlanner.planForItem(level, bot, Items.CHEST, 1, true);
-                }
-            }
-            if (bStep.kind() != TechTreePlanner.StepKind.ALREADY_HAVE && bStep.kind() != TechTreePlanner.StepKind.UNREACHABLE) {
-                executePlanStep(level, bot, bStep, moveExec, fallMit, bot.getController().getGaze(), arbiter);
+            if (tryAcquireMissingHomesteadStation(level, bot, hm, Items.BARREL, Items.CHEST, true, moveExec, fallMit, arbiter)) {
                 return;
             }
         }
 
-        // Craft a wooden door if the cabin has no door yet
+        // 2) Crafting Table (2x2 craftable from logs/planks or withdrawn from L3 chest!)
+        boolean missingCrafting = !hm.hasStation(HomesteadLayout.StationCapability.CRAFTING);
+        if (missingCrafting && HomesteadManager.findItemInInventory(inv, s -> s.is(Items.CRAFTING_TABLE)) < 0) {
+            if (tryAcquireMissingHomesteadStation(level, bot, hm, Items.CRAFTING_TABLE, null, true, moveExec, fallMit, arbiter)) {
+                return;
+            }
+        }
+
+        // 3) Furnace / Smelting station
+        boolean missingSmelting = !hm.hasStation(HomesteadLayout.StationCapability.SMELTING);
+        if (missingSmelting && HomesteadManager.findItemInInventory(inv,
+            s -> s.is(Items.FURNACE) || s.is(Items.BLAST_FURNACE) || s.is(Items.SMOKER)) < 0) {
+            if (tryAcquireMissingHomesteadStation(level, bot, hm, Items.FURNACE, null, true, moveExec, fallMit, arbiter)) {
+                return;
+            }
+        }
+
+        // 4) Wooden Door
         if (needDoor) {
-            TechTreePlanner.PlanStep doorStep = TechTreePlanner.planForItem(level, bot, Items.OAK_DOOR, 1, false);
-            if (doorStep.kind() != TechTreePlanner.StepKind.ALREADY_HAVE && doorStep.kind() != TechTreePlanner.StepKind.UNREACHABLE) {
-                executePlanStep(level, bot, doorStep, moveExec, fallMit, bot.getController().getGaze(), arbiter);
+            if (tryAcquireMissingHomesteadStation(level, bot, hm, Items.OAK_DOOR, null, false, moveExec, fallMit, arbiter)) {
                 return;
             }
         }
@@ -3292,12 +3300,44 @@ public final class AutonomyEngine {
         if (hm.countMissingEnclosureBlocks(level) > 0) {
             return;
         }
-        // Only declare PROJECT_DONE when storage expansion & partition cleanup ACTUALLY succeeded!
-        if (hm.needsStorageExpansion() || (active != null && !active.pendingPartitionClear.isEmpty())) {
+        // Only declare PROJECT_DONE when all required core stations & partition cleanup ACTUALLY landed!
+        boolean stillMissingCore = hm.needsStorageExpansion()
+            || !hm.hasStation(HomesteadLayout.StationCapability.CRAFTING)
+            || !hm.hasStation(HomesteadLayout.StationCapability.SMELTING)
+            || (active != null && !active.pendingPartitionClear.isEmpty());
+        if (stillMissingCore) {
             abortCurrentProject(bot, "homestead_upgrade_blocked", true);
             return;
         }
         completeCurrentProject(bot, 0.45);
+    }
+
+    /** Generic 3-step station acquisition helper: L3 chest belief withdraw -> TechTreePlanner craft/gather -> ready to place. */
+    private boolean tryAcquireMissingHomesteadStation(
+        ServerLevel level, AgentPlayer bot, HomesteadManager hm,
+        Item primaryItem, @Nullable Item fallbackItem, boolean allowL3Belief,
+        MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
+    ) {
+        TechTreePlanner.PlanStep step;
+        if (allowL3Belief && hm.getBelievedItemCount(primaryItem) > 0) {
+            step = new TechTreePlanner.PlanStep(
+                TechTreePlanner.StepKind.WITHDRAW_L3_CHEST, null, null, primaryItem, 1, null, 1.2
+            );
+        } else if (allowL3Belief && fallbackItem != null && hm.getBelievedItemCount(fallbackItem) > 0) {
+            step = new TechTreePlanner.PlanStep(
+                TechTreePlanner.StepKind.WITHDRAW_L3_CHEST, null, null, fallbackItem, 1, null, 1.2
+            );
+        } else {
+            step = TechTreePlanner.planForItem(level, bot, primaryItem, 1, allowL3Belief);
+            if (step.kind() == TechTreePlanner.StepKind.UNREACHABLE && fallbackItem != null) {
+                step = TechTreePlanner.planForItem(level, bot, fallbackItem, 1, allowL3Belief);
+            }
+        }
+        if (step.kind() != TechTreePlanner.StepKind.ALREADY_HAVE && step.kind() != TechTreePlanner.StepKind.UNREACHABLE) {
+            executePlanStep(level, bot, step, moveExec, fallMit, bot.getController().getGaze(), arbiter);
+            return true;
+        }
+        return false;
     }
 
     private void tickStoreSurplusL3(
@@ -3395,7 +3435,13 @@ public final class AutonomyEngine {
 
     /** Single invariant sub-state reset invoked on EVERY project start, completion, and abort (eliminates zombie locks!). */
     private void resetProjectSubStates() {
-        resetTreeHarvestSession();
+        // RAII tree-felling finalizer: if a trunk was already chopped, run leaf-clear + sapling replant teardown
+        // instead of abandoning a half-cleared tree without replanting!
+        if (treeSession.needsFinalizerTeardown()) {
+            treeSession.enterFinalizerTeardown();
+        } else {
+            resetTreeHarvestSession();
+        }
         wildernessRoamPos = null;
         wildernessRoamHops = 0;
         activeOreOrRockPos = null;
@@ -3416,6 +3462,7 @@ public final class AutonomyEngine {
         withdrawNavBestDist = Double.MAX_VALUE;
         gravelReminePos = null;
         for (ExecutionSession s : registeredSessions) {
+            if (s == treeSession && treeSession.needsFinalizerTeardown()) continue;
             s.onCancel(null);
         }
     }
