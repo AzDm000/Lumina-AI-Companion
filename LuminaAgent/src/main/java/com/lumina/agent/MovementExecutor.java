@@ -168,6 +168,11 @@ public final class MovementExecutor {
         failedWaypoints.put(pos.immutable(), untilGameTick);
     }
 
+    public boolean isWaypointBlacklisted(BlockPos pos, long nowGameTick) {
+        Long until = failedWaypoints.get(pos);
+        return until != null && until > nowGameTick;
+    }
+
     public Vec3 sampleLookaheadDir(AgentPlayer bot, BlockPos goal, boolean allowMutation, double returnProb) {
         ServerLevel level = bot.serverLevel();
         pruneFailedWaypoints(level.getGameTime());

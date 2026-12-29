@@ -586,6 +586,26 @@ public final class AutonomyEngine {
             }
         }
 
+        // 1b. Surface-Project Cave Exit Escalation:
+        // If Deepseek is underground (e.g. bottom of a mine shaft facing the opposite direction from home) and starts
+        // a surface/homestead project whose target is >= 5 blocks higher and > 12 blocks away, exit the cave FIRST via
+        // Unified Subterranean Escape instead of ping-ponging at the local Euclidean dead-end closest to home!
+        if (!escapeToSurfaceActive && !isEscapeExhaustedNow() && activeProject != null
+            && activeProject.kind() != ProjectKind.CAVE_EXPEDITION
+            && activeProject.kind() != ProjectKind.REPAIR_2X2) {
+            BlockPos surfaceAnchor = hm.hasHomestead() ? hm.getHomesteadAnchor() : null;
+            if (surfaceAnchor != null) {
+                BlockPos bp = bot.blockPosition();
+                double hDist = Math.hypot(surfaceAnchor.getX() - bp.getX(), surfaceAnchor.getZ() - bp.getZ());
+                if (shouldExitSubterraneanBeforeSurfaceGoal(
+                    bot.getController().getWorldView().isSubterranean(level, bp),
+                    bp.getY(), surfaceAnchor.getY(), hDist, activeProject.kind()
+                )) {
+                    beginUnifiedEscapeToSurface(bot, "surface_project_exit_cave");
+                }
+            }
+        }
+
         // 1b. Unified Topology + Frontier + 3D Pathfinder Subterranean Escape
         if (escapeToSurfaceActive || isEscapeExhaustedNow()) {
             if (tickUnifiedSubterraneanEscape(level, bot, moveExec, fallMit, gaze, arbiter)) {
@@ -2084,7 +2104,27 @@ public final class AutonomyEngine {
                 escapeWaypointPos = skyRoute.get(0);
                 escapeWaypointTicks = 180;
             }
-            // Tier B: Explore upward local/global Optical Frontiers
+            // Tier B: Explore upward local/global Optical Frontiers (preferring strictly higher cells first)
+            if (escapeWaypointPos == null && escapeTierCAttempts == 0) {
+                List<BlockPos> localFrontiers = wv.getVoxelGrid().extractStandableOpticalFrontiers(feet, 12, 3, true);
+                for (BlockPos lf : localFrontiers) {
+                    if (lf.getY() > feet.getY() && !moveExec.isWaypointBlacklisted(lf, level.getGameTime())) {
+                        escapeWaypointPos = lf;
+                        escapeWaypointTicks = 150;
+                        break;
+                    }
+                }
+            }
+            // Tier B.5: Climb highest already-observed dry standable cell (handles illuminated staircases where unk == 0!)
+            if (escapeWaypointPos == null && escapeTierCAttempts == 0) {
+                BlockPos climbCell = wv.getVoxelGrid().findHighestObservedClimbCell(
+                    level, feet, 12, p -> moveExec.isWaypointBlacklisted(p, level.getGameTime())
+                );
+                if (climbCell != null) {
+                    escapeWaypointPos = climbCell;
+                    escapeWaypointTicks = 160;
+                }
+            }
             if (escapeWaypointPos == null && escapeTierCAttempts == 0) {
                 List<BlockPos> localFrontiers = wv.getVoxelGrid().extractStandableOpticalFrontiers(feet, 12, 3, true);
                 if (!localFrontiers.isEmpty() && localFrontiers.get(0).getY() >= feet.getY()) {
@@ -3298,12 +3338,35 @@ public final class AutonomyEngine {
         );
     }
 
+    /**
+     * True when Deepseek is subterranean and navigating to a distant higher surface goal on a non-cave project:
+     * exiting the cave via topology/upward frontiers FIRST prevents Euclidean local-minimum ping-pong in mine shafts!
+     */
+    static boolean shouldExitSubterraneanBeforeSurfaceGoal(
+        boolean isSubterranean, int botY, int goalY, double horizDist, @Nullable ProjectKind projectKind
+    ) {
+        if (!isSubterranean) return false;
+        if (projectKind == ProjectKind.CAVE_EXPEDITION || projectKind == ProjectKind.REPAIR_2X2) return false;
+        return goalY >= botY + 5 && horizDist > 12.0;
+    }
+
     private void navigateTowardGoalWithProgress(
         AgentPlayer bot, MovementExecutor moveExec, NavigationGoal navGoal,
         boolean sprint, boolean allowPlace, boolean allowMine,
         double returnProb, boolean allowParkour, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
         BlockPos anchor = navGoal.anchorPos();
+        BlockPos bp = bot.blockPosition();
+        double horizDist = Math.hypot(anchor.getX() - bp.getX(), anchor.getZ() - bp.getZ());
+        if (!escapeToSurfaceActive && !isEscapeExhaustedNow()
+            && shouldExitSubterraneanBeforeSurfaceGoal(
+                bot.getController().getWorldView().isSubterranean(bot.serverLevel(), bp),
+                bp.getY(), anchor.getY(), horizDist,
+                activeProject != null ? activeProject.kind() : null
+            )) {
+            beginUnifiedEscapeToSurface(bot, "surface_project_exit_cave");
+            return;
+        }
         double preDist = bot.position().distanceTo(Vec3.atBottomCenterOf(anchor));
         if (withdrawNavTarget == null || !withdrawNavTarget.equals(anchor)) {
             withdrawNavTarget = anchor.immutable();

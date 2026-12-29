@@ -558,6 +558,46 @@ public final class LocalVoxelGrid {
     }
 
     /**
+     * Zero-X-Ray upward staircase/exit helper: finds the highest ALREADY-OBSERVED dry standable cell in the
+     * local voxel grid strictly above {@code origin.getY()}, strongly preferring cells that can directly see sky.
+     * Bridges the gap when a staircase has already been illuminated (unk == 0) so optical frontiers no longer fire.
+     */
+    @Nullable
+    public BlockPos findHighestObservedClimbCell(
+        net.minecraft.server.level.ServerLevel level, BlockPos origin, int radius, java.util.function.Predicate<BlockPos> excluded
+    ) {
+        if (!initialized) return null;
+        int rH = Math.max(2, Math.min(radius, HALF_X - 1));
+        int rY = Math.max(2, Math.min(radius, HALF_Y - 1));
+        int minX = centerX - rH, maxX = centerX + rH;
+        int minY = Math.max(centerY - rY + 1, origin.getY() + 1);
+        int maxY = centerY + rY;
+        int minZ = centerZ - rH, maxZ = centerZ + rH;
+
+        BlockPos best = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (int wy = minY; wy <= maxY; wy++) {
+            for (int wx = minX; wx <= maxX; wx++) {
+                for (int wz = minZ; wz <= maxZ; wz++) {
+                    if (getState(wx, wy, wz) != STATE_AIR) continue;
+                    if (getState(wx, wy - 1, wz) != STATE_OCCUPIED) continue;
+                    BlockPos p = new BlockPos(wx, wy, wz);
+                    if (excluded != null && excluded.test(p)) continue;
+                    double dist = Math.sqrt(origin.distSqr(p));
+                    if (dist < 1.2) continue;
+                    boolean sky = level != null && level.canSeeSky(p);
+                    double score = (sky ? 30.0 : 0.0) + (wy - origin.getY()) * 3.0 - dist * 0.45;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = p;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    /**
      * Extracts top-K aquatic 3D Optical Frontier positions ({@link #STATE_WATER} / {@link #STATE_BUBBLE_AIR}
      * cells bordering {@link #STATE_UNKNOWN}) for oxygen-gated underwater exploration.
      */

@@ -125,6 +125,17 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(AgentController.canBreakCeilingForPillar(
             Blocks.DIRT.defaultBlockState(), new MovementPhysics.MiningOption(0, 15, true)),
             "tickPillarUp should allow breaking soft dirt ceiling even without a pickaxe");
+
+        // Subterranean bot running a surface project (e.g. upgrade_homestead 31m away, +14 blocks higher) MUST exit cave first!
+        assertTrue(AutonomyEngine.shouldExitSubterraneanBeforeSurfaceGoal(
+            true, 50, 64, 31.0, AutonomyEngine.ProjectKind.UPGRADE_HOMESTEAD),
+            "Underground bot heading to surface homestead must trigger cave exit first to avoid Euclidean shaft ping-pong");
+        assertFalse(AutonomyEngine.shouldExitSubterraneanBeforeSurfaceGoal(
+            true, 50, 64, 31.0, AutonomyEngine.ProjectKind.CAVE_EXPEDITION),
+            "Active cave expedition must not prematurely trigger surface-project cave exit");
+        assertFalse(AutonomyEngine.shouldExitSubterraneanBeforeSurfaceGoal(
+            true, 64, 64, 5.0, AutonomyEngine.ProjectKind.UPGRADE_HOMESTEAD),
+            "Bot indoors at homestead level must not trigger cave exit");
     }
 
     @Test
