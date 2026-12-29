@@ -440,17 +440,14 @@ public final class FoodProvisioner {
             }
         }
 
-        // 3. Top up fuel thermodynamically using unified TechTreePlanner physics (eliminates fuel predicate drift!)
+        // 3. Top up fuel thermodynamically via unified TechTreePlanner helper (auto-converts logs -> 4x planks!)
         boolean isLit = level.getBlockState(pos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
         ItemStack curInput = fbe.getItem(0);
         if (!curInput.isEmpty()) {
-            java.util.List<ItemStack> invView = new java.util.ArrayList<>(36);
-            for (int i = 0; i < 36; i++) invView.add(inv.getItem(i));
             ItemStack[] slot1Ref = {fbe.getItem(1)};
             int estLitRem = isLit ? 200 : 0;
-            TechTreePlanner.FurnaceFuelAssessment fuelRes = TechTreePlanner.topUpFurnaceFuelThermodynamic(
-                curInput.getCount(), slot1Ref, estLitRem, invView,
-                st -> TechTreePlanner.burnDurationTicks(level, st)
+            TechTreePlanner.FurnaceFuelAssessment fuelRes = TechTreePlanner.prepareAndLoadFurnaceFuel(
+                level, bot, curInput.getCount(), slot1Ref, estLitRem
             );
             if (fuelRes.totalInsertedCount() > 0) {
                 fbe.setItem(1, slot1Ref[0]);

@@ -302,7 +302,7 @@ public final class MovementExecutor {
                     macroBestDistToDest = curDestDist;
                 } else if (bot.position().distanceToSqr(Vec3.atBottomCenterOf(macroDetourGoal)) <= 4.0) {
                     // Reached intermediate portal while still subterranean -> chain smoothly to the next exit portal!
-                    BlockPos nextPortal = selectSubterraneanPortalWaypoint(level, bot);
+                    BlockPos nextPortal = selectSubterraneanPortalWaypoint(level, bot, allowMine);
                     if (nextPortal != null && !nextPortal.equals(macroDetourGoal)) {
                         macroDetourGoal = nextPortal;
                         macroDetourTicks = 160;
@@ -326,7 +326,7 @@ public final class MovementExecutor {
             }
         } else if (curDestDist > 16.0 && activeMiningPos == null && ++macroStagnantTicks >= 140) {
             BlockPos detour = wv.isSubterranean(level, bot.blockPosition())
-                ? selectSubterraneanPortalWaypoint(level, bot)
+                ? selectSubterraneanPortalWaypoint(level, bot, allowMine)
                 : pickMacroDetourWaypoint(level, bot, dest, macroDetourSign);
             macroDetourSign = -macroDetourSign;
             macroStagnantTicks = 0;
@@ -384,12 +384,13 @@ public final class MovementExecutor {
                         ? curDestDist
                         : Vec3.atBottomCenterOf(nextPath.get(nextPath.size() - 1).pos()).distanceTo(Vec3.atBottomCenterOf(dest));
                     if (isLocalMinimumPartial(reachedGoal, curDestDist, pathEndDist)) {
-                        BlockPos portal = wv.isSubterranean(level, bot.blockPosition())
-                            ? selectSubterraneanPortalWaypoint(level, bot)
+                        boolean sub = wv.isSubterranean(level, bot.blockPosition());
+                        BlockPos portal = sub
+                            ? selectSubterraneanPortalWaypoint(level, bot, allowMine)
                             : (curDestDist > 10.0 ? pickMacroDetourWaypoint(level, bot, dest, macroDetourSign) : null);
                         if (portal != null) {
                             macroDetourGoal = portal;
-                            macroDetourIsPortal = wv.isSubterranean(level, bot.blockPosition());
+                            macroDetourIsPortal = sub;
                             macroDetourTicks = 160;
                             macroDetourSign = -macroDetourSign;
                             path = Collections.emptyList();
@@ -1097,7 +1098,7 @@ public final class MovementExecutor {
      * 4) LocalVoxelGrid any unexplored horizontal cave frontier (handles same-Y horizontal dead-end caves!).
      */
     @Nullable
-    private BlockPos selectSubterraneanPortalWaypoint(ServerLevel level, AgentPlayer bot) {
+    private BlockPos selectSubterraneanPortalWaypoint(ServerLevel level, AgentPlayer bot, boolean allowExcavateFallback) {
         SubjectiveWorldView wv = bot.getController().getWorldView();
         BlockPos origin = bot.blockPosition();
         long nowMs = System.currentTimeMillis();
@@ -1134,6 +1135,18 @@ public final class MovementExecutor {
         for (BlockPos tf : topoFrontiers) {
             if (!isWaypointBlacklisted(tf, nowTick) && tf.distSqr(origin) >= 2.25) {
                 return tf.immutable();
+            }
+        }
+
+        // Physical sealed-pit fallback: if truly NO open exit/staircase exists anywhere AND mining is permitted
+        // in low-anthropic wilderness, emit a local skyward subgoal (origin.above(6)) so Pathfinder Tier-1
+        // MINE_STAIR_UP / MINE_CEILING_PILLAR can dig out (automatically gated by real tool mineTicks!).
+        if (allowExcavateFallback
+            && CompatBridge.canEditClaim(bot, origin)
+            && wv.sampleAnthropicPotential(level, origin) < 0.42) {
+            BlockPos skyward = origin.above(6);
+            if (!isWaypointBlacklisted(skyward, nowTick)) {
+                return skyward.immutable();
             }
         }
         return null;

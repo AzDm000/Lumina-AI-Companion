@@ -1183,6 +1183,55 @@ public final class TechTreePlanner {
     }
 
     /**
+     * Unified Furnace Fuel Preparation & Thermodynamic Loader (shared by both AutonomyEngine and FoodProvisioner!):
+     * 1. Whenever slot 1 is empty or holds planks and non-log fuels cannot cover the cook deficit, converts
+     *    burnable logs into 4x planks in the 2x2 inventory grid (300t -> 1200t per log = 4x fuel efficiency!);
+     * 2. Refuses to feed raw logs directly into slot 1 unless inventory is completely full and conversion failed,
+     *    preventing raw log waste on both ore smelting AND food cooking.
+     */
+    public static FurnaceFuelAssessment prepareAndLoadFurnaceFuel(
+        ServerLevel level,
+        AgentPlayer bot,
+        int inputCount,
+        ItemStack[] slot1Ref,
+        int estimatedLitRemainingTicks
+    ) {
+        Inventory inv = bot.getInventory();
+        ItemStack slot1Cur = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
+        int reqTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
+        int curSlot1Burn = slot1Cur.isEmpty() ? 0 : slot1Cur.getCount() * burnDurationTicks(level, slot1Cur);
+        int preDeficit = Math.max(0, reqTicks - (Math.max(0, estimatedLitRemainingTicks) + curSlot1Burn));
+
+        boolean allowRawLogsFallback = false;
+        if (preDeficit > 0 && (slot1Cur.isEmpty() || isBurnablePlanksItem(slot1Cur))) {
+            int nonLogFuelTicks = 0;
+            int logCount = 0;
+            for (int i = 0; i < 36; i++) {
+                ItemStack s = inv.getItem(i);
+                if (isBurnableLogItem(s)) {
+                    logCount += s.getCount();
+                } else if (isUsableFurnaceFuel(s)) {
+                    nonLogFuelTicks += s.getCount() * burnDurationTicks(level, s);
+                }
+            }
+            if (nonLogFuelTicks < preDeficit && logCount > 0) {
+                boolean converted = tryConvertLogsToPlanksForFuel(level, bot, preDeficit - nonLogFuelTicks);
+                if (!converted) {
+                    // Only fall back to raw logs if backpack was literally 100% full and could not craft planks
+                    allowRawLogsFallback = true;
+                }
+            }
+        }
+
+        List<ItemStack> invView = new ArrayList<>(36);
+        for (int i = 0; i < 36; i++) invView.add(inv.getItem(i));
+        return topUpFurnaceFuelThermodynamic(
+            inputCount, slot1Ref, estimatedLitRemainingTicks, invView,
+            st -> burnDurationTicks(level, st), allowRawLogsFallback
+        );
+    }
+
+    /**
      * Exact Thermodynamic Furnace Fuel Loader:
      * 1. Tops up slot 1 (even while lit or partially filled!) to cover {@code inputCount * 200} burn ticks in one go
      *    without over-loading excess fuel;
@@ -1196,6 +1245,17 @@ public final class TechTreePlanner {
         List<ItemStack> invSlots,
         ToIntFunction<ItemStack> burnDurationFn
     ) {
+        return topUpFurnaceFuelThermodynamic(inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, true);
+    }
+
+    public static FurnaceFuelAssessment topUpFurnaceFuelThermodynamic(
+        int inputCount,
+        ItemStack[] slot1Ref,
+        int estimatedLitRemainingTicks,
+        List<ItemStack> invSlots,
+        ToIntFunction<ItemStack> burnDurationFn,
+        boolean allowRawLogs
+    ) {
         int requiredBurnTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
         ItemStack slot1 = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
         int slot1UnitBurn = (!slot1.isEmpty() && isUsableFurnaceFuel(slot1))
@@ -1207,6 +1267,10 @@ public final class TechTreePlanner {
         while (loadedTicks < requiredBurnTicks) {
             int deficit = requiredBurnTicks - loadedTicks;
             if (!slot1.isEmpty()) {
+                if (!allowRawLogs && isBurnableLogItem(slot1)) {
+                    // Never stack more raw logs on top of a leftover raw log; let it finish burning then load 4x planks!
+                    break;
+                }
                 int cap = slot1.getMaxStackSize() - slot1.getCount();
                 if (cap <= 0 || slot1UnitBurn <= 0) break;
                 int matchIdx = -1;
@@ -1234,6 +1298,7 @@ public final class TechTreePlanner {
                 for (int i = 0; i < invSlots.size(); i++) {
                     ItemStack st = invSlots.get(i);
                     if (!isUsableFurnaceFuel(st)) continue;
+                    if (!allowRawLogs && isBurnableLogItem(st)) continue;
                     int burn = burnDurationFn.applyAsInt(st);
                     if (burn <= 0) continue;
                     int tier = fuelPriorityTier(st);

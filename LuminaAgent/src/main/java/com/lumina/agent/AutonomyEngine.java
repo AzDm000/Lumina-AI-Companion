@@ -1369,32 +1369,10 @@ public final class AutonomyEngine {
                             estLitRemaining = 100;
                         }
 
-                        // Before loading fuel: if slot 1 is empty or holds planks and we only have raw logs for the deficit,
-                        // craft logs -> planks in 2x2 first (4x burn value: 300t -> 1200t per log!).
-                        int reqTicks = curInput.getCount() * TechTreePlanner.FURNACE_COOK_TICKS_PER_ITEM;
-                        int curSlot1Burn = slot1Cur.isEmpty()
-                            ? 0
-                            : slot1Cur.getCount() * TechTreePlanner.burnDurationTicks(level, slot1Cur);
-                        int preDeficit = Math.max(0, reqTicks - (estLitRemaining + curSlot1Burn));
-                        if (preDeficit > 0 && (slot1Cur.isEmpty() || TechTreePlanner.isBurnablePlanksItem(slot1Cur))) {
-                            int nonLogFuelTicks = 0;
-                            for (int i = 0; i < 36; i++) {
-                                ItemStack s = inv.getItem(i);
-                                if (TechTreePlanner.isUsableFurnaceFuel(s) && !TechTreePlanner.isBurnableLogItem(s)) {
-                                    nonLogFuelTicks += s.getCount() * TechTreePlanner.burnDurationTicks(level, s);
-                                }
-                            }
-                            if (nonLogFuelTicks < preDeficit) {
-                                TechTreePlanner.tryConvertLogsToPlanksForFuel(level, bot, preDeficit - nonLogFuelTicks);
-                            }
-                        }
-
-                        List<ItemStack> invView = new ArrayList<>(36);
-                        for (int i = 0; i < 36; i++) invView.add(inv.getItem(i));
+                        // Unified 4x log->plank conversion + thermodynamic fuel loading (shared with FoodProvisioner!)
                         ItemStack[] slot1Ref = {fbe.getItem(1)};
-                        TechTreePlanner.FurnaceFuelAssessment assessment = TechTreePlanner.topUpFurnaceFuelThermodynamic(
-                            curInput.getCount(), slot1Ref, estLitRemaining, invView,
-                            st -> TechTreePlanner.burnDurationTicks(level, st)
+                        TechTreePlanner.FurnaceFuelAssessment assessment = TechTreePlanner.prepareAndLoadFurnaceFuel(
+                            level, bot, curInput.getCount(), slot1Ref, estLitRemaining
                         );
                         if (assessment.totalInsertedCount() > 0) {
                             fbe.setItem(1, slot1Ref[0]);

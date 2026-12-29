@@ -141,6 +141,16 @@ class RefactorConvergenceInvariantsTest {
         String roofDeficit = HomesteadManager.formatEnclosureStatus(0, 1, 3);
         assertTrue(roofDeficit.startsWith("未封顶") && roofDeficit.contains("屋顶缺3块"),
             "Actual roof deficit must report 未封顶 + 屋顶缺3块 (got: " + roofDeficit + ")");
+
+        // Furnace fuel efficiency invariant: when allowRawLogs=false, raw logs must NEVER be inserted into slot 1!
+        var logOnlyInv = new java.util.ArrayList<>(List.of(new net.minecraft.world.item.ItemStack(Items.OAK_LOG, 8)));
+        net.minecraft.world.item.ItemStack[] emptySlot1 = { net.minecraft.world.item.ItemStack.EMPTY };
+        var noRawRes = TechTreePlanner.topUpFurnaceFuelThermodynamic(
+            4, emptySlot1, 0, logOnlyInv, st -> 300, false
+        );
+        assertEquals(0, noRawRes.totalInsertedCount(),
+            "Raw logs must not be fed directly into furnace when allowRawLogs=false (must split into 4x planks first)");
+        assertTrue(emptySlot1[0].isEmpty());
     }
 
     @Test

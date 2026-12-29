@@ -2398,10 +2398,10 @@ public final class HomesteadManager {
         HomesteadLayout.LocalBounds bounds = HomesteadLayout.computeUnionBounds(site.rooms);
         int hw = site.hw(), fd = site.fd(), bd = site.bd();
 
-        // Walk near construction site first
+        // Walk near construction site first (allow sprint + terrain traversal when commuting from >6.5m away!)
         if (bot.position().distanceTo(Vec3.atBottomCenterOf(localToWorld(center, out, 0, 0, core.vMin - 1))) > 6.5
             && bot.position().distanceTo(Vec3.atBottomCenterOf(center)) > 6.5) {
-            moveExec.tickNavigate(bot, localToWorld(center, out, 0, 0, core.vMin - 1), 2.2, false, false, false, 0.90, true, fallMit, arbiter);
+            moveExec.tickNavigate(bot, localToWorld(center, out, 0, 0, core.vMin - 1), 2.2, true, true, true, 0.90, true, fallMit, arbiter);
             return true;
         }
         if (actionCooldownTicks > 0) {
