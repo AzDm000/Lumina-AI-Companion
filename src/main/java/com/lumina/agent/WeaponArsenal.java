@@ -80,11 +80,16 @@ public final class WeaponArsenal {
         int piercing,
         int loyalty,
         int channeling,
+        int riptide,
         int density,
         int breach
     ) {
         public boolean canThrowTrident() {
-            return kind == WeaponKind.TRIDENT && loyalty >= 1;
+            return kind == WeaponKind.TRIDENT && loyalty >= 1 && riptide == 0;
+        }
+
+        public boolean canRiptideDash(boolean inWaterOrRain) {
+            return kind == WeaponKind.TRIDENT && riptide >= 1 && inWaterOrRain;
         }
 
         public double durabilityMultiplier() {
@@ -644,7 +649,7 @@ public final class WeaponArsenal {
 
         int sharpness = 0, smite = 0, bane = 0, impaling = 0, fireAspect = 0, sweeping = 0, knockback = 0;
         int power = 0, flame = 0, infinity = 0, punch = 0;
-        int quickCharge = 0, multishot = 0, piercing = 0, loyalty = 0, channeling = 0, density = 0, breach = 0;
+        int quickCharge = 0, multishot = 0, piercing = 0, loyalty = 0, channeling = 0, riptide = 0, density = 0, breach = 0;
 
         TreeMap<String, Integer> combatEnchants = new TreeMap<>();
         ItemEnchantments ench = stack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
@@ -668,6 +673,7 @@ public final class WeaponArsenal {
                 case "piercing" -> { piercing = lvl; combatEnchants.put(path, lvl); }
                 case "loyalty" -> { loyalty = lvl; combatEnchants.put(path, lvl); }
                 case "channeling" -> { channeling = lvl; combatEnchants.put(path, lvl); }
+                case "riptide" -> { riptide = lvl; combatEnchants.put(path, lvl); }
                 case "density" -> { density = lvl; combatEnchants.put(path, lvl); }
                 case "breach" -> { breach = lvl; combatEnchants.put(path, lvl); }
                 default -> {}
@@ -693,7 +699,7 @@ public final class WeaponArsenal {
             remDur, unbreakable, charged,
             sharpness, smite, bane, impaling, fireAspect, sweeping, knockback,
             power, flame, infinity, punch,
-            quickCharge, multishot, piercing, loyalty, channeling, density, breach
+            quickCharge, multishot, piercing, loyalty, channeling, riptide, density, breach
         );
     }
 
@@ -719,18 +725,5 @@ public final class WeaponArsenal {
             }
         }
         return h;
-    }
-
-    private int ensureInHotbar(Inventory inv, int slot, int preferredHotbar) {
-        if (slot >= 0 && slot < 9) return slot;
-        int target = preferredHotbar;
-        if (inv.getItem(target).is(Items.WATER_BUCKET)) {
-            target = (preferredHotbar == 0) ? 1 : 0;
-        }
-        ItemStack tmp = inv.getItem(target).copy();
-        inv.setItem(target, inv.getItem(slot).copy());
-        inv.setItem(slot, tmp);
-        cachedFingerprint = Long.MIN_VALUE;
-        return target;
     }
 }

@@ -83,6 +83,26 @@ public final class TacticalCombatSystem {
     private int weakestSector = 0;
     private int pvpPressureTicks = 0;
     private int feintSneakTicks = 0;
+    private boolean emergencyDisengageLatched = false;
+    private int pvpStalemateTicks = 0;
+    @Nullable private UUID lastStalemateTargetUuid = null;
+
+    static final double HP_DISENGAGE_ENTER = 5.5;
+    static final double HP_DISENGAGE_RELEASE = 8.0;
+
+    /** Pure Schmitt-trigger dual-threshold hysteresis: enters at <=5.5 HP, releases only once >=8.0 HP. */
+    static boolean updateEmergencyDisengageLatch(boolean currentlyLatched, double selfHp) {
+        if (currentlyLatched) {
+            return selfHp < HP_DISENGAGE_RELEASE;
+        }
+        return selfHp <= HP_DISENGAGE_ENTER;
+    }
+
+    /** Computes local PvP stalemate fatigue in [0, 1] after >=240 ticks (12s) without meaningful hit exchange. */
+    static double computePvpStalemateFatigue(int stalemateTicks) {
+        if (stalemateTicks <= 240) return 0.0;
+        return UtilityCurves.clamp01((stalemateTicks - 240) / 360.0);
+    }
 
     public double getEncirclementIndex() {
         return encirclementIndex;
@@ -101,14 +121,18 @@ public final class TacticalCombatSystem {
     }
 
     public void notifyLandedHit() {
-        // Landing hits builds rhythm & confidence!
+        // Landing hits builds rhythm & confidence and resets local PvP stalemate fatigue!
         composure = Math.min(0.95, composure + 0.05);
+        pvpStalemateTicks = 0;
     }
 
     public void tickComposure(AgentPlayer bot) {
         float curHp = bot.getHealth();
         float deltaDmg = lastBotHp - curHp;
         lastBotHp = curHp;
+        if (deltaDmg >= 1.5f) {
+            pvpStalemateTicks = 0;
+        }
         if (deltaDmg >= 3.5f) {
             // Startled by heavy burst hit -> temporary adrenaline tremor & sharper saccade overshoot
             composure = Math.max(0.25, composure - deltaDmg * 0.045);
@@ -478,12 +502,32 @@ public final class TacticalCombatSystem {
         @Nullable TacticalBlackboard tbb,
         @Nullable AgentBlackboard bb
     ) {
+        double selfHp = bot.getHealth();
+        emergencyDisengageLatched = updateEmergencyDisengageLatch(emergencyDisengageLatched, selfHp);
+
+        if (target instanceof net.minecraft.server.level.ServerPlayer) {
+            if (lastStalemateTargetUuid == null || !lastStalemateTargetUuid.equals(target.getUUID())) {
+                lastStalemateTargetUuid = target.getUUID();
+                pvpStalemateTicks = 0;
+            } else {
+                pvpStalemateTicks = Math.min(1200, pvpStalemateTicks + 1);
+            }
+        } else {
+            pvpStalemateTicks = 0;
+            lastStalemateTargetUuid = null;
+        }
+
+        if (emergencyDisengageLatched) {
+            currentStance = CombatStance.DISENGAGE_COVER;
+            stanceLockTicks = Math.max(stanceLockTicks, 8);
+            return currentStance;
+        }
+
         if (stanceLockTicks > 0) {
             stanceLockTicks--;
             return currentStance;
         }
 
-        double selfHp = bot.getHealth();
         double selfHpRatio = UtilityCurves.clamp01(selfHp / Math.max(1.0, bot.getMaxHealth()));
         TacticalBlackboard.EntityBelief belief = tbb != null ? tbb.getBelief(target.getUUID()) : null;
         double estEnemyHpRatio = belief != null ? belief.estimatedHpRatio() : 0.7;
@@ -498,19 +542,24 @@ public final class TacticalCombatSystem {
         double distClose = UtilityCurves.logistic(reachDist, 4.8, -0.65);
         double distFar = UtilityCurves.logistic(reachDist, 5.2, 0.65);
         double encirl = encirclementIndex;
+        double stalemateFatigue = computePvpStalemateFatigue(pvpStalemateTicks);
 
         EnumMap<CombatStance, Double> scores = new EnumMap<>(CombatStance.class);
         scores.put(CombatStance.DISENGAGE_COVER,
-            UtilityCurves.clamp01(lowSelfHp * 0.85 + encirl * 0.35 + (1.0 - risk) * 0.18 + (bb != null ? bb.effectiveCoverBias() * 0.25 : 0.0)));
+            UtilityCurves.clamp01(lowSelfHp * 0.85 + encirl * 0.35 + (1.0 - risk) * 0.18
+                + (bb != null ? bb.effectiveCoverBias() * 0.25 : 0.0)
+                + (selfHp < 11.0 ? stalemateFatigue * 0.30 : 0.0)));
         scores.put(CombatStance.PRESSURE,
             UtilityCurves.clamp01(0.28 + highSelfHp * lowEnemyHp * 0.55
                 + (currentIntent == OpponentIntent.RETREATING_HEAL ? 0.42 : 0.0)
-                + (aggression - 0.5) * 0.45 + distClose * 0.15 - lowSelfHp * 0.40 + (composure - 0.75) * 0.25));
+                + (aggression - 0.5) * 0.45 + distClose * 0.15 - lowSelfHp * 0.40 + (composure - 0.75) * 0.25
+                + (selfHp >= 11.0 ? stalemateFatigue * 0.38 : 0.0)));
         scores.put(CombatStance.KITE_POKE,
             UtilityCurves.clamp01(0.22 + (isRangedMode ? 0.52 : 0.0)
                 + (currentIntent == OpponentIntent.KITING_POKE || currentIntent == OpponentIntent.TERRAIN_EXPLOIT ? distFar * 0.32 : 0.0)
                 + (belief != null ? belief.habits.rangedRate * 0.20 : 0.0)
-                - (mode == WeaponArsenal.WeaponMode.SHIELD_BREAK ? 0.25 : 0.0)));
+                - (mode == WeaponArsenal.WeaponMode.SHIELD_BREAK ? 0.25 : 0.0)
+                - stalemateFatigue * 0.35));
         scores.put(CombatStance.DUEL_TRADE,
             UtilityCurves.clamp01(0.42 + (1.0 - Math.abs(selfHpRatio - 0.65)) * 0.25
                 + (isRangedMode ? -0.18 : 0.18) - lowSelfHp * 0.35));
@@ -529,18 +578,9 @@ public final class TacticalCombatSystem {
 
         scores.put(currentStance, scores.get(currentStance) + 0.14);
 
-        if (selfHp <= 5.5f && scores.get(CombatStance.DISENGAGE_COVER) >= 0.55) {
-            if (currentStance != CombatStance.DISENGAGE_COVER) {
-                currentStance = CombatStance.DISENGAGE_COVER;
-                stanceLockTicks = 14;
-            }
-            return currentStance;
-        }
-
         // Mild temperature linked to composure (calm = decisive, rattled = slightly more volatile)
         CombatStance[] ordered = CombatStance.values().clone();
         Arrays.sort(ordered, (a, b) -> Double.compare(scores.get(b), scores.get(a)));
-        int k = Math.min(2, ordered.length);
         double temperature = Math.max(0.05, Math.min(0.16, 0.06 + (1.0 - composure) * 0.12));
         double maxS = scores.get(ordered[0]);
         double w0 = 1.0;

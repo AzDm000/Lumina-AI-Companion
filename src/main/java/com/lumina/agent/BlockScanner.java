@@ -47,13 +47,13 @@ public final class BlockScanner {
             for (int dy = -Math.min(r, 8); dy <= Math.min(r, 8); dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
-                    // Anti-X-Ray Gate 1: Must be an exposed surface block (never solid-buried underground ore/bunker!)
-                    if (!isExposedSurface(level, p)) continue;
-                    // Anti-X-Ray Gate 2: Must be in an already-observed sector, open sky, or direct visual LOS!
+                    // Anti-X-Ray Gate 1 (MUST run BEFORE reading real level state!): observed sector, open sky, or LOS!
                     if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
                         && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
                         continue;
                     }
+                    // Anti-X-Ray Gate 2: Must be an exposed surface block using believed subjective state!
+                    if (!isExposedSurface(level, wv, p)) continue;
 
                     BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
                     if (st.isAir()) continue;
@@ -113,8 +113,8 @@ public final class BlockScanner {
             for (int dy = -4; dy <= 5; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
-                    if (!isExposedSurface(level, p)) continue;
                     if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())) continue;
+                    if (!isExposedSurface(level, wv, p)) continue;
 
                     BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
                     if (st.isAir()) continue;
@@ -170,11 +170,11 @@ public final class BlockScanner {
             for (int dy = -8; dy <= 8; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
-                    if (!isExposedSurface(level, p)) continue;
                     if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
                         && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
                         continue;
                     }
+                    if (!isExposedSurface(level, wv, p)) continue;
                     BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
                     if (st.is(Blocks.NETHER_PORTAL) || st.is(Blocks.END_PORTAL)) {
                         double d = p.distSqr(center);
@@ -190,8 +190,13 @@ public final class BlockScanner {
     }
 
     public static boolean isExposedSurface(ServerLevel level, BlockPos pos) {
+        return isExposedSurface(level, null, pos);
+    }
+
+    public static boolean isExposedSurface(ServerLevel level, @Nullable SubjectiveWorldView wv, BlockPos pos) {
         for (Direction d : Direction.values()) {
-            BlockState adj = level.getBlockState(pos.relative(d));
+            BlockPos nb = pos.relative(d);
+            BlockState adj = wv != null ? wv.getBelievedState(level, nb) : level.getBlockState(nb);
             if (adj.isAir() || adj.is(Blocks.WATER) || !adj.canOcclude()) {
                 return true;
             }

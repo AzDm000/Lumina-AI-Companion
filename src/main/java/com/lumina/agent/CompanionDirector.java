@@ -81,6 +81,26 @@ public final class CompanionDirector {
         WORK_ALLOWED
     }
 
+    /** Authoritative enum contract exported to S2 (LuminaBrain) on Bridge handshake to prevent enum drift. */
+    public static com.google.gson.JsonObject directiveSchemaJson() {
+        com.google.gson.JsonObject schema = new com.google.gson.JsonObject();
+        schema.add("spatial", enumNames(SpatialMode.values()));
+        schema.add("bearing", enumNames(BearingPref.values()));
+        schema.add("posture", enumNames(PostureMode.values()));
+        schema.add("attention", enumNames(AttentionMode.values()));
+        schema.add("loot", enumNames(LootPolicy.values()));
+        schema.add("terrain", enumNames(TerrainPolicy.values()));
+        return schema;
+    }
+
+    private static com.google.gson.JsonArray enumNames(Enum<?>[] values) {
+        com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
+        for (Enum<?> v : values) {
+            arr.add(v.name());
+        }
+        return arr;
+    }
+
     // 4D Orthogonal Control Basis State
     public SpatialMode spatialMode = SpatialMode.COMPANION_ORBIT;
     public BearingPref bearingPref = BearingPref.AUTO_SIDE;

@@ -18,6 +18,23 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelReader;
+import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
+import net.minecraft.world.flag.FeatureFlagSet;
+import net.minecraft.core.Holder;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.BaseRailBlock;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Block;
@@ -142,7 +159,15 @@ public final class SensitiveAuditManager {
 
     /**
      * Hard pre-break safety invariant for ALL autonomous actions (pathfinding, mining, unstuck, cleanup).
-     * Prevents griefing containers, multi-block fixtures, releasing floods/lava, or collapsing attachments.
+     *
+     * <p>Architecture (Zero X-Ray + Engine-Polymorphic Physics):
+     * 1. Protects genuine structural/ownership assets (BlockEntities, high-value blocks, beds, doors,
+     *    redstone logic, rails, crops, banners, lanterns) — never treats lone wild torches as untouchable homes.
+     * 2. Uses a zero-copy {@link SingleBlockAirView} + vanilla {@link BlockState#canSurvive(LevelReader, BlockPos)}
+     *    to test physical support dependency polymorphically across ALL vanilla and modded blocks (zero hardcoded
+     *    direction/instanceof attachment tables!).
+     * 3. Strictly gates neighbor fluid/gravity/attachment reads through {@link SubjectiveWorldView#isKnownOrOpenSky}
+     *    so opaque walls never leak unseen lava/water/gravel behind them.</p>
      */
     public static boolean isProtectedFromAutonomousBreak(
         ServerLevel level, @Nullable ServerPlayer bot, BlockPos pos, BlockState state
@@ -151,71 +176,129 @@ public final class SensitiveAuditManager {
         if (state.getDestroySpeed(level, pos) < 0.0f) return true; // Bedrock / Barrier / Portal frame
         if (bot != null && !CompatBridge.canBreakInClaim(bot, pos)) return true;
 
-        Block b = state.getBlock();
-        if (HIGH_VALUE_BLOCKS.contains(b)) return true;
-        if (b instanceof BedBlock || b instanceof DoorBlock || state.is(BlockTags.PORTALS) || state.is(BlockTags.SHULKER_BOXES)) {
-            return true;
-        }
-        if (isFragileOrRedstoneFixture(state)) return true;
+        if (isHardProtectedAsset(state)) return true;
 
-        // Protect any BlockEntity (chests, barrels, furnaces, signs, lecterns, hoppers, modded machines)
-        if (state.hasBlockEntity()) {
-            return true;
-        }
+        SubjectiveWorldView wv = (bot instanceof AgentPlayer ap && ap.getController() != null)
+            ? ap.getController().getWorldView()
+            : null;
 
-        // 1. Anti-Flood / Anti-Lava-Breach: check 5 retaining faces (UP + 4 horizontals) for fluid behind block
+        // 1. Observed Anti-Flood / Anti-Lava-Breach (strictly observed neighbors only — zero X-Ray!)
         for (Direction dir : new Direction[]{Direction.UP, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST}) {
-            var fluid = level.getFluidState(pos.relative(dir));
+            BlockPos adjPos = pos.relative(dir);
+            if (wv != null && !wv.isKnownOrOpenSky(level, adjPos.getX(), adjPos.getY(), adjPos.getZ())) continue;
+            FluidState fluid = level.getFluidState(adjPos);
             if (fluid.is(FluidTags.LAVA) || fluid.is(FluidTags.WATER)) {
                 return true;
             }
         }
 
-        // 2. Anti-Collapse: gravity block (sand/gravel/anvil) or dependent fixture resting on top
+        // 2. Observed Anti-Collapse for gravity blocks directly above (zero X-Ray behind opaque ceilings!)
         BlockPos above = pos.above();
-        BlockState aboveState = level.getBlockState(above);
-        if (!aboveState.isAir()) {
-            if (aboveState.getBlock() instanceof FallingBlock) return true;
-            if (isFragileOrRedstoneFixture(aboveState) || aboveState.hasBlockEntity()
-                || aboveState.getBlock() instanceof DoorBlock || aboveState.getBlock() instanceof BedBlock) {
+        if (wv == null || wv.isKnownOrOpenSky(level, above.getX(), above.getY(), above.getZ())) {
+            BlockState aboveState = level.getBlockState(above);
+            if (!aboveState.isAir() && aboveState.getBlock() instanceof FallingBlock) {
                 return true;
             }
         }
 
-        // 3. Lateral / hanging attachment check (wall torches, wall signs, buttons, levers, hanging lanterns)
+        // 3. Engine-Polymorphic Physical Support Dependency via vanilla BlockState.canSurvive(SingleBlockAirView)
+        SingleBlockAirView virtualAir = null;
         for (Direction dir : Direction.values()) {
-            if (dir == Direction.UP) continue;
             BlockPos adjPos = pos.relative(dir);
+            if (wv != null && !wv.isKnownOrOpenSky(level, adjPos.getX(), adjPos.getY(), adjPos.getZ())) continue;
             BlockState adj = level.getBlockState(adjPos);
             if (adj.isAir()) continue;
-            if (dir == Direction.DOWN && (adj.getBlock() instanceof LanternBlock || adj.is(BlockTags.ALL_HANGING_SIGNS))) {
-                return true;
-            }
-            if (adj.getBlock() instanceof TorchBlock || adj.getBlock() instanceof SignBlock
-                || adj.getBlock() instanceof FaceAttachedHorizontalDirectionalBlock
-                || adj.is(BlockTags.CLIMBABLE)) {
+            if (!isHardProtectedAsset(adj) && !adj.is(BlockTags.CLIMBABLE)) continue;
+            if (virtualAir == null) virtualAir = new SingleBlockAirView(level, pos);
+            if (!adj.canSurvive(virtualAir, adjPos)) {
                 return true;
             }
         }
         return false;
     }
 
-    /** True for redstone, rails, carpets, torches, signs, crops, and buttons easily washed away by water or collapse. */
-    public static boolean isFragileOrRedstoneFixture(BlockState state) {
+    /**
+     * Genuine irreplaceable, structural, functional, or redstone assets that autonomous actions must never break
+     * or cause to detach. Deliberately excludes lone wilderness torches (zero-loss drops, not ownership anchors).
+     */
+    public static boolean isHardProtectedAsset(BlockState state) {
         if (state.isAir()) return false;
         Block b = state.getBlock();
-        return b instanceof RedStoneWireBlock
+        if (HIGH_VALUE_BLOCKS.contains(b)) return true;
+        if (state.hasBlockEntity()) return true;
+        return b instanceof BedBlock
+            || b instanceof DoorBlock
+            || state.is(BlockTags.PORTALS)
+            || state.is(BlockTags.SHULKER_BOXES)
+            || b instanceof RedStoneWireBlock
             || b instanceof DiodeBlock
-            || b instanceof TorchBlock
             || b instanceof LanternBlock
-            || b instanceof CarpetBlock
             || b instanceof BaseRailBlock
             || b instanceof SignBlock
             || b instanceof FaceAttachedHorizontalDirectionalBlock
             || state.is(BlockTags.BUTTONS)
             || state.is(BlockTags.PRESSURE_PLATES)
             || state.is(BlockTags.CROPS)
-            || state.is(BlockTags.BANNERS);
+            || state.is(BlockTags.BANNERS)
+            || state.is(BlockTags.ALL_HANGING_SIGNS);
+    }
+
+    /** True for fragile fixtures easily washed away by water buckets or unsuitable as pillar/bridge materials. */
+    public static boolean isFragileOrRedstoneFixture(BlockState state) {
+        if (state.isAir()) return false;
+        Block b = state.getBlock();
+        return b instanceof TorchBlock
+            || b instanceof CarpetBlock
+            || isHardProtectedAsset(state);
+    }
+
+    /**
+     * Zero-mutation read-only {@link LevelReader} view that substitutes {@code Blocks.AIR} at a single
+     * candidate block {@code airPos}, allowing vanilla {@link BlockState#canSurvive} to evaluate exact
+     * physical support dependencies for any vanilla or modded block without hardcoded attachment tables.
+     */
+    static final class SingleBlockAirView implements LevelReader {
+        private final ServerLevel delegate;
+        private final BlockPos airPos;
+
+        SingleBlockAirView(ServerLevel delegate, BlockPos airPos) {
+            this.delegate = delegate;
+            this.airPos = airPos;
+        }
+
+        @Override
+        public BlockState getBlockState(BlockPos pos) {
+            return pos.equals(airPos) ? Blocks.AIR.defaultBlockState() : delegate.getBlockState(pos);
+        }
+
+        @Override
+        public FluidState getFluidState(BlockPos pos) {
+            return pos.equals(airPos) ? Fluids.EMPTY.defaultFluidState() : delegate.getFluidState(pos);
+        }
+
+        @Override
+        @Nullable
+        public BlockEntity getBlockEntity(BlockPos pos) {
+            return pos.equals(airPos) ? null : delegate.getBlockEntity(pos);
+        }
+
+        @Override public @Nullable ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean load) { return delegate.getChunk(x, z, status, load); }
+        @Override public boolean hasChunk(int x, int z) { return delegate.hasChunk(x, z); }
+        @Override public int getHeight(Heightmap.Types type, int x, int z) { return delegate.getHeight(type, x, z); }
+        @Override public int getSkyDarken() { return delegate.getSkyDarken(); }
+        @Override public BiomeManager getBiomeManager() { return delegate.getBiomeManager(); }
+        @Override public Holder<Biome> getUncachedNoiseBiome(int x, int y, int z) { return delegate.getUncachedNoiseBiome(x, y, z); }
+        @Override public boolean isClientSide() { return delegate.isClientSide(); }
+        @Override public int getSeaLevel() { return delegate.getSeaLevel(); }
+        @Override public DimensionType dimensionType() { return delegate.dimensionType(); }
+        @Override public RegistryAccess registryAccess() { return delegate.registryAccess(); }
+        @Override public FeatureFlagSet enabledFeatures() { return delegate.enabledFeatures(); }
+        @Override public float getShade(Direction dir, boolean shade) { return delegate.getShade(dir, shade); }
+        @Override public LevelLightEngine getLightEngine() { return delegate.getLightEngine(); }
+        @Override public WorldBorder getWorldBorder() { return delegate.getWorldBorder(); }
+        @Override public List<VoxelShape> getEntityCollisions(@Nullable Entity entity, AABB box) { return delegate.getEntityCollisions(entity, box); }
+        @Override public int getHeight() { return delegate.getHeight(); }
+        @Override public int getMinY() { return delegate.getMinY(); }
     }
 
     public static void inspectBeforeBreak(Level level, BlockPos pos, BlockState state, @Nullable BlockEntity be, String reason) {

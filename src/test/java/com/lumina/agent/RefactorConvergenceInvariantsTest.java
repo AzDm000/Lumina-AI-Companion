@@ -1,0 +1,254 @@
+package com.lumina.agent;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * End-to-end invariant regression tests covering Phase 1, Phase 2, and Phase 3 architectural fixes:
+ * - Zero 0.45m..1.20m navigation deadzone via unified NavigationGoal
+ * - 0.90m compact hitbox geometry consistency across HomesteadTopology and WorkstationSession
+ * - Strict S1<->S2 directive enum validation & schema export
+ * - S1 lifeEpoch fencing against stale in-flight S2 commands
+ * - WorldBeliefStore in-transit smelting awareness & shared furnace occupancy TTL
+ * - Combat dual-threshold HP hysteresis & PvP stalemate fatigue
+ */
+class RefactorConvergenceInvariantsTest {
+
+    @BeforeAll
+    static void bootstrapRegistry() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
+    private static final class SimpleMapWorld implements BlockGetter {
+        private final Map<BlockPos, BlockState> blocks = new HashMap<>();
+
+        void set(BlockPos pos, BlockState state) {
+            blocks.put(pos.immutable(), state);
+        }
+
+        @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
+        @Override public BlockState getBlockState(BlockPos pos) { return blocks.getOrDefault(pos, Blocks.AIR.defaultBlockState()); }
+        @Override public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
+        @Override public int getHeight() { return 256; }
+        @Override public int getMinY() { return -64; }
+    }
+
+    @Test
+    void navigationGoalEliminatesHalfMeterTo1_2MeterDeadzone() {
+        BlockPos dest = new BlockPos(10, 64, -5);
+        NavigationGoal.StandPoint legacyTight = NavigationGoal.fromLegacy(dest, 0.45);
+
+        // Standing dead-center on the target block (foot bottom at y=64.0) MUST be satisfied!
+        assertTrue(legacyTight.isSatisfied(null, 10.5, 64.0, -4.5),
+            "Foot-center on target tile must satisfy StandPoint (eliminating Vec3.atCenterOf +0.5m impossibility)");
+        // Standing on a half-slab at y=64.5 MUST also satisfy vertical tolerance (0.65 >= 0.50)
+        assertTrue(legacyTight.isSatisfied(null, 10.5, 64.5, -4.5),
+            "Half-slab surface at y+0.5 must satisfy cylindrical vertical tolerance");
+        // Standing 0.90m away (inside the old 0.50..1.20m deadzone) MUST NOT be satisfied by outer OR A* node check!
+        assertFalse(legacyTight.isSatisfied(null, 11.4, 64.0, -4.5),
+            "0.90m away must not satisfy tight StandPoint");
+        assertFalse(legacyTight.isSatisfiedAtNode(null, 11, 64.0, -5),
+            "Adjacent tile (1.0m away) must NOT satisfy tight StandPoint in IncrementalSearch");
+        // Target tile itself MUST satisfy A* node check
+        assertTrue(legacyTight.isSatisfiedAtNode(null, 10, 64.0, -5),
+            "Target tile center must satisfy A* node termination");
+
+        // InteractTarget arrival envelope MUST stay strictly inside WorkstationSession.INTERACT_REACH (zero 3.85..4.25m gap!)
+        NavigationGoal.InteractTarget stationGoal = NavigationGoal.InteractTarget.of(dest, null);
+        assertTrue(stationGoal.maxReach() < MovementPhysics.INTERACT_REACH,
+            "InteractTarget maxReach must be strictly tighter than WorkstationSession INTERACT_REACH");
+
+        // Vertical buried goal convergence MUST reject horizontal surface shadows (preventing Tier-1 dig ping-pong)
+        assertFalse(Pathfinder.verticalFrontierConverged(64.0, 60.0, 63.5),
+            "Horizontal surface shadow (dy=-0.5) must NOT count as downward frontier convergence");
+        assertTrue(Pathfinder.verticalFrontierConverged(64.0, 60.0, 63.0),
+            "Genuine downward step (dy=-1.0) must satisfy downward frontier convergence");
+
+        // Zero-baseline wilderness anthropic mining penalty: 0 in pure wilderness, steep near builds!
+        assertEquals(0.0, Pathfinder.miningAnthroPenalty(0.0), 1e-6,
+            "Pure wilderness (phi=0) must incur ZERO phantom mining penalty");
+        assertTrue(Pathfinder.miningAnthroPenalty(0.30) > 60.0,
+            "Near player builds (phi=0.30) must retain steep exponential mining deterrent");
+
+        // Forest-canopy 3-block optical frontier must NEVER override a 22-block bestClosest homeward segment!
+        assertFalse(Pathfinder.shouldPreferFrontierOverClosest(122.0 * 122.0, 119.0 * 119.0, 100.0 * 100.0, true),
+            "Shallow 3-block forest shadow frontier must not discard 22-block bestClosest progress");
+        assertTrue(Pathfinder.shouldPreferFrontierOverClosest(30.0 * 30.0, 18.0 * 18.0, 19.0 * 19.0, true),
+            "Genuine closer optical frontier must still be preferred over bestClosest");
+
+        // Long-range (>16m) Tier-0 pure locomotion making >=6m progress must skip Tier-1 mutation escalation!
+        assertTrue(Pathfinder.shouldSkipTier1Escalation(false, 122.0 * 122.0, 102.0 * 102.0, true),
+            "Long-range surface return with 20m Tier-0 progress must skip Tier-1 escalation");
+        assertFalse(Pathfinder.shouldSkipTier1Escalation(true, 122.0 * 122.0, 102.0 * 102.0, true),
+            "Vertical buried goals must still escalate to Tier-1 for downward/upward digging");
+
+        // Nearby buried vertical goals must use tight Tier-0 budget (120 nodes) for rapid Tier-1 mining escalation!
+        assertEquals(120, Pathfinder.selectTier0NodeBudget(true, 65.0, 60.0, 25.0));
+        assertEquals(360, Pathfinder.selectTier0NodeBudget(true, 65.0, 64.0, 15000.0));
+
+        // 0.90m bot climbing her own 2-block-high staircase (cur=49.0 -> ny=50.0 under y=51.0 ceiling) MUST fit (< 51.0)!
+        double stairHeadTop = Pathfinder.requiredJumpHeadClearanceY(49.0, 50.0, 1.2522, 0.90);
+        assertTrue(stairHeadTop < 51.0 && stairHeadTop > 50.90,
+            "0.90m jump onto ny=50.0 must fit under y=51.0 ceiling (got " + stairHeadTop + ")");
+        // Top-slab overhang at y=50.5 MUST still be rejected (50.94 > 50.5)!
+        assertTrue(stairHeadTop > 50.5,
+            "Jump clearance must still catch top-slab overhangs at y=50.5");
+    }
+
+    @Test
+    void floorWalkableGraphDoesNotClimbFurnitureAndDetectsDisconnectedWings() {
+        SimpleMapWorld house = new SimpleMapWorld();
+        BlockPos anchor = new BlockPos(-2, 64, 134);
+        HomesteadLayout.RoomVolume env = new HomesteadLayout.RoomVolume("core", "CORE_LIVING", -2, 4, 0, 3, -2, 2);
+        // Solid stone floor at y=63 across x=-6..0, z=132..136
+        for (int x = -6; x <= 0; x++) {
+            for (int z = 132; z <= 136; z++) {
+                house.set(new BlockPos(x, 63, z), Blocks.STONE.defaultBlockState());
+            }
+        }
+        // Seal x=-3 completely at y=64 with Chest + Furnace + CraftingTable
+        house.set(new BlockPos(-3, 64, 133), Blocks.CHEST.defaultBlockState());
+        house.set(new BlockPos(-3, 64, 134), Blocks.FURNACE.defaultBlockState());
+        house.set(new BlockPos(-3, 64, 135), Blocks.CRAFTING_TABLE.defaultBlockState());
+
+        // Floor-level graph from doorway (-2,64,135) MUST NOT climb over x=-3 furniture into x=-4..-5!
+        var sealedWalk = HomesteadTopology.computeFloorWalkableGraph(
+            house, env, anchor, net.minecraft.core.Direction.SOUTH, null, null
+        );
+        assertTrue(sealedWalk.contains(new BlockPos(-2, 64, 135)));
+        assertFalse(sealedWalk.contains(new BlockPos(-4, 64, 134)),
+            "West wing behind solid chest/furnace/table wall must be recognized as floor-disconnected");
+
+        // Virtually relocating crafting_table at (-3,64,135) MUST immediately connect the entire west wing!
+        var openedWalk = HomesteadTopology.computeFloorWalkableGraph(
+            house, env, anchor, net.minecraft.core.Direction.SOUTH, null, java.util.Set.of(new BlockPos(-3, 64, 135))
+        );
+        assertTrue(openedWalk.contains(new BlockPos(-4, 64, 134)),
+            "Relocating (-3,64,135) crafting table must connect doorway directly into west wing");
+        assertTrue(openedWalk.contains(new BlockPos(-5, 64, 133)));
+    }
+
+    @Test
+    void compactHitboxGeometryAllowsOneBlockHighStandabilityAndUnifiedEyeHeight() {
+        assertEquals(0.90, MovementPhysics.entityHeight(), 0.05, "Compact hitbox height should be 0.90m");
+        assertEquals(MovementPhysics.entityEyeHeight(), WorkstationSession.standingEyeHeight(), 1e-6,
+            "WorkstationSession eye height must match MovementPhysics single source of truth");
+        assertTrue(WorkstationSession.standingEyeHeight() < 1.0,
+            "Compact agent eye height must be < 1.0m (not vanilla 1.62m)");
+
+        // Construct a 1-block-tall crawl tunnel: solid floor at y=63, air at y=64, solid stone ceiling at y=65!
+        SimpleMapWorld tunnel = new SimpleMapWorld();
+        BlockPos stand = new BlockPos(0, 64, 0);
+        tunnel.set(stand.below(), Blocks.STONE.defaultBlockState());
+        tunnel.set(stand, Blocks.AIR.defaultBlockState());
+        tunnel.set(stand.above(), Blocks.STONE.defaultBlockState());
+
+        assertTrue(HomesteadTopology.isVirtuallyStandable(tunnel, stand, null),
+            "Compact 0.90m agent must be standable in a 1-block-tall tunnel (no 2.0m split-brain)");
+    }
+
+    @Test
+    void bridgeDirectiveValidationExportsCanonicalSchemaAndRejectsBrokenEnums() {
+        JsonObject schema = CompanionDirector.directiveSchemaJson();
+        for (String key : List.of("spatial", "bearing", "posture", "attention", "loot", "terrain")) {
+            assertTrue(schema.has(key) && schema.getAsJsonArray(key).size() >= 3,
+                "Handshake schema must export enum values for " + key);
+        }
+
+        // Valid canonical directive must succeed with zero errors
+        CompanionDirector cd = new CompanionDirector();
+        AgentBlackboard bb = new AgentBlackboard();
+        JsonObject valid = new JsonObject();
+        valid.addProperty("spatial", "PATROL_SWEEP");
+        valid.addProperty("bearing", "REAR");
+        valid.addProperty("posture", "SNEAK_STEALTH");
+        valid.addProperty("attention", "WATCH_ENTITY");
+        valid.addProperty("loot", "ASSIST_GATHER");
+        valid.addProperty("terrain", "WORK_ALLOWED");
+        List<String> okErrors = BridgeServer.validateAndApplyDirective(cd, bb, valid);
+        assertTrue(okErrors.isEmpty(), "Canonical S1 directive enums must validate cleanly: " + okErrors);
+        assertEquals(CompanionDirector.SpatialMode.PATROL_SWEEP, cd.spatialMode);
+        assertEquals(CompanionDirector.PostureMode.SNEAK_STEALTH, cd.postureMode);
+        assertTrue(bb.allowHelperBlocks);
+
+        // Legacy mismatched S2 enums must be explicitly rejected (NEVER silently swallowed!)
+        JsonObject broken = new JsonObject();
+        broken.addProperty("spatial", "GUARD_PERIMETER");
+        broken.addProperty("bearing", "TRAIL_BEHIND");
+        broken.addProperty("posture", "ALERT_GUARD");
+        broken.addProperty("terrain", "FREE_SURVIVAL");
+        List<String> badErrors = BridgeServer.validateAndApplyDirective(cd, bb, broken);
+        assertEquals(4, badErrors.size(), "All 4 unknown enum values must be reported explicitly");
+    }
+
+    @Test
+    void bridgeLifeEpochFencingRejectsStaleCommandsAndAllowsCurrent() {
+        assertTrue(BridgeServer.isCommandEpochValid("goto", 5L, 5L));
+        assertFalse(BridgeServer.isCommandEpochValid("goto", 4L, 5L), "Stale goto must be rejected");
+        assertFalse(BridgeServer.isCommandEpochValid("attack", 4L, 5L), "Stale attack must be rejected");
+        assertFalse(BridgeServer.isCommandEpochValid("break_block", 4L, 5L), "Stale break_block must be rejected");
+        assertFalse(BridgeServer.isCommandEpochValid("tactical_intent", 4L, 5L), "Stale tactical_intent must be rejected");
+        // Non-fenced commands (e.g., get_state / stop) remain accepted
+        assertTrue(BridgeServer.isCommandEpochValid("stop", 1L, 5L));
+        assertTrue(BridgeServer.isCommandEpochValid("get_state", 1L, 5L));
+    }
+
+    @Test
+    void worldBeliefStoreSummarizesInTransitSmeltingAndSharedOccupancyTtl() {
+        Map<String, Integer> furnaceSnapshot = Map.of("raw_iron", 15, "iron_ingot", 3, "birch_planks", 8);
+        WorldBeliefStore.SmeltTransitSummary summary = WorldBeliefStore.summarizeFurnaceTransit(
+            furnaceSnapshot, Items.IRON_INGOT, List.of(Items.RAW_IRON, Items.IRON_ORE)
+        );
+        assertEquals(3, summary.finishedOutputCount());
+        assertEquals(15, summary.rawInputCount());
+        assertEquals(18, summary.totalAvailableOrPending(),
+            "TechTreePlanner must see both finished ingots (3) and raw iron actively smelting (15)");
+        assertEquals(3000, summary.estimatedEtaTicks());
+
+        WorldBeliefStore store = new WorldBeliefStore(null);
+        BlockPos otherFurnace = new BlockPos(4, 65, -2);
+        long t0 = 100_000L;
+        store.markFurnaceOccupiedByOther(otherFurnace, t0, 10_000L);
+        assertTrue(store.isFurnaceOccupiedByOther(otherFurnace, t0 + 5_000L));
+        assertFalse(store.isFurnaceOccupiedByOther(otherFurnace, t0 + 10_001L),
+            "Occupied-by-other furnace entry must expire cleanly after TTL");
+    }
+
+    @Test
+    void combatHysteresisAndPvpStalemateFatiguePreventOscillation() {
+        // Schmitt-trigger dual-threshold hysteresis: enter <= 5.5, stay latched at 6.0 & 7.5, release >= 8.0
+        boolean latched = TacticalCombatSystem.updateEmergencyDisengageLatch(false, 6.0);
+        assertFalse(latched, "Above 5.5 HP without prior latch must not force emergency disengage");
+        latched = TacticalCombatSystem.updateEmergencyDisengageLatch(latched, 5.5);
+        assertTrue(latched, "At 5.5 HP must latch emergency disengage");
+        latched = TacticalCombatSystem.updateEmergencyDisengageLatch(latched, 6.5);
+        assertTrue(latched, "At 6.5 HP must STAY latched (no 5.5 HP oscillation!)");
+        latched = TacticalCombatSystem.updateEmergencyDisengageLatch(latched, 7.9);
+        assertTrue(latched, "At 7.9 HP must stay latched until full recovery margin");
+        latched = TacticalCombatSystem.updateEmergencyDisengageLatch(latched, 8.0);
+        assertFalse(latched, "At 8.0 HP hysteresis latch must cleanly release");
+
+        // PvP stalemate fatigue: zero for first 12s (240t), then ramps smoothly to 1.0
+        assertEquals(0.0, TacticalCombatSystem.computePvpStalemateFatigue(200), 1e-6);
+        assertTrue(TacticalCombatSystem.computePvpStalemateFatigue(420) > 0.45);
+        assertEquals(1.0, TacticalCombatSystem.computePvpStalemateFatigue(650), 1e-6);
+    }
+}

@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.ToIntFunction;
 
 /**
  * Engine-Polymorphic Minecraft 1.21.4 RecipeManager Reverse-DAG Compiler & Executor.
@@ -103,8 +104,21 @@ public final class TechTreePlanner {
         @Nullable Item targetItem,
         int targetCount,
         @Nullable MineResource mineResource,
-        double estimatedDagCost
-    ) {}
+        double estimatedDagCost,
+        @Nullable Ingredient targetIngredient
+    ) {
+        public PlanStep(
+            StepKind kind,
+            @Nullable CraftRule craftRule,
+            @Nullable SmeltRule smeltRule,
+            @Nullable Item targetItem,
+            int targetCount,
+            @Nullable MineResource mineResource,
+            double estimatedDagCost
+        ) {
+            this(kind, craftRule, smeltRule, targetItem, targetCount, mineResource, estimatedDagCost, null);
+        }
+    }
 
     private static volatile boolean indexed = false;
     private static final Map<Item, List<CraftRule>> CRAFT_BY_OUTPUT = new HashMap<>();
@@ -189,6 +203,11 @@ public final class TechTreePlanner {
                         ItemStack out = sir.assemble(new SingleRecipeInput(new ItemStack(sample.get())), level.registryAccess());
                         if (!out.isEmpty()) {
                             List<Item> accepted = in.items().map(net.minecraft.core.Holder::value).toList();
+                            // Value-Conservation Invariant: never index destructive gear-salvage smelting rules
+                            // (e.g. smelting iron_axe/armor -> 1 iron_nugget destroys >96% of material value!)
+                            if (isDestructiveGearSalvageSmelt(accepted, out.getItem())) {
+                                continue;
+                            }
                             SmeltRule rule = new SmeltRule(recId, out.getItem(), Math.max(1, out.getCount()), in, accepted);
                             SMELT_BY_OUTPUT.computeIfAbsent(out.getItem(), k -> new ArrayList<>()).add(rule);
                             smeltCount++;
@@ -220,7 +239,7 @@ public final class TechTreePlanner {
     ) {
         ensureIndexed(level);
         Inventory inv = bot.getInventory();
-        int carried = countCarried(inv, target);
+        int carried = countCarried(inv, target) + countEquippedArmor(inv, target);
         if (carried >= desiredTotal) {
             return new PlanStep(StepKind.ALREADY_HAVE, null, null, target, 0, null, 0.0);
         }
@@ -230,20 +249,56 @@ public final class TechTreePlanner {
         if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
             int inL3 = hm.getBelievedItemCount(target);
             if (inL3 > 0) {
-                return new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, target, Math.min(missing, inL3), null, 1.4);
+                double commute = estimateL3CommuteCost(bot, hm);
+                return new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, target, Math.min(missing, inL3), null, 1.4 + commute);
             }
         }
 
         Set<Item> visiting = new HashSet<>();
-        return resolveMissingRecursive(level, bot, target, missing, allowL3Belief, visiting, 0);
+        Map<Item, PlanStep> memo = new HashMap<>();
+        return resolveMissingRecursive(level, bot, target, missing, allowL3Belief, visiting, memo, 0);
+    }
+
+    /** Estimates Weber-Fechner logarithmic round-trip commute friction to L3 homestead storage (zero magic cutoff). */
+    public static double estimateL3CommuteCost(AgentPlayer bot, @Nullable HomesteadManager hm) {
+        if (bot == null || hm == null || !hm.hasHomestead()) return 0.0;
+        net.minecraft.core.BlockPos anchor = hm.getHomesteadAnchor() != null
+            ? hm.getHomesteadAnchor()
+            : hm.getOwnedChestPos();
+        if (anchor == null) return 0.0;
+        SubjectiveWorldView wv = bot.getController().getWorldView();
+        double oneWaySec = wv.estimateOneWayReturnTimeSec(bot.blockPosition(), anchor, System.currentTimeMillis());
+        return SubjectiveWorldView.computeLogCommuteCost(oneWaySec);
+    }
+
+    /**
+     * Continuous commute-vs-field-setup cost comparison for home workstations (zero magic 48m cutoff):
+     * Prefers commuting back to the owned home workstation whenever Weber-Fechner round-trip commute friction
+     * is cheaper than crafting/placing/tearing down a temporary field copy.
+     */
+    public static boolean shouldPreferHomeWorkstation(AgentPlayer bot, @Nullable HomesteadManager hm, boolean isFurnace) {
+        if (bot == null || hm == null || !hm.hasHomestead()) return false;
+        net.minecraft.core.BlockPos station = isFurnace ? hm.getOwnedFurnacePos() : hm.getOwnedCraftingTablePos();
+        if (station == null) return false;
+        double commuteCost = estimateL3CommuteCost(bot, hm);
+        double fieldSetupCost = isFurnace ? 3.8 : 2.8;
+        return commuteCost <= fieldSetupCost;
     }
 
     private static PlanStep resolveMissingRecursive(
         ServerLevel level, AgentPlayer bot, Item target, int needed,
-        boolean allowL3Belief, Set<Item> visiting, int depth
+        boolean allowL3Belief, Set<Item> visiting, Map<Item, PlanStep> memo, int depth
     ) {
         if (depth > 5 || !visiting.add(target)) {
             return classifyRawGatherLeaf(target, needed);
+        }
+        // Single-call DAG memoization (only reuse cached result when needed == 1 to avoid under-counting batch deficits)
+        if (needed <= 1) {
+            PlanStep cached = memo.get(target);
+            if (cached != null) {
+                visiting.remove(target);
+                return cached;
+            }
         }
 
         try {
@@ -261,6 +316,9 @@ public final class TechTreePlanner {
             // 2. Evaluate Crafting Rules (Shaped / Shapeless)
             List<CraftRule> craftRules = CRAFT_BY_OUTPUT.getOrDefault(target, List.of());
             for (CraftRule rule : craftRules) {
+                if (createsVisitingCycle(rule, visiting)) {
+                    continue;
+                }
                 if (isUnpackStorageCycleRule(rule)) {
                     // Only consider unpacking storage block (e.g. iron_block -> 9 iron_ingot) if we ALREADY hold the block!
                     IngredientSlot s0 = rule.ingredients().get(0);
@@ -278,29 +336,7 @@ public final class TechTreePlanner {
                     if (haveCarried >= reqCount) continue;
 
                     int deficit = reqCount - haveCarried;
-                    // Check L3 believed chest stock for any accepted item in this Ingredient!
-                    HomesteadManager hm = bot.getController().getHomesteadManager();
-                    if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
-                        Item l3Match = findAcceptedItemInL3(hm, slot.acceptedItems());
-                        if (l3Match != null) {
-                            int l3Avail = hm.getBelievedItemCount(l3Match);
-                            if (firstMissingDep == null) {
-                                firstMissingDep = new PlanStep(
-                                    StepKind.WITHDRAW_L3_CHEST, null, null, l3Match, Math.min(deficit, l3Avail), null, 1.5
-                                );
-                            }
-                            totalRuleCost += 1.5;
-                            continue;
-                        }
-                    }
-
-                    // Pick canonical sub-ingredient to craft or gather
-                    Item subTarget = choosePreferredSubIngredient(slot.acceptedItems());
-                    if (subTarget == null || visiting.contains(subTarget)) {
-                        feasible = false;
-                        break;
-                    }
-                    PlanStep sub = resolveMissingRecursive(level, bot, subTarget, deficit, allowL3Belief, visiting, depth + 1);
+                    PlanStep sub = resolveIngredientSlot(level, bot, slot, deficit, allowL3Belief, visiting, memo, depth + 1);
                     if (sub.kind() == StepKind.UNREACHABLE) {
                         feasible = false;
                         break;
@@ -319,7 +355,7 @@ public final class TechTreePlanner {
                     if (rule.requires3x3Table() && !hasCraftingTableAvailableOrCarried(level, bot)) {
                         // Sub-plan a crafting table first!
                         if (!visiting.contains(Items.CRAFTING_TABLE)) {
-                            PlanStep tableStep = resolveMissingRecursive(level, bot, Items.CRAFTING_TABLE, 1, allowL3Belief, visiting, depth + 1);
+                            PlanStep tableStep = resolveMissingRecursive(level, bot, Items.CRAFTING_TABLE, 1, allowL3Belief, visiting, memo, depth + 1);
                             if (tableStep.kind() != StepKind.UNREACHABLE && totalRuleCost + 1.0 < bestCost) {
                                 bestCost = totalRuleCost + 1.0;
                                 bestSubStep = tableStep;
@@ -336,7 +372,7 @@ public final class TechTreePlanner {
                     bestSubStep = new PlanStep(
                         firstMissingDep.kind(), firstMissingDep.craftRule(), firstMissingDep.smeltRule(),
                         firstMissingDep.targetItem(), firstMissingDep.targetCount(), firstMissingDep.mineResource(),
-                        totalRuleCost
+                        totalRuleCost, firstMissingDep.targetIngredient()
                     );
                 }
             }
@@ -344,13 +380,32 @@ public final class TechTreePlanner {
             // 3. Evaluate Smelting Rules (e.g. raw_iron -> iron_ingot, log -> charcoal, sand -> glass)
             List<SmeltRule> smeltRules = SMELT_BY_OUTPUT.getOrDefault(target, List.of());
             for (SmeltRule sRule : smeltRules) {
+                HomesteadManager hmSmelt = bot.getController().getHomesteadManager();
+                // Check unified WorldBeliefStore FIRST: if owned home furnace already has finished output or
+                // actively smelting raw input for this rule, tend/collect it instead of re-mining more ore!
+                if (allowL3Belief && hmSmelt.hasHomestead() && hmSmelt.getOwnedFurnacePos() != null) {
+                    WorldBeliefStore.SmeltTransitSummary transit = hmSmelt.getBeliefStore()
+                        .inspectPendingSmelt(target, sRule.acceptedInputs());
+                    if (transit.totalAvailableOrPending() > 0) {
+                        double c = 1.2 + estimateL3CommuteCost(bot, hmSmelt);
+                        if (c < bestCost) {
+                            bestCost = c;
+                            bestSubStep = new PlanStep(
+                                StepKind.SMELT_IN_FURNACE, null, sRule, target,
+                                Math.min(needed, transit.totalAvailableOrPending()), null, c
+                            );
+                        }
+                        continue;
+                    }
+                }
+
                 int haveInput = countMatchingIngredient(inv, sRule.inputIngredient());
                 double smeltCost = 2.0;
 
                 // Ensure furnace exists nearby, at homestead, or in inventory; otherwise sub-plan Items.FURNACE!
                 if (!hasFurnaceAvailableOrCarried(level, bot)) {
                     if (!visiting.contains(Items.FURNACE)) {
-                        PlanStep fStep = resolveMissingRecursive(level, bot, Items.FURNACE, 1, allowL3Belief, visiting, depth + 1);
+                        PlanStep fStep = resolveMissingRecursive(level, bot, Items.FURNACE, 1, allowL3Belief, visiting, memo, depth + 1);
                         if (fStep.kind() != StepKind.UNREACHABLE && smeltCost + fStep.estimatedDagCost() < bestCost) {
                             bestCost = smeltCost + fStep.estimatedDagCost();
                             bestSubStep = fStep;
@@ -360,9 +415,31 @@ public final class TechTreePlanner {
                 }
 
                 if (haveInput > 0) {
-                    // Ensure fuel exists (coal/charcoal/excess planks/logs)
-                    if (!hasAnySmeltFuel(inv)) {
-                        PlanStep fuelStep = new PlanStep(StepKind.GATHER_WOOD, null, null, Items.OAK_LOG, 2, null, smeltCost + 2.0);
+                    // Thermodynamic fuel budget check: ensure carried fuel (counting 1 log = 4 planks = 1200t)
+                    // can cover the planned smelt batch (capped by single-stack coal limit); otherwise withdraw L3 or chop wood!
+                    int plannedSmelt = Math.min(haveInput, Math.max(1, needed));
+                    int requiredBurnTicks = plannedSmelt * FURNACE_COOK_TICKS_PER_ITEM;
+                    int carriedBurnTicks = estimateEffectiveCarriedFuelBurnTicks(inv, st -> burnDurationTicks(level, st));
+                    if (carriedBurnTicks < requiredBurnTicks) {
+                        HomesteadManager hm = bot.getController().getHomesteadManager();
+                        if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
+                            Item l3Fuel = findUsableFuelInL3(hm);
+                            if (l3Fuel != null) {
+                                int unitBurn = isBurnableLogItem(l3Fuel.getDefaultInstance())
+                                    ? 1200
+                                    : Math.max(100, burnDurationTicks(level, l3Fuel.getDefaultInstance()));
+                                int withdrawCount = Math.max(1, Math.min(64,
+                                    (requiredBurnTicks - carriedBurnTicks + unitBurn - 1) / unitBurn));
+                                double c = smeltCost + 1.5 + estimateL3CommuteCost(bot, hm);
+                                if (c < bestCost) {
+                                    bestCost = c;
+                                    bestSubStep = new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, l3Fuel, withdrawCount, null, c);
+                                }
+                                continue;
+                            }
+                        }
+                        int missingLogs = Math.max(1, (requiredBurnTicks - carriedBurnTicks + 1199) / 1200);
+                        PlanStep fuelStep = new PlanStep(StepKind.GATHER_WOOD, null, null, Items.OAK_LOG, missingLogs, null, smeltCost + 2.0);
                         if (fuelStep.estimatedDagCost() < bestCost) {
                             bestCost = fuelStep.estimatedDagCost();
                             bestSubStep = fuelStep;
@@ -374,12 +451,12 @@ public final class TechTreePlanner {
                         bestSubStep = new PlanStep(StepKind.SMELT_IN_FURNACE, null, sRule, target, needed, null, smeltCost);
                     }
                 } else {
-                    // Check L3 chest for raw input (e.g. raw_iron)
+                    // Check L3 chest for raw input (e.g. raw_iron) with logarithmic commute friction
                     HomesteadManager hm = bot.getController().getHomesteadManager();
                     if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
                         Item l3Raw = findAcceptedItemInL3(hm, sRule.acceptedInputs());
                         if (l3Raw != null) {
-                            double c = smeltCost + 1.5;
+                            double c = smeltCost + 1.5 + estimateL3CommuteCost(bot, hm);
                             if (c < bestCost) {
                                 bestCost = c;
                                 bestSubStep = new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, l3Raw, needed, null, c);
@@ -389,7 +466,7 @@ public final class TechTreePlanner {
                     }
                     Item rawTarget = choosePreferredSmeltInput(sRule.acceptedInputs(), target);
                     if (rawTarget != null && !visiting.contains(rawTarget)) {
-                        PlanStep rawStep = resolveMissingRecursive(level, bot, rawTarget, needed, allowL3Belief, visiting, depth + 1);
+                        PlanStep rawStep = resolveMissingRecursive(level, bot, rawTarget, needed, allowL3Belief, visiting, memo, depth + 1);
                         if (rawStep.kind() != StepKind.UNREACHABLE && smeltCost + rawStep.estimatedDagCost() < bestCost) {
                             bestCost = smeltCost + rawStep.estimatedDagCost();
                             bestSubStep = new PlanStep(
@@ -402,8 +479,11 @@ public final class TechTreePlanner {
                 }
             }
 
-            if (bestSubStep != null) return bestSubStep;
-            return classifyRawGatherLeaf(target, needed);
+            PlanStep result = bestSubStep != null ? bestSubStep : classifyRawGatherLeaf(target, needed);
+            if (needed <= 1) {
+                memo.put(target, result);
+            }
+            return result;
         } finally {
             visiting.remove(target);
         }
@@ -415,6 +495,29 @@ public final class TechTreePlanner {
         // Only treat 3x3 compression unpack rules (1 block -> 9 ingots/gems/nuggets/wheat/coal) as cycle guards!
         // Never block 1 log -> 4 planks or 2 planks -> 4 sticks!
         return s.count() == 1 && rule.outputCount() == 9;
+    }
+
+    /**
+     * Graph-Theory DAG Cycle Guard:
+     * Rejects any CraftRule that requires consuming an item currently on the active recursion stack
+     * ({@code visiting}), preventing catastrophic self-shredding loops like:
+     * {@code iron_ingot -> (9 iron_nugget -> 1 iron_ingot) -> (1 iron_ingot -> 9 iron_nugget)}!
+     */
+    static boolean createsVisitingCycle(CraftRule rule, Set<Item> visiting) {
+        if (rule == null || visiting == null || visiting.isEmpty()) return false;
+        for (IngredientSlot slot : rule.ingredients()) {
+            List<Item> acc = slot.acceptedItems();
+            if (acc.isEmpty()) continue;
+            boolean allInVisiting = true;
+            for (Item it : acc) {
+                if (!visiting.contains(it)) {
+                    allInVisiting = false;
+                    break;
+                }
+            }
+            if (allInVisiting) return true;
+        }
+        return false;
     }
 
     @Nullable
@@ -461,24 +564,215 @@ public final class TechTreePlanner {
         return new PlanStep(StepKind.UNREACHABLE, null, null, target, needed, null, 99.0);
     }
 
+    /**
+     * Native Ingredient Equivalence-Class Solver:
+     * Preserves Minecraft's tag-based Ingredient equivalence class through reverse-DAG recursion instead
+     * of collapsing early onto a hardcoded variant (e.g. OAK_PLANKS / OAK_LOG):
+     * 1. Competes L3 withdrawal (priced with logarithmic commute friction) against local variant crafting.
+     * 2. Evaluates all variants in the equivalence class that have carried/L3 precursors (1..2 hops) so
+     *    carried birch_log/spruce_log/cobbled_deepslate/colored wool win purely by minimum DAG cost.
+     * 3. When zero stock exists across the entire equivalence class, emits tag-parameterized raw gathering
+     *    carrying {@link PlanStep#targetIngredient()} rather than a hardcoded species/variant!
+     */
+    private static PlanStep resolveIngredientSlot(
+        ServerLevel level, AgentPlayer bot, IngredientSlot slot, int deficit,
+        boolean allowL3Belief, Set<Item> visiting, Map<Item, PlanStep> memo, int depth
+    ) {
+        List<Item> accepted = slot.acceptedItems();
+        if (accepted.isEmpty()) {
+            return new PlanStep(StepKind.UNREACHABLE, null, null, null, deficit, null, 99.0, slot.ingredient());
+        }
+
+        Inventory inv = bot.getInventory();
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        PlanStep best = null;
+        double bestCost = Double.POSITIVE_INFINITY;
+
+        // 1. Candidate: withdraw best-stocked matching variant from L3 (priced with continuous log commute cost)
+        if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
+            Item l3Match = findBestAcceptedItemInL3(hm, accepted);
+            if (l3Match != null) {
+                int l3Avail = hm.getBelievedItemCount(l3Match);
+                double l3Cost = 1.5 + estimateL3CommuteCost(bot, hm);
+                bestCost = l3Cost;
+                best = new PlanStep(
+                    StepKind.WITHDRAW_L3_CHEST, null, null, l3Match,
+                    Math.min(deficit, l3Avail), null, l3Cost, slot.ingredient()
+                );
+            }
+        }
+
+        // 2. Direct tag-level raw-gather leaf if this equivalence class is itself a gatherable natural tag
+        //    (e.g. #logs, #stone_tool_materials, #wool, #sand) and none of its members are purely crafted intermediates.
+        PlanStep directTagLeaf = classifyRawGatherLeafForIngredient(slot.ingredient(), accepted, deficit);
+        if (directTagLeaf != null) {
+            boolean anyPureCraft = false;
+            for (Item it : accepted) {
+                if (CRAFT_BY_OUTPUT.containsKey(it) && hasPrecursorInStock(inv, hm, allowL3Belief, it, 1)) {
+                    anyPureCraft = true;
+                    break;
+                }
+            }
+            if (!anyPureCraft && directTagLeaf.estimatedDagCost() < bestCost) {
+                bestCost = directTagLeaf.estimatedDagCost();
+                best = directTagLeaf;
+            }
+        }
+
+        // 3. Evaluate all members with local or L3 precursor readiness (up to 2 hops: e.g. birch_log -> birch_planks -> birch_slab)
+        boolean evaluatedAnyStocked = false;
+        for (Item cand : accepted) {
+            if (visiting.contains(cand)) continue;
+            if (!hasPrecursorInStock(inv, hm, allowL3Belief, cand, 2)) continue;
+            evaluatedAnyStocked = true;
+            PlanStep sub = resolveMissingRecursive(level, bot, cand, deficit, allowL3Belief, visiting, memo, depth);
+            if (sub.kind() != StepKind.UNREACHABLE && sub.estimatedDagCost() < bestCost) {
+                bestCost = sub.estimatedDagCost();
+                best = sub;
+            }
+        }
+
+        // 4. Zero-stock equivalence class fallback: evaluate one representative craftable member (or single item)
+        //    so multi-hop tag chains (e.g. #wooden_slabs -> #planks -> #logs) cleanly resolve to a tag-parameterized leaf!
+        if (!evaluatedAnyStocked && directTagLeaf == null) {
+            Item rep = pickRepresentativeCraftable(accepted, visiting);
+            if (rep != null) {
+                PlanStep sub = resolveMissingRecursive(level, bot, rep, deficit, allowL3Belief, visiting, memo, depth);
+                if (sub.kind() != StepKind.UNREACHABLE && sub.estimatedDagCost() < bestCost) {
+                    // Preserve tag-generality on zero-stock raw-gather leaves (never lock onto OAK_LOG!)
+                    if (isRawGatherLeaf(sub.kind())) {
+                        sub = generalizeRawGatherLeaf(sub);
+                    }
+                    bestCost = sub.estimatedDagCost();
+                    best = sub;
+                }
+            }
+        }
+
+        return best != null
+            ? best
+            : new PlanStep(StepKind.UNREACHABLE, null, null, null, deficit, null, 99.0, slot.ingredient());
+    }
+
+    private static boolean hasPrecursorInStock(
+        Inventory inv, HomesteadManager hm, boolean allowL3, Item item, int maxHops
+    ) {
+        if (countCarried(inv, item) > 0) return true;
+        if (allowL3 && hm.hasHomestead() && hm.getBelievedItemCount(item) > 0) return true;
+        if (maxHops <= 0) return false;
+
+        for (CraftRule r : CRAFT_BY_OUTPUT.getOrDefault(item, List.of())) {
+            if (isUnpackStorageCycleRule(r)) continue;
+            boolean hasAnyNonStickPrecursor = false;
+            boolean allSlotsHavePrecursor = true;
+            for (IngredientSlot s : r.ingredients()) {
+                boolean isStickOnly = s.acceptedItems().size() == 1 && s.acceptedItems().get(0) == Items.STICK;
+                if (countMatchingIngredient(inv, s.ingredient()) > 0
+                    || (allowL3 && hm.hasHomestead() && findAcceptedItemInL3(hm, s.acceptedItems()) != null)) {
+                    if (!isStickOnly) hasAnyNonStickPrecursor = true;
+                    continue;
+                }
+                boolean subFound = false;
+                if (maxHops > 1) {
+                    for (Item acc : s.acceptedItems()) {
+                        if (hasPrecursorInStock(inv, hm, allowL3, acc, maxHops - 1)) {
+                            subFound = true;
+                            if (!isStickOnly) hasAnyNonStickPrecursor = true;
+                            break;
+                        }
+                    }
+                }
+                if (!subFound) {
+                    allSlotsHavePrecursor = false;
+                }
+            }
+            if (allSlotsHavePrecursor || hasAnyNonStickPrecursor) return true;
+        }
+        for (SmeltRule sr : SMELT_BY_OUTPUT.getOrDefault(item, List.of())) {
+            if (countMatchingIngredient(inv, sr.inputIngredient()) > 0) return true;
+            if (allowL3 && hm.hasHomestead() && findAcceptedItemInL3(hm, sr.acceptedInputs()) != null) return true;
+        }
+        return false;
+    }
+
     @Nullable
-    private static Item findAcceptedItemInL3(HomesteadManager hm, List<Item> accepted) {
+    private static PlanStep classifyRawGatherLeafForIngredient(Ingredient ing, List<Item> accepted, int needed) {
+        if (accepted.isEmpty()) return null;
+        boolean allLogs = accepted.stream().allMatch(it -> new ItemStack(it).is(ItemTags.LOGS));
+        if (allLogs) {
+            return new PlanStep(StepKind.GATHER_WOOD, null, null, null, needed, null, 2.2, ing);
+        }
+        boolean allStoneMat = accepted.stream().allMatch(it -> new ItemStack(it).is(ItemTags.STONE_TOOL_MATERIALS)
+            || it == Items.COBBLESTONE || it == Items.COBBLED_DEEPSLATE);
+        if (allStoneMat) {
+            return new PlanStep(StepKind.EXPLORE_CAVE_MINE, null, null, null, needed, MineResource.COBBLESTONE, 2.6, ing);
+        }
+        boolean allWool = accepted.stream().allMatch(it -> new ItemStack(it).is(ItemTags.WOOL));
+        if (allWool) {
+            return new PlanStep(StepKind.SHEAR_SHEEP, null, null, null, needed, null, 3.5, ing);
+        }
+        boolean allSand = accepted.stream().allMatch(it -> new ItemStack(it).is(ItemTags.SAND));
+        if (allSand) {
+            return new PlanStep(StepKind.EXPLORE_CAVE_MINE, null, null, null, needed, MineResource.SAND, 3.2, ing);
+        }
+        if (accepted.size() == 1) {
+            PlanStep single = classifyRawGatherLeaf(accepted.get(0), needed);
+            if (single.kind() != StepKind.UNREACHABLE) {
+                return new PlanStep(single.kind(), null, null, single.targetItem(), single.targetCount(),
+                    single.mineResource(), single.estimatedDagCost(), ing);
+            }
+        }
+        return null;
+    }
+
+    private static boolean isRawGatherLeaf(StepKind kind) {
+        return kind == StepKind.GATHER_WOOD
+            || kind == StepKind.EXPLORE_CAVE_MINE
+            || kind == StepKind.SHEAR_SHEEP
+            || kind == StepKind.GATHER_STRING
+            || kind == StepKind.GATHER_FLINT
+            || kind == StepKind.GATHER_FEATHER
+            || kind == StepKind.GATHER_LEATHER;
+    }
+
+    private static PlanStep generalizeRawGatherLeaf(PlanStep step) {
+        if (step.kind() == StepKind.GATHER_WOOD && step.targetItem() != null) {
+            return new PlanStep(StepKind.GATHER_WOOD, null, null, null, step.targetCount(),
+                null, step.estimatedDagCost(), step.targetIngredient());
+        }
+        return step;
+    }
+
+    @Nullable
+    private static Item pickRepresentativeCraftable(List<Item> accepted, Set<Item> visiting) {
         for (Item it : accepted) {
-            if (hm.getBelievedItemCount(it) > 0) return it;
+            if (!visiting.contains(it) && (CRAFT_BY_OUTPUT.containsKey(it) || SMELT_BY_OUTPUT.containsKey(it))) {
+                return it;
+            }
+        }
+        for (Item it : accepted) {
+            if (!visiting.contains(it)) return it;
         }
         return null;
     }
 
     @Nullable
-    private static Item choosePreferredSubIngredient(List<Item> accepted) {
-        if (accepted.isEmpty()) return null;
+    private static Item findAcceptedItemInL3(HomesteadManager hm, List<Item> accepted) {
+        return findBestAcceptedItemInL3(hm, accepted);
+    }
+
+    @Nullable
+    private static Item findBestAcceptedItemInL3(HomesteadManager hm, List<Item> accepted) {
+        Item best = null;
+        int bestCount = 0;
         for (Item it : accepted) {
-            if (it == Items.COBBLESTONE || it == Items.OAK_PLANKS || it == Items.OAK_LOG
-                || it == Items.IRON_INGOT || it == Items.COAL || it == Items.WHITE_WOOL || it == Items.STICK) {
-                return it;
+            int c = hm.getBelievedItemCount(it);
+            if (c > bestCount) {
+                bestCount = c;
+                best = it;
             }
         }
-        return accepted.get(0);
+        return best;
     }
 
     @Nullable
@@ -494,11 +788,12 @@ public final class TechTreePlanner {
     // =========================================================================
 
     /**
-     * Tool-First Prerequisite Selector (Highest Craftable Tier First):
-     * Evaluates candidate tool tiers from highest -> lowest (e.g. Diamond -> Iron -> Stone -> Wood),
-     * verifies the tier's head material is actually present in carried + L3 stock (preventing wasted
-     * stick crafts for an unattainable tier), and returns the FIRST tier whose next DAG step is
-     * immediately actionable without recursing back into a forbidden raw gather loop.
+     * Continuous Cost-Discounted Tool-First Prerequisite Selector (Zero Magic Distance Cutoff):
+     * Evaluates all craftable/withdrawable tool tiers >= minTier on common currency:
+     *   NetScore(tier) = tierUtilityBonus(tier) - step.estimatedDagCost()
+     * where L3 withdrawals automatically carry Weber-Fechner logarithmic round-trip commute friction
+     * from {@link SubjectiveWorldView#estimateOneWayReturnTimeSec}. Near home, iron/diamond tools win;
+     * far in the wilderness, local stone/wood tools crafted from carried materials win naturally!
      */
     @Nullable
     public static PlanStep planHighestImmediateTool(
@@ -507,8 +802,12 @@ public final class TechTreePlanner {
         ensureIndexed(level);
         Inventory inv = bot.getInventory();
         HomesteadManager hm = bot.getController().getHomesteadManager();
+        PlanStep bestStep = null;
+        double bestNetScore = Double.NEGATIVE_INFINITY;
+
         for (Item toolItem : tiersHighToLow) {
-            if (HomesteadManager.toolTierScore(new ItemStack(toolItem)) < minTier) continue;
+            double tier = HomesteadManager.toolTierScore(new ItemStack(toolItem));
+            if (tier < minTier) continue;
             if (!hasHeadMaterialForTool(inv, hm, toolItem)) continue;
             PlanStep step = planForItem(level, bot, toolItem, 1, true);
             if (step.kind() == StepKind.ALREADY_HAVE) return null;
@@ -518,10 +817,15 @@ public final class TechTreePlanner {
                 || step.kind() == StepKind.USE_CRAFTING_TABLE
                 || step.kind() == StepKind.WITHDRAW_L3_CHEST
                 || step.kind() == StepKind.SMELT_IN_FURNACE) {
-                return step;
+                double tierBonus = 1.0 + 1.15 * (tier - 1.0);
+                double net = tierBonus - step.estimatedDagCost();
+                if (net > bestNetScore) {
+                    bestNetScore = net;
+                    bestStep = step;
+                }
             }
         }
-        return null;
+        return bestStep;
     }
 
     /**
@@ -539,13 +843,14 @@ public final class TechTreePlanner {
                 if (isStickOnly) continue;
 
                 int avail = countMatchingIngredient(inv, slot.ingredient());
+                WorldBeliefStore beliefs = hm.getBeliefStore();
                 for (Item acc : slot.acceptedItems()) {
-                    avail += hm.getBelievedItemCount(acc);
+                    avail += beliefs.countAvailable(acc) + beliefs.countInOwnedFurnaces(acc);
                     // Account for direct smeltable precursors (e.g., raw_iron / iron_ore -> iron_ingot)
                     for (SmeltRule sr : SMELT_BY_OUTPUT.getOrDefault(acc, List.of())) {
                         avail += countMatchingIngredient(inv, sr.inputIngredient());
                         for (Item rawIn : sr.acceptedInputs()) {
-                            avail += hm.getBelievedItemCount(rawIn);
+                            avail += beliefs.countAvailable(rawIn) + beliefs.countInOwnedFurnaces(rawIn);
                         }
                     }
                 }
@@ -746,31 +1051,254 @@ public final class TechTreePlanner {
 
     public static boolean hasCraftingTableAvailableOrCarried(ServerLevel level, AgentPlayer bot) {
         if (countCarried(bot.getInventory(), Items.CRAFTING_TABLE) > 0) return true;
-        net.minecraft.core.BlockPos ownedTable = bot.getController().getHomesteadManager().getOwnedCraftingTablePos();
-        if (ownedTable != null
-            && bot.blockPosition().distSqr(ownedTable) <= 48.0 * 48.0) {
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        if (shouldPreferHomeWorkstation(bot, hm, false)) {
             return true;
         }
-        return findNearbyBlock(level, bot.blockPosition(), 14, st -> st.is(net.minecraft.world.level.block.Blocks.CRAFTING_TABLE)) != null;
+        return hm.getBeliefStore().findUsableWorkstation(
+            level, bot, WorldBeliefStore.WorkstationKind.CRAFTING_TABLE, 14, null
+        ) != null;
     }
 
     public static boolean hasFurnaceAvailableOrCarried(ServerLevel level, AgentPlayer bot) {
         Inventory inv = bot.getInventory();
         if (countCarried(inv, Items.FURNACE) > 0 || countCarried(inv, Items.BLAST_FURNACE) > 0) return true;
-        net.minecraft.core.BlockPos ownedFurnace = bot.getController().getHomesteadManager().getOwnedFurnacePos();
-        if (ownedFurnace != null
-            && bot.blockPosition().distSqr(ownedFurnace) <= 48.0 * 48.0) {
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        if (shouldPreferHomeWorkstation(bot, hm, true)) {
             return true;
         }
-        return findNearbyBlock(level, bot.blockPosition(), 14,
-            st -> st.getBlock() instanceof net.minecraft.world.level.block.AbstractFurnaceBlock) != null;
+        return hm.getBeliefStore().findUsableWorkstation(
+            level, bot, WorldBeliefStore.WorkstationKind.FURNACE_ANY, 14, null
+        ) != null;
+    }
+
+    /** Vanilla furnace-equivalent cook ticks per item (ratio burnDuration/200 is invariant across Furnace/Blast/Smoker!). */
+    public static final int FURNACE_COOK_TICKS_PER_ITEM = 200;
+
+    public record FurnaceFuelAssessment(
+        int requiredBurnTicks,
+        int loadedBurnTicksAfter,
+        int remainingDeficitTicks,
+        int totalInsertedCount,
+        boolean slot1AtStackCap,
+        boolean genuineFuelShortage
+    ) {}
+
+    /** Single canonical furnace fuel predicate shared by both TechTreePlanner and AutonomyEngine (zero mismatch!). */
+    public static boolean isUsableFurnaceFuel(ItemStack st) {
+        if (st == null || st.isEmpty()) return false;
+        if (st.is(Items.COAL) || st.is(Items.CHARCOAL) || st.is(Items.STICK)) return true;
+        if (st.is(ItemTags.PLANKS) || st.is(ItemTags.LOGS_THAT_BURN)) return true;
+        // Fallback for headless unit tests where DataPack tags are unbound (excludes non-flammable Nether stems/planks)
+        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
+        if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
+        return id.endsWith("_planks") || id.endsWith("_log") || id.endsWith("_wood");
+    }
+
+    public static boolean isBurnableLogItem(ItemStack st) {
+        if (st == null || st.isEmpty()) return false;
+        if (st.is(ItemTags.LOGS_THAT_BURN)) return true;
+        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
+        if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
+        return id.endsWith("_log") || id.endsWith("_wood");
+    }
+
+    public static boolean isBurnablePlanksItem(ItemStack st) {
+        if (st == null || st.isEmpty()) return false;
+        if (st.is(ItemTags.PLANKS)) return true;
+        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
+        if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
+        return id.endsWith("_planks");
+    }
+
+    /** Exact vanilla burn duration in ticks via MC 1.21.4 FuelValues (with deterministic headless fallback). */
+    public static int burnDurationTicks(@Nullable ServerLevel level, ItemStack st) {
+        if (st == null || st.isEmpty()) return 0;
+        if (level != null) {
+            return Math.max(0, level.fuelValues().burnDuration(st));
+        }
+        if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) return 1600;
+        if (isBurnablePlanksItem(st) || isBurnableLogItem(st)) return 300;
+        if (st.is(Items.STICK)) return 100;
+        return 0;
+    }
+
+    /** Energy-density preference tier when slot 1 is empty: Coal/Charcoal > Planks > Logs > Sticks. */
+    public static int fuelPriorityTier(ItemStack st) {
+        if (st == null || st.isEmpty()) return -1;
+        if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) return 4;
+        if (isBurnablePlanksItem(st)) return 3;
+        if (isBurnableLogItem(st)) return 2;
+        if (st.is(Items.STICK)) return 1;
+        return 0;
+    }
+
+    /**
+     * Sums effective burn ticks across inventory slots, counting each burnable log at its 2x2-crafted plank
+     * yield (4 planks * 300t = 1200t) so thermodynamic checks never underestimate carried wood!
+     */
+    public static int estimateEffectiveCarriedFuelBurnTicks(List<ItemStack> slots, ToIntFunction<ItemStack> burnDurationFn) {
+        int total = 0;
+        for (ItemStack st : slots) {
+            if (!isUsableFurnaceFuel(st)) continue;
+            if (isBurnableLogItem(st)) {
+                total += st.getCount() * 1200;
+            } else {
+                total += st.getCount() * Math.max(0, burnDurationFn.applyAsInt(st));
+            }
+        }
+        return total;
+    }
+
+    public static int estimateEffectiveCarriedFuelBurnTicks(Inventory inv, ToIntFunction<ItemStack> burnDurationFn) {
+        List<ItemStack> slots = new ArrayList<>(36);
+        for (int i = 0; i < 36; i++) slots.add(inv.getItem(i));
+        return estimateEffectiveCarriedFuelBurnTicks(slots, burnDurationFn);
+    }
+
+    /** Converts just enough burnable logs into planks (4x burn value: 300t -> 1200t per log!) for smelting fuel. */
+    public static boolean tryConvertLogsToPlanksForFuel(ServerLevel level, AgentPlayer bot, int neededBurnTicks) {
+        if (neededBurnTicks <= 0) return false;
+        ensureIndexed(level);
+        Inventory inv = bot.getInventory();
+        int logsNeeded = Math.max(1, Math.min(16, (neededBurnTicks + 1199) / 1200));
+        boolean craftedAny = false;
+        for (int k = 0; k < logsNeeded && countCarriedTag(inv, ItemTags.LOGS_THAT_BURN) >= 1; k++) {
+            boolean stepDone = false;
+            for (var entry : CRAFT_BY_OUTPUT.entrySet()) {
+                Item outItem = entry.getKey();
+                if (!isBurnablePlanksItem(outItem.getDefaultInstance())) continue;
+                for (CraftRule r : entry.getValue()) {
+                    if (!r.requires3x3Table() && executeCraftRule(level, bot, r)) {
+                        stepDone = true;
+                        craftedAny = true;
+                        break;
+                    }
+                }
+                if (stepDone) break;
+            }
+            if (!stepDone) break;
+        }
+        return craftedAny;
+    }
+
+    /**
+     * Exact Thermodynamic Furnace Fuel Loader:
+     * 1. Tops up slot 1 (even while lit or partially filled!) to cover {@code inputCount * 200} burn ticks in one go
+     *    without over-loading excess fuel;
+     * 2. Distinguishes physical stack-cap saturation ({@code slot1AtStackCap = true}, e.g. 64 sticks smelting 64 ore)
+     *    from genuine fuel shortage ({@code genuineFuelShortage = true} -> collapses cleanly into wood/fuel gathering!).
+     */
+    public static FurnaceFuelAssessment topUpFurnaceFuelThermodynamic(
+        int inputCount,
+        ItemStack[] slot1Ref,
+        int estimatedLitRemainingTicks,
+        List<ItemStack> invSlots,
+        ToIntFunction<ItemStack> burnDurationFn
+    ) {
+        int requiredBurnTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
+        ItemStack slot1 = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
+        int slot1UnitBurn = (!slot1.isEmpty() && isUsableFurnaceFuel(slot1))
+            ? Math.max(0, burnDurationFn.applyAsInt(slot1))
+            : 0;
+        int loadedTicks = Math.max(0, estimatedLitRemainingTicks) + (slot1.isEmpty() ? 0 : slot1.getCount() * slot1UnitBurn);
+        int totalInserted = 0;
+
+        while (loadedTicks < requiredBurnTicks) {
+            int deficit = requiredBurnTicks - loadedTicks;
+            if (!slot1.isEmpty()) {
+                int cap = slot1.getMaxStackSize() - slot1.getCount();
+                if (cap <= 0 || slot1UnitBurn <= 0) break;
+                int matchIdx = -1;
+                for (int i = 0; i < invSlots.size(); i++) {
+                    ItemStack st = invSlots.get(i);
+                    if (!st.isEmpty() && ItemStack.isSameItemSameComponents(slot1, st)) {
+                        matchIdx = i;
+                        break;
+                    }
+                }
+                if (matchIdx < 0) break;
+                ItemStack src = invSlots.get(matchIdx);
+                int needUnits = (deficit + slot1UnitBurn - 1) / slot1UnitBurn;
+                int take = Math.min(needUnits, Math.min(cap, src.getCount()));
+                if (take <= 0) break;
+                slot1.grow(take);
+                src.shrink(take);
+                totalInserted += take;
+                loadedTicks += take * slot1UnitBurn;
+            } else {
+                int bestIdx = -1;
+                int bestTier = -1;
+                int bestBurn = -1;
+                int bestCount = -1;
+                for (int i = 0; i < invSlots.size(); i++) {
+                    ItemStack st = invSlots.get(i);
+                    if (!isUsableFurnaceFuel(st)) continue;
+                    int burn = burnDurationFn.applyAsInt(st);
+                    if (burn <= 0) continue;
+                    int tier = fuelPriorityTier(st);
+                    if (tier > bestTier || (tier == bestTier && (burn > bestBurn || (burn == bestBurn && st.getCount() > bestCount)))) {
+                        bestTier = tier;
+                        bestBurn = burn;
+                        bestCount = st.getCount();
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx < 0) break;
+                ItemStack src = invSlots.get(bestIdx);
+                int cap = src.getMaxStackSize();
+                int needUnits = (deficit + bestBurn - 1) / bestBurn;
+                int take = Math.min(needUnits, Math.min(cap, src.getCount()));
+                if (take <= 0) break;
+                slot1 = src.copyWithCount(take);
+                slot1UnitBurn = bestBurn;
+                src.shrink(take);
+                totalInserted += take;
+                loadedTicks += take * bestBurn;
+            }
+        }
+
+        if (slot1Ref != null && slot1Ref.length > 0) {
+            slot1Ref[0] = slot1;
+        }
+        int remDeficit = Math.max(0, requiredBurnTicks - loadedTicks);
+        boolean slot1AtCap = !slot1.isEmpty() && slot1.getCount() >= slot1.getMaxStackSize();
+        int remainingInvBurn = estimateEffectiveCarriedFuelBurnTicks(invSlots, burnDurationFn);
+        boolean genuineShortage = (remDeficit > 0) && !slot1AtCap && (remainingInvBurn < remDeficit);
+        return new FurnaceFuelAssessment(requiredBurnTicks, loadedTicks, remDeficit, totalInserted, slot1AtCap, genuineShortage);
+    }
+
+    @Nullable
+    private static Item findUsableFuelInL3(HomesteadManager hm) {
+        if (hm == null) return null;
+        if (hm.selectOwnedStorageContaining(Items.COAL) != null) return Items.COAL;
+        if (hm.selectOwnedStorageContaining(Items.CHARCOAL) != null) return Items.CHARCOAL;
+        Map<String, Integer> stock = hm.getBelievedStockSnapshot();
+        for (Map.Entry<String, Integer> e : stock.entrySet()) {
+            if (e.getValue() == null || e.getValue() <= 0) continue;
+            String k = e.getKey();
+            if (k.startsWith("crimson_") || k.startsWith("warped_")) continue;
+            if (k.endsWith("_planks") || k.endsWith("_log")) {
+                var loc = net.minecraft.resources.ResourceLocation.tryParse(k.contains(":") ? k : "minecraft:" + k);
+                if (loc != null && BuiltInRegistries.ITEM.containsKey(loc)) {
+                    Item it = BuiltInRegistries.ITEM.getValue(loc);
+                    if (hm.selectOwnedStorageContaining(it) != null) return it;
+                }
+            }
+        }
+        return null;
     }
 
     public static boolean hasAnySmeltFuel(Inventory inv) {
-        return countCarried(inv, Items.COAL) > 0
-            || countCarried(inv, Items.CHARCOAL) > 0
-            || countCarriedTag(inv, ItemTags.PLANKS) >= 3
-            || countCarriedTag(inv, ItemTags.LOGS_THAT_BURN) >= 2;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!isUsableFurnaceFuel(st)) continue;
+            if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) return true;
+            if (st.is(ItemTags.PLANKS) && countCarriedTag(inv, ItemTags.PLANKS) >= 2) return true;
+            if (st.is(ItemTags.LOGS_THAT_BURN) && countCarriedTag(inv, ItemTags.LOGS_THAT_BURN) >= 1) return true;
+            if (st.is(Items.STICK) && countCarried(inv, Items.STICK) >= 4) return true;
+        }
+        return false;
     }
 
     @Nullable
@@ -807,6 +1335,15 @@ public final class TechTreePlanner {
         return total;
     }
 
+    /** Counts matching items currently equipped in armor slots (HEAD/CHEST/LEGS/FEET) so crafted armor isn't double-crafted. */
+    public static int countEquippedArmor(Inventory inv, Item item) {
+        int total = 0;
+        for (ItemStack st : inv.armor) {
+            if (!st.isEmpty() && st.is(item)) total += st.getCount();
+        }
+        return total;
+    }
+
     public static int countCarriedTag(Inventory inv, TagKey<Item> tag) {
         int total = 0;
         for (int i = 0; i < 36; i++) {
@@ -817,20 +1354,69 @@ public final class TechTreePlanner {
         return total;
     }
 
+    /**
+     * Value-Conservation Invariant for Smelting Edges:
+     * Rejects destructive equipment-salvage smelting recipes (e.g. tools/weapons/armor/horse armor -> 1 nugget)
+     * from ever entering the reverse-DAG planner as material production edges.
+     */
+    public static boolean isDestructiveGearSalvageSmelt(List<Item> acceptedInputs, Item outputItem) {
+        if (acceptedInputs == null || acceptedInputs.isEmpty()) return false;
+        boolean allGear = true;
+        for (Item it : acceptedInputs) {
+            ItemStack probe = new ItemStack(it);
+            boolean isGear = probe.isDamageableItem()
+                || it == Items.IRON_HORSE_ARMOR
+                || it == Items.GOLDEN_HORSE_ARMOR;
+            if (!isGear) {
+                allGear = false;
+                break;
+            }
+        }
+        return allGear;
+    }
+
+    /**
+     * Equipment Safety Guard for Crafting & Smelting Consumption:
+     * Protects enchanted items, active essential role slots, and healthy damageable tools/weapons/armor
+     * from ever being consumed as raw ingredients or fed into a furnace input slot!
+     */
+    public static boolean isSafeConsumableIngredient(
+        ItemStack st, int slot, @Nullable Set<Integer> essentialSlots
+    ) {
+        if (st == null || st.isEmpty()) return false;
+        if (st.isEnchanted()) return false;
+        if (st.isDamageableItem()) {
+            if (essentialSlots != null && essentialSlots.contains(slot)) return false;
+            int max = Math.max(1, st.getMaxDamage());
+            int rem = Math.max(0, max - st.getDamageValue());
+            // Never consume healthy tools/armor/weapons (>10% durability remaining) as raw ingredients
+            if ((double) rem / max > 0.10) return false;
+        }
+        return true;
+    }
+
     public static int countMatchingIngredient(Inventory inv, Ingredient ing) {
+        Set<Integer> essential = (inv.player instanceof AgentPlayer bot)
+            ? HomesteadManager.computeEssentialCarrySlots(bot)
+            : null;
         int total = 0;
         for (int i = 0; i < 36; i++) {
             ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && ing.test(st)) total += st.getCount();
+            if (!st.isEmpty() && ing.test(st) && isSafeConsumableIngredient(st, i, essential)) {
+                total += st.getCount();
+            }
         }
         return total;
     }
 
     private static void consumeMatchingIngredient(Inventory inv, Ingredient ing, int needed) {
+        Set<Integer> essential = (inv.player instanceof AgentPlayer bot)
+            ? HomesteadManager.computeEssentialCarrySlots(bot)
+            : null;
         int rem = needed;
         for (int i = 0; i < 36 && rem > 0; i++) {
             ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && ing.test(st)) {
+            if (!st.isEmpty() && ing.test(st) && isSafeConsumableIngredient(st, i, essential)) {
                 int take = Math.min(rem, st.getCount());
                 st.shrink(take);
                 rem -= take;

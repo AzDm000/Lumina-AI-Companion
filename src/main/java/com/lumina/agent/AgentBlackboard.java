@@ -60,7 +60,7 @@ public final class AgentBlackboard {
     public float retreatHp = 7.0f;
     public float acceptableHpAfterFall = 10.0f; // Minimum HP allowed after an intentional damaging jump-drop
     public boolean ignoreUnreachableFlying = true;
-    public boolean autoIronGolemPillar = true;
+    public boolean allowVerticalCombatPillar = true;
     public boolean autoBoatCrossing = true;
     public boolean allowHelperBlocks = true;
 

@@ -51,6 +51,7 @@ public final class FallMitigation {
     private Strategy activeStrategy = Strategy.NONE;
     private BlockPos placedBlockPos = null;
     private int pickupWaitTicks = 0;
+    private int recoveryElapsedTicks = 0;
     private int boatDismountTicks = 0;
     private int lastWindChargeTick = -100;
 
@@ -168,6 +169,7 @@ public final class FallMitigation {
         activeStrategy = Strategy.NONE;
         placedBlockPos = null;
         pickupWaitTicks = 0;
+        recoveryElapsedTicks = 0;
         boatDismountTicks = 0;
     }
 
@@ -197,7 +199,8 @@ public final class FallMitigation {
                 BlockState state = level.getBlockState(placedBlockPos);
                 boolean isRecoverable = state.is(Blocks.WATER) || state.is(Blocks.POWDER_SNOW);
                 double distSq = bot.position().distanceToSqr(Vec3.atCenterOf(placedBlockPos));
-                if (isRecoverable && distSq <= MovementPhysics.BLOCK_INTERACT_REACH * MovementPhysics.BLOCK_INTERACT_REACH) {
+                double reachSq = MovementPhysics.BLOCK_INTERACT_REACH * MovementPhysics.BLOCK_INTERACT_REACH;
+                if (isRecoverable && distSq <= reachSq) {
                     int emptySlot = findHotbarItem(bot.getInventory(), Items.BUCKET);
                     if (emptySlot >= 0) {
                         BlockPos target = placedBlockPos;
@@ -216,13 +219,21 @@ public final class FallMitigation {
                             }
                             EphemeralBlockTracker.markRemoved(level, target);
                             placedBlockPos = null;
+                            recoveryElapsedTicks = 0;
                             activeStrategy = Strategy.NONE;
                         });
+                        if (++recoveryElapsedTicks > 25) {
+                            placedBlockPos = null;
+                            recoveryElapsedTicks = 0;
+                            activeStrategy = Strategy.NONE;
+                        }
                         return true;
                     }
                 }
-                if (!isRecoverable || distSq > 25.0) {
+                // Eliminates 4.4m..5.0m soft-deadlock band: abandon immediately when outside reach or timed out
+                if (!isRecoverable || distSq > reachSq || ++recoveryElapsedTicks > 25) {
                     placedBlockPos = null;
+                    recoveryElapsedTicks = 0;
                     activeStrategy = Strategy.NONE;
                 }
             }

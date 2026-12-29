@@ -563,11 +563,12 @@ public final class CombatBehavior {
         int neededClearance = targetBelief != null ? targetBelief.profile.recommendedVerticalClearanceBlocks(target) : 3;
         double safeElevationDelta = Math.max(2.0, neededClearance - 0.8);
         double arenaPhi = ctrl.getWorldView().sampleAnthropicPotential(level, bot.blockPosition());
-        if (bb.autoIronGolemPillar && favorsPillar && arenaPhi < 0.40
+        if (bb.allowVerticalCombatPillar && favorsPillar && arenaPhi < 0.40
             && !bot.isInWater() && bot.onGround()
             && (bot.getY() - target.getY()) < safeElevationDelta
             && bot.distanceTo(target) < 6.0
             && MovementPhysics.selectBestPillarOption(level, bot, bot.blockPosition(), bot.getY(), 0.90) != null) {
+            activeCombatUuid = null;
             tc.stopBlocking(bot);
             ctrl.setPillarUp(neededClearance, null, "tactic_vertical_escape_pillar");
             return;
@@ -655,15 +656,8 @@ public final class CombatBehavior {
             }
         }
 
-        // If target is NOT visible right now and hold-angle finished, switch cleanly to SEEK_LOS
-        // EXCEPT when intentionally turning our back to sprint-disengage (DISENGAGE_COVER / preferEatSeparation)!
-        if (!visibleNow && targetBelief != null
-            && stance != TacticalCombatSystem.CombatStance.DISENGAGE_COVER && !preferEatSeparation) {
-            cancelRangedDraw();
-            submitSeekLos(arbiter, targetBelief);
-            return;
-        }
-
+        // Corner-push evaluation MUST run BEFORE !visibleNow SEEK_LOS short-circuit so an enemy hiding behind a
+        // corner after >=2 empty holds or low HP triggers an aggressive melee push instead of unreachable dead code!
         if (!suppressMainHand && isRangedMode && !canHitPhysically) {
             boolean enemyWeakened = targetBelief != null
                 && ("hurt".equals(targetBelief.estimatedHpBand()) || "critical".equals(targetBelief.estimatedHpBand()));
@@ -679,6 +673,15 @@ public final class CombatBehavior {
                     stance = tc.evaluateStance(bot, target, choice.mode(), reachDist, tbb, bb);
                 }
             }
+        }
+
+        // If target is NOT visible right now and hold-angle finished, switch cleanly to SEEK_LOS
+        // EXCEPT when intentionally turning our back to sprint-disengage (DISENGAGE_COVER / preferEatSeparation)!
+        if (!visibleNow && targetBelief != null
+            && stance != TacticalCombatSystem.CombatStance.DISENGAGE_COVER && !preferEatSeparation) {
+            cancelRangedDraw();
+            submitSeekLos(arbiter, targetBelief);
+            return;
         }
 
         final WeaponArsenal.WeaponChoice finalChoice = choice;
@@ -772,35 +775,44 @@ public final class CombatBehavior {
                 case KITE_POKE -> 4.6;
                 case DISENGAGE_COVER -> 8.5;
             };
-            arbiter.submit(ChannelArbiter.Channel.MOVE, 65, 0, "combat_move", () -> {
-                if (!canHitPhysically && reachDist <= 4.5) {
-                    ctrl.navigateToward(target.blockPosition(), false, false);
-                    return;
-                }
+            // Phase 1 Plan -> Phase 2 Commit: decide pathfinder navigation vs context-steering BEFORE arbiter.commit()!
+            if (bot.position().distanceToSqr(lastSteerCheckPos) < 0.04) {
+                steeringStuckTicks++;
+            } else {
+                steeringStuckTicks = 0;
+                lastSteerCheckPos = bot.position();
+            }
+
+            if (!canHitPhysically && reachDist <= 4.5) {
+                ctrl.navigateToward(target.blockPosition(), false, false);
+            } else {
                 BlockPos eqsGoal = (reachDist > 4.2 || finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER)
                     ? tc.pickTacticalMovePos(bot, target, finalStance, desiredDist, finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER, bb)
                     : null;
                 BlockPos navGoal = eqsGoal != null ? eqsGoal : target.blockPosition();
-                Vec3 lookahead = (reachDist > 3.1 || eqsGoal != null) ? ctrl.computePathLookaheadDir(navGoal) : null;
-
-                if (bot.position().distanceToSqr(lastSteerCheckPos) < 0.04) {
-                    steeringStuckTicks++;
-                } else {
-                    steeringStuckTicks = 0;
-                    lastSteerCheckPos = bot.position();
-                }
                 if (steeringStuckTicks > 18 && reachDist > 3.6) {
                     ctrl.navigateToward(navGoal, false, false);
-                    return;
+                } else {
+                    boolean wantCritJump = !suppressMainHand && !bot.isBlocking() && canHitPhysically && reachDist <= 3.15
+                        && attackCooldownTicks == 0
+                        && (finalStance == TacticalCombatSystem.CombatStance.PRESSURE || comboFollowUpTicks > 0 || tc.isPvpDesperationBurst())
+                        && bot.onGround()
+                        && Pathfinder.hasJumpHeadClearance(bot.serverLevel(), bot.blockPosition());
+                    arbiter.submit(ChannelArbiter.Channel.MOVE, 65, 0, "combat_move", () -> {
+                        Vec3 lookahead = (reachDist > 3.1 || eqsGoal != null) ? ctrl.computePathLookaheadDir(navGoal) : null;
+                        boolean preferCover = finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER || bb.effectiveCoverBias() > 0.35;
+                        Vec3 steerDir = tc.computeContextSteeringVector(
+                            bot, tbb, target, finalStance, desiredDist, bb.effectiveRiskTolerance(), preferCover, lookahead, bb
+                        );
+                        boolean sprintNow = !bot.isBlocking() && !tc.isFeintSneaking() && spacingFeintTicks == 0 && sprintResetTicks == 0;
+                        ctrl.moveAlongWorldVector(steerDir, sprintNow, tc.isFeintSneaking());
+                        if (wantCritJump && bot.onGround()) {
+                            bot.jumpFromGround();
+                        }
+                        tc.maybePhaseTimedBowJuke(bot, target, reachDist, safelyElevated);
+                    });
                 }
-
-                boolean preferCover = finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER || bb.effectiveCoverBias() > 0.35;
-                Vec3 steerDir = tc.computeContextSteeringVector(
-                    bot, tbb, target, finalStance, desiredDist, bb.effectiveRiskTolerance(), preferCover, lookahead, bb
-                );
-                ctrl.moveAlongWorldVector(steerDir, !bot.isBlocking() && !tc.isFeintSneaking() && spacingFeintTicks == 0, tc.isFeintSneaking());
-                tc.maybePhaseTimedBowJuke(bot, target, reachDist, safelyElevated);
-            });
+            }
         }
     }
 
@@ -813,14 +825,7 @@ public final class CombatBehavior {
         TacticalBlackboard tbb,
         TacticalCombatSystem tc
     ) {
-        if ((finalStance == TacticalCombatSystem.CombatStance.PRESSURE || comboFollowUpTicks > 0 || tc.isPvpDesperationBurst())
-            && !safelyElevated && bot.onGround()
-            && Pathfinder.hasJumpHeadClearance(bot.serverLevel(), bot.blockPosition())) {
-            bot.jumpFromGround();
-        }
-        if (!safelyElevated && sprintResetTicks == 0 && bot.zza > 0.2f) {
-            bot.setSprinting(true);
-        }
+        // Pure MAINHAND channel action: never mutates MOVE channel (jump/sprint) inside MAINHAND commit!
         bot.swing(InteractionHand.MAIN_HAND, true);
         if (connectsHit) {
             boolean wasTargetBlocking = tbb.perceptionQueue.isPerceivedRaisingShield(target.getUUID(), System.currentTimeMillis());
@@ -1160,13 +1165,20 @@ public final class CombatBehavior {
             : bot.getMainHandItem();
         boolean isPreloadedCrossbow = choice.mode() == WeaponArsenal.WeaponMode.SHOOT_CROSSBOW
             && plannedStack.getItem() instanceof CrossbowItem && CrossbowItem.isCharged(plannedStack);
+        boolean isTridentThrow = choice.mode() == WeaponArsenal.WeaponMode.THROW_TRIDENT;
 
-        if (bot.isInWater() && !isPreloadedCrossbow) {
+        // Bow and uncharged Crossbow suffer severe drag in water -> prefer shore;
+        // Trident fights natively in water (Impaling + zero water projectile drag)!
+        if (bot.isInWater() && !isPreloadedCrossbow && !isTridentThrow) {
             BlockPos shore = ctrl.findNearestSafeShore(bot.serverLevel(), bot.blockPosition(), 4);
             if (shore != null && (bot.horizontalCollision || bot.blockPosition().distSqr(shore) <= 9.0)) {
                 cancelRangedDraw();
+                Vec3 shoreVec = Vec3.atBottomCenterOf(shore);
+                arbiter.submit(ChannelArbiter.Channel.LOOK, 76, 1, "ranged_shore_exit_look",
+                    () -> ctrl.getGaze().trackPoint(bot, shoreVec.add(0.0, bot.getEyeHeight() * 0.8, 0.0), 0.90f, false));
                 arbiter.submit(ChannelArbiter.Channel.MOVE, 76, 3, "ranged_shore_exit", () -> {
-                    ctrl.moveDirectlyToward(Vec3.atBottomCenterOf(shore));
+                    ctrl.getMovementExecutor().clear();
+                    ctrl.moveAlongWorldVector(shoreVec.subtract(bot.position()), true, false);
                     bot.setJumping(true);
                 });
                 return;
@@ -1202,6 +1214,9 @@ public final class CombatBehavior {
                     bot.zza = 0.0f;
                     bot.xxa = 0.0f;
                     bot.setSprinting(false);
+                    if (bot.isInWater()) {
+                        bot.setJumping(bot.isEyeInFluid(net.minecraft.tags.FluidTags.WATER));
+                    }
                 });
             } else {
                 arbiter.submit(ChannelArbiter.Channel.MOVE, 66, 0, "ranged_kite", () -> {
@@ -1210,6 +1225,9 @@ public final class CombatBehavior {
                         bot, tbb, target, stance, 9.5, bb.effectiveRiskTolerance(), preferCoverPeek, null, bb
                     );
                     ctrl.moveAlongWorldVector(steerDir, false, tc.isFeintSneaking());
+                    if (bot.isInWater()) {
+                        bot.setJumping(bot.isEyeInFluid(net.minecraft.tags.FluidTags.WATER) || bot.getY() < target.getY() - 0.35);
+                    }
                     tc.maybePhaseTimedBowJuke(bot, target, reachDist, safelyElevated);
                 });
             }
@@ -1343,17 +1361,16 @@ public final class CombatBehavior {
         arbiter.submit(ChannelArbiter.Channel.LOOK, 64, 0, "seek_los_look",
             () -> ctrl.getTacticalCombat().smoothLookAt(bot, horizontalCorner));
 
-        arbiter.submit(ChannelArbiter.Channel.MOVE, 64, 0, "seek_los_move", () -> {
-            if (peekSampleCooldown > 0) peekSampleCooldown--;
-            boolean reachedCached = cachedPeekPos != null
-                && bot.position().distanceToSqr(Vec3.atBottomCenterOf(cachedPeekPos)) <= 2.25;
-            if (cachedPeekPos == null || peekSampleCooldown == 0 || reachedCached) {
-                cachedPeekPos = findBestInfoGainWaypoint(refPos, shadowAnchor);
-                peekSampleCooldown = 14;
-            }
-            BlockPos dest = cachedPeekPos != null ? cachedPeekPos : BlockPos.containing(shadowAnchor);
-            ctrl.navigateToward(dest, false, false);
-        });
+        // Phase 1 Plan -> Phase 2 Commit: submit navigation intents cleanly before arbiter.commit()!
+        if (peekSampleCooldown > 0) peekSampleCooldown--;
+        boolean reachedCached = cachedPeekPos != null
+            && bot.position().distanceToSqr(Vec3.atBottomCenterOf(cachedPeekPos)) <= 2.25;
+        if (cachedPeekPos == null || peekSampleCooldown == 0 || reachedCached) {
+            cachedPeekPos = findBestInfoGainWaypoint(refPos, shadowAnchor);
+            peekSampleCooldown = 14;
+        }
+        BlockPos dest = cachedPeekPos != null ? cachedPeekPos : BlockPos.containing(shadowAnchor);
+        ctrl.navigateToward(dest, false, false);
     }
 
     /**

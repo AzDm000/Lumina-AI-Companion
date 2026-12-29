@@ -75,7 +75,25 @@ public final class SubjectiveWorldView {
     }
 
     private boolean isOwnedHomesteadBlock(BlockPos pos) {
-        return homesteadManager != null && homesteadManager.isOwnedBlockPos(pos);
+        return homesteadManager != null
+            && (homesteadManager.isOwnedBlockPos(pos) || homesteadManager.isInsideOwnedEnvelope(pos));
+    }
+
+    /** True if a HomeGravityField node represents Deepseek's own homestead (home gravity, NOT another player's claim). */
+    public static boolean isSelfHomesteadHomeNode(@Nullable AgentConfig.HomeNode node) {
+        return node != null && node.name != null && "homestead".equalsIgnoreCase(node.name);
+    }
+
+    /** Invalidates cached 4x4x4 anthropic potential cells around a modified homestead footprint. */
+    public void invalidateAnthropicCacheNear(BlockPos center, int radius) {
+        int r = Math.max(4, Math.min(24, radius));
+        for (int dx = -r; dx <= r; dx += 4) {
+            for (int dy = -8; dy <= 8; dy += 4) {
+                for (int dz = -r; dz <= r; dz += 4) {
+                    anthropicCache.remove(packGrid4(center.getX() + dx, center.getY() + dy, center.getZ() + dz));
+                }
+            }
+        }
     }
 
     public record SuspicionZone(BlockPos center, double radius, long expireAtMs) {}
@@ -98,9 +116,47 @@ public final class SubjectiveWorldView {
     // Ecological harvest-depletion repulsion field (prevents clear-cutting local sectors!)
     private final Map<Long, Long> harvestedSectorMs = new ConcurrentHashMap<>();
     private static final long HARVEST_DEPLETION_TAU_MS = 12 * 60 * 1000L;
+
+    // Lightweight Online Bellman Return-Time Field (16x16 horizontal sectors, zero X-ray, O(1) update)
+    private record ReturnTimeEntry(double seconds, long updatedAtMs) {}
+    private static final long RETURN_TIME_TAU_MS = 12 * 60 * 1000L;
+    private static final int MAX_RETURN_TIME_SECTORS = 512;
+    private final Map<Long, ReturnTimeEntry> returnTimeField = new ConcurrentHashMap<>();
+    @Nullable private BlockPos returnTimeHomeAnchor = null;
+    private String returnTimeDim = "";
+    private long lastWalkSectorKey = Long.MIN_VALUE;
+    private long lastWalkSectorEnterMs = 0L;
+
+    private final LocalVoxelGrid voxelGrid = new LocalVoxelGrid();
+    private final CaveTopologyGraph topologyGraph = new CaveTopologyGraph();
+    private LocalVoxelGrid.NbvResult lastNbv = LocalVoxelGrid.NbvResult.EMPTY;
+    private int ddaTickPhase = 0;
     private String activeDimension = "";
     @Nullable private BlockPos lastIntrusionAlertPos = null;
     private long lastIntrusionAlertMs = 0L;
+
+    public LocalVoxelGrid getVoxelGrid() {
+        return voxelGrid;
+    }
+
+    public CaveTopologyGraph getTopologyGraph() {
+        return topologyGraph;
+    }
+
+    public LocalVoxelGrid.NbvResult getLastNbv() {
+        return lastNbv;
+    }
+
+    /** Updates the local 1x1x1 voxel grid immediately when the bot itself breaks or places a block. */
+    public void onObservedBlockMutated(ServerLevel level, BlockPos pos) {
+        if (pos == null) return;
+        if (voxelGrid.inBounds(pos.getX(), pos.getY(), pos.getZ())) {
+            int cls = classifyBlockForVoxelGrid(level, pos, level.getBlockState(pos));
+            int state = toGridState(cls);
+            voxelGrid.setState(pos.getX(), pos.getY(), pos.getZ(), state);
+        }
+        invalidateAnthropicAround(pos);
+    }
 
     public void recordSustainableHarvest(BlockPos pos) {
         if (pos == null) return;
@@ -126,6 +182,9 @@ public final class SubjectiveWorldView {
             unobservedOverlay.clear();
             anthropicCache.clear();
             suspicionZones.clear();
+            voxelGrid.clear();
+            topologyGraph.clear();
+            lastNbv = LocalVoxelGrid.NbvResult.EMPTY;
         }
     }
 
@@ -134,6 +193,9 @@ public final class SubjectiveWorldView {
         unobservedOverlay.clear();
         anthropicCache.clear();
         suspicionZones.clear();
+        voxelGrid.clear();
+        topologyGraph.clear();
+        lastNbv = LocalVoxelGrid.NbvResult.EMPTY;
     }
 
     public static long packSector8(int blockX, int blockY, int blockZ) {
@@ -218,7 +280,7 @@ public final class SubjectiveWorldView {
         if (seenNow) {
             unobservedOverlay.remove(pos.asLong());
             markSectorSeen(pos.getX(), pos.getY(), pos.getZ(), now);
-            invalidateAnthropicAround(pos);
+            onObservedBlockMutated(level, pos);
             return;
         }
 
@@ -240,8 +302,11 @@ public final class SubjectiveWorldView {
     }
 
     /**
-     * Periodic FOV sweep (run at 4-5Hz, <0.15ms): marks visible 8x8x8 sectors as Known and checks
-     * whether any unobserved overlay cells just entered sight to trigger cognitive SurpriseEvents.
+     * 20Hz Amortized 3D Amanatides-Woo DDA Voxel Perception & Surprise Reconciliation (< 0.4ms/tick):
+     * - Maintains a 33x25x33 2-bit sliding occupancy grid (UNKNOWN / FREE / OCCUPIED / HAZARD) via 32 zero-GC
+     *   3D DDA rays per tick across full [-85, 85] pitch range.
+     * - Every 4th tick (5Hz), updates coarse far-field sectors, reconciles unobservedOverlay cognitive surprises,
+     *   and refreshes Next-Best-View (NBV) Optical Frontier angular gain.
      */
     @Nullable
     public SurpriseEvent tickVisualSweep(AgentPlayer bot) {
@@ -249,27 +314,87 @@ public final class SubjectiveWorldView {
         ensureDimension(level.dimension().location().toString());
         long now = System.currentTimeMillis();
 
-        // Always know the immediate proprioceptive sector around own body
         BlockPos selfBp = bot.blockPosition();
+        voxelGrid.recenter(selfBp.getX(), selfBp.getY(), selfBp.getZ());
+
+        // Always know immediate proprioceptive cells around own 0.9m body
         markSectorSeen(selfBp.getX(), selfBp.getY(), selfBp.getZ(), now);
         markSectorSeen(selfBp.getX(), selfBp.getY() + 2, selfBp.getZ(), now);
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        for (int dy = -1; dy <= 1; dy++) {
+            mp.set(selfBp.getX(), selfBp.getY() + dy, selfBp.getZ());
+            voxelGrid.setState(mp.getX(), mp.getY(), mp.getZ(), toGridState(classifyBlockForVoxelGrid(level, mp, level.getBlockState(mp))));
+        }
 
-        // Cast 7 lightweight fan rays across FOV cone out to 24m to reveal sectors along line of sight
+        // 32 amortized 3D DDA rays/tick (zero BlockPos allocation via shared MutableBlockPos)
+        int tickSeq = ddaTickPhase++;
+        int phase = tickSeq & 3;
         float baseYaw = bot.getYRot();
-        float basePitch = MthClamp(bot.getXRot(), -45.0f, 45.0f);
-        float[] yawOffsets = {0.0f, -22.0f, 22.0f, -45.0f, 45.0f, -12.0f, 12.0f};
-        float[] pitchOffsets = {0.0f, -10.0f, -10.0f, 8.0f, 8.0f, 22.0f, -22.0f};
+        float basePitch = MthClamp(bot.getXRot(), -85.0f, 85.0f);
         Vec3 eye = bot.getEyePosition();
 
-        for (int i = 0; i < yawOffsets.length; i++) {
-            Vec3 dir = Vec3.directionFromRotation(basePitch + pitchOffsets[i], baseYaw + yawOffsets[i]);
+        LocalVoxelGrid.VoxelClassifier classifier = (wx, wy, wz) -> {
+            mp.set(wx, wy, wz);
+            if (!level.hasChunkAt(mp)) return LocalVoxelGrid.CLASSIFY_OPAQUE_OCCUPIED;
+            return classifyBlockForVoxelGrid(level, mp, level.getBlockState(mp));
+        };
+
+        // 24 foveal/mid-FOV rays (6 yaw columns x 4 pitch rows, jittered across 4 phases -> 96 rays per 0.2s)
+        double underwaterVisRange = (bot.hasEffect(net.minecraft.world.effect.MobEffects.NIGHT_VISION)
+            || bot.hasEffect(net.minecraft.world.effect.MobEffects.CONDUIT_POWER)) ? 14.0 : 10.0;
+        float yawJitter = (phase - 1.5f) * 4.5f;
+        float pitchJitter = ((phase & 1) == 0 ? -3.5f : 3.5f);
+        float[] yawCols = {-54.0f, -32.0f, -11.0f, 11.0f, 32.0f, 54.0f};
+        float[] pitchRows = {-30.0f, -10.0f, 10.0f, 30.0f};
+        for (float yo : yawCols) {
+            for (float po : pitchRows) {
+                float p = MthClamp(basePitch + po + pitchJitter, -87.0f, 87.0f);
+                float y = baseYaw + yo + yawJitter;
+                Vec3 dir = Vec3.directionFromRotation(p, y);
+                voxelGrid.castRayDDA(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 15.8, underwaterVisRange, classifier);
+            }
+        }
+
+        // 8 close-range vertical/peripheral dome rays (detects overhead shafts, pits, and adjacent ledges up to 8m)
+        float domeYawBase = baseYaw + phase * 22.5f;
+        for (int i = 0; i < 4; i++) {
+            float y = domeYawBase + i * 90.0f;
+            Vec3 upDir = Vec3.directionFromRotation(-68.0f, y);
+            voxelGrid.castRayDDA(eye.x, eye.y, eye.z, upDir.x, upDir.y, upDir.z, 9.5, underwaterVisRange, classifier);
+            Vec3 downDir = Vec3.directionFromRotation(64.0f, y + 45.0f);
+            voxelGrid.castRayDDA(eye.x, eye.y, eye.z, downDir.x, downDir.y, downDir.z, 8.5, underwaterVisRange, classifier);
+        }
+
+        // Stagger heavier periodic tasks across distinct phases to keep ARM tick spikes < 0.5ms:
+        // - 1Hz (tickSeq % 20 == 1, phase 1): NBV frontier angular gain over radius 8 (4,913 voxels -> ~90% cheaper!)
+        if ((tickSeq % 20) == 1) {
+            lastNbv = voxelGrid.computeNextBestView(eye.x, eye.y, eye.z, 8);
+            return null;
+        }
+        // - ~1.67Hz (tickSeq % 12 == 2, phase 2): shared Global Cave Topology Graph observation
+        if ((tickSeq % 12) == 2) {
+            boolean openSkyRim = isOnTrueOpenSurface(level, selfBp);
+            float localPhi = (float) sampleAnthropicPotential(level, selfBp);
+            boolean activeMut = bot.getController().getMovementExecutor().isMiningBlock();
+            topologyGraph.observePosition(selfBp, openSkyRim, lastNbv.opticalFrontierCount(), localPhi, activeMut, now);
+            return null;
+        }
+
+        // Every 4th tick (5Hz, phase 0): coarse far-field sector sweep (16..24m) & surprise reconciliation
+        if (phase != 0) {
+            return null;
+        }
+
+        float[] farYaw = {0.0f, -28.0f, 28.0f, -14.0f, 14.0f};
+        float[] farPitch = {0.0f, -8.0f, -8.0f, 18.0f, -18.0f};
+        for (int i = 0; i < farYaw.length; i++) {
+            Vec3 dir = Vec3.directionFromRotation(MthClamp(basePitch + farPitch[i], -85.0f, 85.0f), baseYaw + farYaw[i]);
             Vec3 end = eye.add(dir.scale(24.0));
             BlockHitResult hit = level.clip(new ClipContext(eye, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot));
-            // Stop strictly BEFORE punching through walls (never +0.6 behind an opaque wall!)
             double maxDist = hit.getType() == HitResult.Type.MISS
                 ? 24.0
                 : Math.max(0.0, eye.distanceTo(hit.getLocation()) - 0.15);
-            for (double d = 3.0; d <= maxDist; d += 4.5) {
+            for (double d = 4.0; d <= maxDist; d += 5.0) {
                 Vec3 sample = eye.add(dir.scale(d));
                 markSectorSeen((int) Math.floor(sample.x), (int) Math.floor(sample.y), (int) Math.floor(sample.z), now);
             }
@@ -296,7 +421,7 @@ public final class SubjectiveWorldView {
                     BlockState believed = e.getValue().believedOldState();
                     BlockState actual = level.getBlockState(p);
                     it.remove();
-                    invalidateAnthropicAround(p);
+                    onObservedBlockMutated(level, p);
                     if (firstSurprise == null && !believed.equals(actual)) {
                         boolean wasPassable = believed.getCollisionShape(level, p).isEmpty();
                         boolean nowSolid = !actual.getCollisionShape(level, p).isEmpty();
@@ -320,6 +445,45 @@ public final class SubjectiveWorldView {
             if (anthropicCache.size() > 4096) anthropicCache.clear();
         }
         return firstSurprise;
+    }
+
+    private static int classifyBlockForVoxelGrid(ServerLevel level, BlockPos pos, BlockState st) {
+        if (st.isAir()) return LocalVoxelGrid.CLASSIFY_AIR;
+        var fluid = st.getFluidState();
+        if (fluid.is(net.minecraft.tags.FluidTags.LAVA)) {
+            return LocalVoxelGrid.CLASSIFY_OPAQUE_HAZARD;
+        }
+        if (st.is(Blocks.FIRE) || st.is(Blocks.SOUL_FIRE) || st.is(Blocks.CACTUS)
+            || st.is(Blocks.CAMPFIRE) || st.is(Blocks.SOUL_CAMPFIRE)
+            || st.is(Blocks.WITHER_ROSE) || st.is(Blocks.SWEET_BERRY_BUSH)) {
+            return LocalVoxelGrid.CLASSIFY_TRANSPARENT_HAZARD;
+        }
+        if (st.is(Blocks.MAGMA_BLOCK)) {
+            return LocalVoxelGrid.CLASSIFY_OPAQUE_HAZARD;
+        }
+        if (st.is(Blocks.BUBBLE_COLUMN)) {
+            return LocalVoxelGrid.CLASSIFY_BUBBLE_AIR;
+        }
+        if (st.getCollisionShape(level, pos).isEmpty()) {
+            if (fluid.is(net.minecraft.tags.FluidTags.WATER)) {
+                return LocalVoxelGrid.CLASSIFY_WATER;
+            }
+            return LocalVoxelGrid.CLASSIFY_AIR;
+        }
+        if (isVisuallyTransparentBarrier(st)) {
+            return LocalVoxelGrid.CLASSIFY_TRANSPARENT_OCCUPIED;
+        }
+        return LocalVoxelGrid.CLASSIFY_OPAQUE_OCCUPIED;
+    }
+
+    private static int toGridState(int classifyCode) {
+        return switch (classifyCode) {
+            case LocalVoxelGrid.CLASSIFY_AIR -> LocalVoxelGrid.STATE_AIR;
+            case LocalVoxelGrid.CLASSIFY_WATER -> LocalVoxelGrid.STATE_WATER;
+            case LocalVoxelGrid.CLASSIFY_BUBBLE_AIR -> LocalVoxelGrid.STATE_BUBBLE_AIR;
+            case LocalVoxelGrid.CLASSIFY_OPAQUE_HAZARD, LocalVoxelGrid.CLASSIFY_TRANSPARENT_HAZARD -> LocalVoxelGrid.STATE_HAZARD;
+            default -> LocalVoxelGrid.STATE_OCCUPIED;
+        };
     }
 
     /**
@@ -449,11 +613,16 @@ public final class SubjectiveWorldView {
     }
 
     /**
-     * Frontier-Horizon Gate:
-     * Open sky surface terrain is macroscopically navigable, whereas enclosed indoor/underground
-     * sectors that have NEVER been observed are Fog-of-War (prevents maze/cave X-ray pathfinding!).
+     * Frontier-Horizon Gate (1x1x1 Near-Field Voxel Precision + Far-Field Sector Fallback):
+     * - Inside the 33x25x33 local sliding voxel grid, strictly requires voxel-level observation
+     *   (or open sky above), completely eliminating 8x8x8 coarse-sector wall-piercing leaks!
+     * - Outside the local window, falls back to decaying 8x8x8 memory sectors or open sky.
      */
     public boolean isKnownOrOpenSky(ServerLevel level, int blockX, int blockY, int blockZ) {
+        if (voxelGrid.inBounds(blockX, blockY, blockZ)) {
+            if (voxelGrid.isKnown(blockX, blockY, blockZ)) return true;
+            return level.canSeeSky(new BlockPos(blockX, blockY + 1, blockZ));
+        }
         if (isSectorKnown(blockX, blockY, blockZ)) return true;
         return level.canSeeSky(new BlockPos(blockX, blockY + 1, blockZ));
     }
@@ -482,6 +651,138 @@ public final class SubjectiveWorldView {
         return level.getBlockState(pos);
     }
 
+    /**
+     * Online O(1) Bellman/TD(0) Return-Time Field (16x16 horizontal sectors, zero X-ray).
+     * Learns empirical terrain-aware travel times back to homestead from lived locomotion transitions
+     * and smoothly decays back to the staleness-inflated Euclidean prior when unvisited.
+     */
+    public void recordLocomotionReturnTime(
+        String dimKey, BlockPos curPos, @Nullable BlockPos homeAnchor, long nowMs
+    ) {
+        if (homeAnchor == null || dimKey == null) return;
+        if (!dimKey.equals(returnTimeDim)
+            || returnTimeHomeAnchor == null
+            || returnTimeHomeAnchor.distSqr(homeAnchor) > 256.0) {
+            returnTimeField.clear();
+            returnTimeDim = dimKey;
+            returnTimeHomeAnchor = homeAnchor.immutable();
+            lastWalkSectorKey = Long.MIN_VALUE;
+            lastWalkSectorEnterMs = nowMs;
+        }
+
+        long homeKey = packSector16(homeAnchor.getX(), homeAnchor.getZ());
+        returnTimeField.put(homeKey, new ReturnTimeEntry(0.0, nowMs));
+
+        long curKey = packSector16(curPos.getX(), curPos.getZ());
+        if (lastWalkSectorKey == Long.MIN_VALUE) {
+            lastWalkSectorKey = curKey;
+            lastWalkSectorEnterMs = nowMs;
+            return;
+        }
+        if (curKey == lastWalkSectorKey) return;
+
+        double elapsedSec = (nowMs - lastWalkSectorEnterMs) / 1000.0;
+        long prevKey = lastWalkSectorKey;
+        lastWalkSectorKey = curKey;
+        lastWalkSectorEnterMs = nowMs;
+
+        // Ignore teleports / stalls / pauses outside plausible 16m sector transit bounds
+        if (elapsedSec < 0.25 || elapsedSec > 65.0) return;
+
+        relaxReturnTimeEdge(prevKey, curKey, elapsedSec, nowMs);
+        relaxReturnTimeEdge(curKey, prevKey, elapsedSec, nowMs);
+    }
+
+    /** Direct edge-relaxation hook (also unit-testable) for Bellman update between two 16x16 sectors. */
+    public void relaxReturnTimeBetween(BlockPos fromPos, BlockPos toPos, BlockPos homeAnchor, double elapsedSec, long nowMs) {
+        if (homeAnchor == null || elapsedSec <= 0.0) return;
+        if (returnTimeHomeAnchor == null || returnTimeHomeAnchor.distSqr(homeAnchor) > 256.0) {
+            returnTimeField.clear();
+            returnTimeHomeAnchor = homeAnchor.immutable();
+        }
+        long homeKey = packSector16(homeAnchor.getX(), homeAnchor.getZ());
+        returnTimeField.put(homeKey, new ReturnTimeEntry(0.0, nowMs));
+        long u = packSector16(fromPos.getX(), fromPos.getZ());
+        long v = packSector16(toPos.getX(), toPos.getZ());
+        if (u != v) {
+            relaxReturnTimeEdge(u, v, elapsedSec, nowMs);
+            relaxReturnTimeEdge(v, u, elapsedSec, nowMs);
+        }
+    }
+
+    private void relaxReturnTimeEdge(long fromKey, long viaKey, double edgeSec, long nowMs) {
+        ReturnTimeEntry via = returnTimeField.get(viaKey);
+        if (via == null) return;
+        double candidate = Math.min(360.0, edgeSec + via.seconds());
+        ReturnTimeEntry existing = returnTimeField.get(fromKey);
+        double updated;
+        if (existing == null) {
+            updated = candidate;
+        } else if (candidate < existing.seconds()) {
+            // Fast relaxation when discovering a faster real-world route
+            updated = 0.45 * candidate + 0.55 * existing.seconds();
+        } else {
+            // Gentle upward adaptation if terrain became slower (e.g. water/detour)
+            updated = 0.15 * candidate + 0.85 * existing.seconds();
+        }
+        if (returnTimeField.size() >= MAX_RETURN_TIME_SECTORS) {
+            long cutoff = nowMs - RETURN_TIME_TAU_MS * 2L;
+            returnTimeField.entrySet().removeIf(e -> e.getValue().updatedAtMs() < cutoff);
+        }
+        returnTimeField.put(fromKey, new ReturnTimeEntry(updated, nowMs));
+    }
+
+    /**
+     * Estimates one-way return travel time in seconds from {@code from} to {@code homeAnchor},
+     * coupling empirical Bellman {@code returnTimeField} with time-decaying {@link #sectorStaleness}
+     * uncertainty inflation along the route (zero X-ray).
+     */
+    public double estimateOneWayReturnTimeSec(BlockPos from, BlockPos homeAnchor, long nowMs) {
+        if (from == null || homeAnchor == null) return 0.0;
+        double dist = Math.sqrt(from.distSqr(homeAnchor));
+        if (dist <= 2.5) return 0.0;
+
+        // Sample 5 points along straight bearing to measure route familiarity via decaying sector memory
+        double stalenessSum = 0.0;
+        final int samples = 5;
+        for (int i = 1; i <= samples; i++) {
+            double t = i / (double) (samples + 1);
+            int sx = (int) Math.round(from.getX() + (homeAnchor.getX() - from.getX()) * t);
+            int sy = (int) Math.round(from.getY() + (homeAnchor.getY() - from.getY()) * t);
+            int sz = (int) Math.round(from.getZ() + (homeAnchor.getZ() - from.getZ()) * t);
+            stalenessSum += sectorStaleness(sx, sy, sz, nowMs);
+        }
+        double avgStaleness = stalenessSum / samples;
+        double priorSec = (dist / 4.3) * (1.0 + 0.65 * avgStaleness);
+
+        if (returnTimeHomeAnchor != null && returnTimeHomeAnchor.distSqr(homeAnchor) <= 256.0) {
+            ReturnTimeEntry learned = returnTimeField.get(packSector16(from.getX(), from.getZ()));
+            if (learned != null) {
+                double ageMs = Math.max(0.0, nowMs - learned.updatedAtMs());
+                double freshness = Math.exp(-ageMs / (double) RETURN_TIME_TAU_MS);
+                double blended = freshness * learned.seconds() + (1.0 - freshness) * priorSec;
+                return Math.max(dist / 5.6, Math.min(360.0, blended));
+            }
+        }
+        return Math.min(360.0, priorSec);
+    }
+
+    /**
+     * Weber-Fechner logarithmic round-trip commute friction for economic/planning decisions.
+     * Eliminates magic distance thresholds while remaining smoothly bounded across extreme distances.
+     * (Hard physical survival margins such as oxygen remain strictly linear!)
+     */
+    public static double computeLogCommuteCost(double oneWaySec) {
+        double roundTripSec = Math.max(0.0, 2.0 * oneWaySec);
+        return 1.6 * Math.log1p(roundTripSec / 10.0);
+    }
+
+    private static long packSector16(int blockX, int blockZ) {
+        long sx = ((long) (blockX >> 4)) & 0xFFFFFFFFL;
+        long sz = ((long) (blockZ >> 4)) & 0xFFFFFFFFL;
+        return (sx << 32) | sz;
+    }
+
     public void invalidateAnthropicAround(BlockPos center) {
         for (int dx = -8; dx <= 8; dx += 4) {
             for (int dy = -4; dy <= 4; dy += 4) {
@@ -493,35 +794,85 @@ public final class SubjectiveWorldView {
     }
 
     /**
+     * Player-symmetric open-surface check (replaces SubterraneanNavigator.isOnTrueOpenSurface):
+     * Requires sky visibility/high sky light AND at least 2 open cardinal sightlines out 2..3 blocks
+     * (so a narrow skylight shaft is NOT mistaken for open surface terrain).
+     */
+    public boolean isOnTrueOpenSurface(ServerLevel level, BlockPos pos) {
+        boolean skyOpen = level.canSeeSky(pos) || level.canSeeSky(pos.above());
+        int skyLight = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, pos);
+        if (!skyOpen && skyLight < 13) return false;
+        int openSides = 0;
+        for (Direction d : Direction.Plane.HORIZONTAL) {
+            BlockPos out1 = pos.relative(d, 2);
+            BlockPos out2 = pos.relative(d, 3);
+            boolean skyOut = level.canSeeSky(out1.above())
+                || level.getBrightness(net.minecraft.world.level.LightLayer.SKY, out1.above()) >= 12;
+            boolean passableOut = level.getBlockState(out1.above()).getCollisionShape(level, out1.above()).isEmpty()
+                || level.getBlockState(out2.above(2)).getCollisionShape(level, out2.above(2)).isEmpty();
+            if (skyOut && passableOut) openSides++;
+        }
+        return openSides >= 2;
+    }
+
+    /**
+     * General terrain-agnostic subterranean/deep-pit check (replaces hardcoded y < 56 & 4-ray heuristics).
+     * Combines observable sky exposure, sky-light attenuation, and local voxel-grid openness.
+     */
+    public boolean isSubterranean(ServerLevel level, BlockPos pos) {
+        if (isOnTrueOpenSurface(level, pos)) {
+            return false;
+        }
+        int sky = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, pos);
+        int skyAbove = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, pos.above());
+        if (!level.canSeeSky(pos) && Math.max(sky, skyAbove) <= 8) {
+            return true;
+        }
+        // Narrow skylight pit / vertical shaft: sky visible directly overhead, yet observed local openness is low
+        return voxelGrid.isInitialized()
+            && lastNbv.observedFreeCount() + lastNbv.observedOccupiedCount() >= 40
+            && lastNbv.opennessRatio() < 0.30;
+    }
+
+    /**
      * Continuous Anthropic Potential Field Phi(pos) in [0, 1] (0 LLM tokens, 0 Ledger dependency, 0 underground X-ray).
      * Combines:
      * 1. Block Craftedness Prior (natural dirt/stone = 0.05 vs planks/bricks/glass = 0.90)
      * 2. Functional Anchor Gaussian Kernel (doors, beds, workstations, lights, chests, Flan claims, /fish home)
      *    including a +4m vertical air envelope over roofs so she NEVER bridges over player roofs!
-     * 3. Geometric Thin-Wall & Ceiling Enclosure (catches even a pure-dirt matchbox house!).
+     * 3. Point-local Geometric Thin-Wall Enclosure (computed uncached so 1 point never pollutes a 64-block packGrid4 cell!).
      */
     public double sampleAnthropicPotential(ServerLevel level, BlockPos pos) {
         long gk = packGrid4(pos.getX(), pos.getY(), pos.getZ());
         Double cached = anthropicCache.get(gk);
-        if (cached != null) return cached;
-
-        double phi = computeAnthropicPotentialUncached(level, pos);
-        anthropicCache.put(gk, phi);
-        return phi;
+        double basePhi;
+        if (cached != null) {
+            basePhi = cached;
+        } else {
+            basePhi = computeAnthropicPotentialUncached(level, pos);
+            anthropicCache.put(gk, basePhi);
+        }
+        double thinWall = computeLocalThinPartitionScore(level, pos);
+        return UtilityCurves.clamp01(Math.max(basePhi, thinWall));
     }
 
     private double computeAnthropicPotentialUncached(ServerLevel level, BlockPos pos) {
         double score = 0.0;
 
-        // 1. Flan claim presence & Overworld /fish home proximity
+        // 1. Flan claim presence & Overworld /fish home proximity (vertical building envelope, NOT a 3D sphere locking caves below!)
         if (CompatBridge.isInsideAnyClaim(level, pos)) {
             score = Math.max(score, 0.85);
         }
         String dimKey = level.dimension().location().toString();
         List<AgentConfig.HomeNode> homes = HomeGravityField.list(dimKey);
         for (AgentConfig.HomeNode h : homes) {
-            double dSq = pos.distSqr(new BlockPos(h.x, h.y, h.z));
-            if (dSq <= h.radius * h.radius) {
+            // Strip Deepseek's own homestead node: self-gravity is NOT another player's anthropic territory!
+            if (isSelfHomesteadHomeNode(h)) continue;
+            double dx = pos.getX() - h.x;
+            double dz = pos.getZ() - h.z;
+            double horizSq = dx * dx + dz * dz;
+            int dy = pos.getY() - h.y;
+            if (horizSq <= h.radius * h.radius && dy >= -8 && dy <= 18) {
                 score = Math.max(score, 0.78);
             }
         }
@@ -568,21 +919,49 @@ public final class SubjectiveWorldView {
             score = Math.max(score, Math.min(0.88, (craftedAccum / solidSamples) * 1.15));
         }
 
-        // 3. Geometric Thin-Wall & Artificial Roof Enclosure (catches a pure-dirt matchbox with no torches!)
-        BlockState here = getBelievedState(level, pos);
-        if (!here.isAir() && !here.getCollisionShape(level, pos).isEmpty()) {
-            boolean openN = getBelievedState(level, pos.north()).isAir();
-            boolean openS = getBelievedState(level, pos.south()).isAir();
-            boolean openE = getBelievedState(level, pos.east()).isAir();
-            boolean openW = getBelievedState(level, pos.west()).isAir();
-            boolean isThinPartition = (openN && openS) || (openE && openW);
-            if (isThinPartition && !getBelievedState(level, pos.above()).isAir()) {
-                // 1-block-thick vertical partition wall with air on both sides
-                score = Math.max(score, 0.68);
-            }
-        }
-
         return UtilityCurves.clamp01(score);
+    }
+
+    /**
+     * Point-local thin-wall check (never written into 4x4x4 packGrid4 cache, strictly gated by isKnownOrOpenSky,
+     * and excludes raw natural stone/deepslate/dirt cave pillars unless paired with an artificial roof/wall).
+     */
+    private double computeLocalThinPartitionScore(ServerLevel level, BlockPos pos) {
+        if (!isKnownOrOpenSky(level, pos.getX(), pos.getY(), pos.getZ())) return 0.0;
+        if (EphemeralBlockTracker.isSelfPlaced(level, pos) || isOwnedHomesteadBlock(pos)) return 0.0;
+        BlockState here = getBelievedState(level, pos);
+        if (here.isAir() || here.getCollisionShape(level, pos).isEmpty()) return 0.0;
+
+        BlockPos n = pos.north();
+        BlockPos s = pos.south();
+        BlockPos e = pos.east();
+        BlockPos w = pos.west();
+        BlockPos up = pos.above();
+        if (!isKnownOrOpenSky(level, up.getX(), up.getY(), up.getZ())) return 0.0;
+
+        boolean openN = isKnownOrOpenSky(level, n.getX(), n.getY(), n.getZ()) && getBelievedState(level, n).isAir();
+        boolean openS = isKnownOrOpenSky(level, s.getX(), s.getY(), s.getZ()) && getBelievedState(level, s).isAir();
+        boolean openE = isKnownOrOpenSky(level, e.getX(), e.getY(), e.getZ()) && getBelievedState(level, e).isAir();
+        boolean openW = isKnownOrOpenSky(level, w.getX(), w.getY(), w.getZ()) && getBelievedState(level, w).isAir();
+        boolean isThinPartition = (openN && openS) || (openE && openW);
+        if (!isThinPartition || getBelievedState(level, up).isAir()) return 0.0;
+
+        // Avoid misclassifying natural cave rock pillars/ridges as artificial walls
+        double prior = Math.max(craftednessPrior(here), craftednessPrior(getBelievedState(level, up)));
+        if (prior >= 0.30) {
+            return 0.68;
+        }
+        // Pure-dirt/earth matchbox wall: require flat sky-blocking roof or horizontal wall continuity
+        if (!level.canSeeSky(pos) && (here.is(Blocks.DIRT) || here.is(Blocks.COARSE_DIRT))) {
+            BlockPos sideA = (openN && openS) ? e : n;
+            BlockPos sideB = (openN && openS) ? w : s;
+            boolean flatWall = isKnownOrOpenSky(level, sideA.getX(), sideA.getY(), sideA.getZ())
+                && isKnownOrOpenSky(level, sideB.getX(), sideB.getY(), sideB.getZ())
+                && getBelievedState(level, sideA).is(here.getBlock())
+                && getBelievedState(level, sideB).is(here.getBlock());
+            if (flatWall) return 0.56;
+        }
+        return 0.0;
     }
 
     public static double craftednessPrior(BlockState state) {
@@ -597,6 +976,8 @@ public final class SubjectiveWorldView {
 
     private static double computeCraftednessPrior(BlockState state, Block b) {
         if (isFunctionalAnchorBlock(state)) return 1.0;
+        // A lone torch in a cave is a weak explorer trace, NOT a standalone player residence!
+        if (b instanceof TorchBlock) return 0.15;
         if (b instanceof SlabBlock || b instanceof StairBlock || b instanceof TrapDoorBlock || b instanceof FenceGateBlock) {
             return 0.92;
         }
@@ -631,7 +1012,6 @@ public final class SubjectiveWorldView {
             || b instanceof BedBlock
             || b instanceof TrapDoorBlock
             || b instanceof LanternBlock
-            || b instanceof TorchBlock
             || b instanceof RedstoneLampBlock
             || b instanceof ButtonBlock
             || b instanceof LeverBlock

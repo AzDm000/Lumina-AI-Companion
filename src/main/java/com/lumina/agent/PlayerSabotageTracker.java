@@ -35,18 +35,21 @@ public final class PlayerSabotageTracker {
         boolean witnessed
     ) {}
 
-    private static final Deque<WorldEdit> RECENT_EDITS = new ConcurrentLinkedDeque<>();
-    private static final Map<UUID, Long> PER_PLAYER_NOTIFY_COOLDOWN = new ConcurrentHashMap<>();
+    private final Deque<WorldEdit> recentEdits = new ConcurrentLinkedDeque<>();
+    private final Map<UUID, Long> perPlayerNotifyCooldown = new ConcurrentHashMap<>();
     private static final long MEMORY_WINDOW_MS = 12_000L;
     private static final long NOTIFY_COOLDOWN_MS = 25_000L;
 
-    private PlayerSabotageTracker() {}
+    public PlayerSabotageTracker() {}
 
     public static void onPlayerBreakBlock(ServerPlayer player, BlockPos pos, BlockState oldState) {
         if (player instanceof AgentPlayer) return;
         AgentPlayer bot = AgentLifecycleManager.getBot();
         if (bot == null || bot.level() != player.level()) return;
+        bot.getController().getSabotageTracker().handlePlayerBreakBlock(bot, player, pos, oldState);
+    }
 
+    public void handlePlayerBreakBlock(AgentPlayer bot, ServerPlayer player, BlockPos pos, BlockState oldState) {
         // 1. Always feed SubjectiveWorldView so unseen edits behind walls stay in private belief overlay!
         bot.getController().getWorldView().onExternalBlockChanged(
             bot.serverLevel(), bot, pos, oldState, Blocks.AIR.defaultBlockState()
@@ -64,9 +67,9 @@ public final class PlayerSabotageTracker {
         bot.getController().onExternalPathDisrupted();
 
         if (witnessed) {
-            notifySabotageIfReady(bot, player.getUUID(), culpritName, "挖掉了脚下的 " + blockId, pos);
+            notifySabotageIfReady(bot, player.getUUID(), culpritName, "broke_under_feet:" + blockId, pos);
         } else {
-            BridgeServer.emitActionEvent(bot, "unseen_harassment", "脚下的 " + blockId + " 突然变为空气，视野内无目击者。");
+            BridgeServer.emitActionEvent(bot, "unseen_harassment", "support_removed block=" + blockId + " witness=none");
         }
     }
 
@@ -74,7 +77,10 @@ public final class PlayerSabotageTracker {
         if (player instanceof AgentPlayer || stack.isEmpty()) return;
         AgentPlayer bot = AgentLifecycleManager.getBot();
         if (bot == null || bot.level() != player.level()) return;
+        bot.getController().getSabotageTracker().handlePlayerUseItemOnBlock(bot, player, placedPos, stack);
+    }
 
+    public void handlePlayerUseItemOnBlock(AgentPlayer bot, ServerPlayer player, BlockPos placedPos, ItemStack stack) {
         Item item = stack.getItem();
         if (item instanceof BlockItem bi) {
             // Feed SubjectiveWorldView before placement mutates world (oldState is current pre-place state!)
@@ -99,7 +105,7 @@ public final class PlayerSabotageTracker {
         if (isHazardItem && distSq <= 12.25) {
             record(new WorldEdit(culpritId, culpritName, "hazard", itemId, placedPos.immutable(), System.currentTimeMillis(), witnessed));
             if (witnessed) {
-                notifySabotageIfReady(bot, player.getUUID(), culpritName, "在你身边使用了危险物品 " + itemId, placedPos);
+                notifySabotageIfReady(bot, player.getUUID(), culpritName, "hazard_item:" + itemId, placedPos);
             }
             return;
         }
@@ -110,10 +116,9 @@ public final class PlayerSabotageTracker {
                 record(new WorldEdit(culpritId, culpritName, "placed_on_bot", itemId, placedPos.immutable(), System.currentTimeMillis(), witnessed));
                 bot.getController().onExternalPathDisrupted();
                 if (witnessed) {
-                    notifySabotageIfReady(bot, player.getUUID(), culpritName, "在身前放置了 " + itemId, placedPos);
+                    notifySabotageIfReady(bot, player.getUUID(), culpritName, "blocked_path:" + itemId, placedPos);
                 } else {
-                    // Objective physical change only; never leak unseen actor's itemId or fabricate psychological attribution!
-                    BridgeServer.emitActionEvent(bot, "unseen_harassment", "身前路径格 (" + placedPos.toShortString() + ") 突然出现实心方块阻挡，视野内无目击者。");
+                    BridgeServer.emitActionEvent(bot, "unseen_harassment", "path_blocked pos=" + placedPos.toShortString() + " witness=none");
                 }
             }
         }
@@ -126,9 +131,14 @@ public final class PlayerSabotageTracker {
 
     @Nullable
     public static WorldEdit findIndirectCulprit(AgentPlayer bot, String damageType) {
+        return bot.getController().getSabotageTracker().findIndirectCulpritFor(bot, damageType);
+    }
+
+    @Nullable
+    public WorldEdit findIndirectCulpritFor(AgentPlayer bot, String damageType) {
         prune();
         BlockPos botPos = bot.blockPosition();
-        for (WorldEdit e : RECENT_EDITS) {
+        for (WorldEdit e : recentEdits) {
             if (e.pos().distSqr(botPos) > 36.0) continue;
             boolean match = (("lava".equals(damageType) || "inFire".equals(damageType) || "onFire".equals(damageType)) && "hazard".equals(e.action()))
                 || ("fall".equals(damageType) && "broke_under_feet".equals(e.action()))
@@ -140,28 +150,35 @@ public final class PlayerSabotageTracker {
     }
 
     public static void clear() {
-        RECENT_EDITS.clear();
-        PER_PLAYER_NOTIFY_COOLDOWN.clear();
+        AgentPlayer bot = AgentLifecycleManager.getBot();
+        if (bot != null) {
+            bot.getController().getSabotageTracker().clearInstance();
+        }
     }
 
-    private static void record(WorldEdit edit) {
-        RECENT_EDITS.addFirst(edit);
-        while (RECENT_EDITS.size() > 24) {
-            RECENT_EDITS.removeLast();
+    public void clearInstance() {
+        recentEdits.clear();
+        perPlayerNotifyCooldown.clear();
+    }
+
+    private void record(WorldEdit edit) {
+        recentEdits.addFirst(edit);
+        while (recentEdits.size() > 24) {
+            recentEdits.removeLast();
         }
         prune();
     }
 
-    private static void prune() {
+    private void prune() {
         long cutoff = System.currentTimeMillis() - MEMORY_WINDOW_MS;
-        RECENT_EDITS.removeIf(e -> e.timestampMs() < cutoff);
+        recentEdits.removeIf(e -> e.timestampMs() < cutoff);
     }
 
-    private static void notifySabotageIfReady(AgentPlayer bot, UUID culpritUuid, String culpritName, String description, BlockPos pos) {
+    private void notifySabotageIfReady(AgentPlayer bot, UUID culpritUuid, String culpritName, String description, BlockPos pos) {
         long now = System.currentTimeMillis();
-        Long prev = PER_PLAYER_NOTIFY_COOLDOWN.get(culpritUuid);
+        Long prev = perPlayerNotifyCooldown.get(culpritUuid);
         if (prev != null && now - prev < NOTIFY_COOLDOWN_MS) return;
-        PER_PLAYER_NOTIFY_COOLDOWN.put(culpritUuid, now);
+        perPlayerNotifyCooldown.put(culpritUuid, now);
         BridgeServer.emitSabotageEvent(bot, culpritName, culpritUuid.toString(), description, pos);
     }
 }

@@ -65,14 +65,13 @@ public final class FoodProvisioner {
     }
 
     @Nullable private BlockPos activeCampfirePos = null;
+    @Nullable private String activeCampfireScopeId = null;
     private long campfireWatchUntilMs = 0L;
     private int placeClickCooldown = 0;
 
     @Nullable private BlockPos ownedFurnacePos = null;
     private long furnaceWatchUntilMs = 0L;
     private int furnaceBelievedPendingCount = 0;
-    // Local perceptual ledger of furnaces we physically opened and found occupied by another player (zero wallhack!)
-    private final java.util.Map<BlockPos, Long> knownOccupiedFurnaces = new java.util.HashMap<>();
 
     @Nullable private BlockPos forageBerryPos = null;
     private int forageBerryTimeout = 0;
@@ -86,6 +85,7 @@ public final class FoodProvisioner {
     }
 
     public void reset() {
+        releaseCampfireScope();
         activeCampfirePos = null;
         campfireWatchUntilMs = 0L;
         forageBerryPos = null;
@@ -209,17 +209,27 @@ public final class FoodProvisioner {
         );
     }
 
+    private void releaseCampfireScope() {
+        if (activeCampfireScopeId != null) {
+            EphemeralBlockTracker.releaseScope(activeCampfireScopeId);
+            activeCampfireScopeId = null;
+        }
+    }
+
     private boolean hasOngoingCookingSession(ServerLevel level, AgentPlayer bot, long now) {
         if (activeCampfirePos != null) {
             if (now > campfireWatchUntilMs || bot.blockPosition().distSqr(activeCampfirePos) > 24 * 24) {
+                releaseCampfireScope();
                 activeCampfirePos = null;
             } else if (level.getBlockEntity(activeCampfirePos) instanceof CampfireBlockEntity cbe
                 && level.getBlockState(activeCampfirePos).getOptionalValue(CampfireBlock.LIT).orElse(false)) {
                 for (ItemStack s : cbe.getItems()) {
                     if (!s.isEmpty()) return true;
                 }
+                releaseCampfireScope();
                 activeCampfirePos = null;
             } else {
+                releaseCampfireScope();
                 activeCampfirePos = null;
             }
         }
@@ -263,24 +273,28 @@ public final class FoodProvisioner {
             boolean hasSizzling = cbe.getItems().stream().anyMatch(s -> !s.isEmpty());
 
             if (profile.rawCookableCount() > 0 && hasEmptyRack) {
-                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(campfire)) <= 3.4) {
+                BlockHitResult campHit = WorkstationSession.raycastBlockHit(level, bot, campfire, 3.5);
+                if (campHit != null) {
+                    Vec3 aimPt = campHit.getLocation();
                     arbiter.submit(ChannelArbiter.Channel.LOOK, 58, 1, "cook_campfire_look",
-                        () -> gaze.trackPoint(bot, Vec3.atCenterOf(campfire), 0.85f, false));
+                        () -> gaze.trackPoint(bot, aimPt, 0.95f, false));
                     arbiter.submit(ChannelArbiter.Channel.MOVE, 58, 1, "cook_campfire_stand", () -> {
                         bot.zza = 0.0f;
                         bot.xxa = 0.0f;
                         bot.setSprinting(false);
+                        bot.setShiftKeyDown(false);
                     });
                     if (placeClickCooldown == 0) {
+                        final BlockHitResult clickHit = campHit;
                         arbiter.submit(ChannelArbiter.Channel.MAINHAND, 62, 2, "cook_campfire_place", true, () -> {
+                            if (!GazeController.isLookAligned(bot, aimPt, 24.0f)) return;
                             int hotSlot = promoteRawToHotbar(bot, profile.firstRawSlot());
                             if (hotSlot >= 0) {
                                 bot.getInventory().selected = hotSlot;
                                 ItemStack held = bot.getMainHandItem();
                                 String rawName = BuiltInRegistries.ITEM.getKey(held.getItem()).getPath();
-                                BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(campfire).add(0, 0.25, 0), Direction.UP, campfire, false);
-                                var res = bot.gameMode.useItemOn(bot, level, held, InteractionHand.MAIN_HAND, hit);
-                                if (res.consumesAction() || cbe.placeFood(level, bot, held)) {
+                                var res = bot.gameMode.useItemOn(bot, level, held, InteractionHand.MAIN_HAND, clickHit);
+                                if (res.consumesAction()) {
                                     bot.swing(InteractionHand.MAIN_HAND, true);
                                     activeCampfirePos = campfire.immutable();
                                     campfireWatchUntilMs = System.currentTimeMillis() + 36_000L;
@@ -312,32 +326,37 @@ public final class FoodProvisioner {
             }
         }
 
-        // Tier 2: Visually known Smoker / Furnace (only inspect slots after walking up and opening it!)
+        // Tier 2: Visually known Smoker / Furnace via real vanilla WorkstationSession (unobstructed LOS -> open -> cook -> close!)
         BlockPos furnacePos = ownedFurnacePos != null ? ownedFurnacePos : findUsableFurnace(level, bot, 20);
-        if (furnacePos != null && level.getBlockEntity(furnacePos) instanceof AbstractFurnaceBlockEntity fbe) {
+        if (furnacePos != null && level.getBlockEntity(furnacePos) instanceof AbstractFurnaceBlockEntity) {
             boolean isLit = level.getBlockState(furnacePos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
             boolean canFuelOrCheck = isLit || furnacePos.equals(ownedFurnacePos) || hasSafeFurnaceFuel(bot.getInventory());
             if (canFuelOrCheck) {
-                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(furnacePos)) <= 3.5) {
-                    arbiter.submit(ChannelArbiter.Channel.LOOK, 58, 1, "cook_furnace_look",
-                        () -> gaze.trackPoint(bot, Vec3.atCenterOf(furnacePos), 0.85f, false));
-                    arbiter.submit(ChannelArbiter.Channel.MOVE, 58, 1, "cook_furnace_stand", () -> {
-                        bot.zza = 0.0f;
-                        bot.xxa = 0.0f;
-                        bot.setSprinting(false);
-                    });
-                    if (placeClickCooldown == 0 && GazeController.isLookAligned(bot, Vec3.atCenterOf(furnacePos), 30.0f)) {
-                        // Now that we are physically standing at & opening the furnace, verify it isn't occupied by a player
-                        if (!furnacePos.equals(ownedFurnacePos) && (!fbe.getItem(0).isEmpty() || !fbe.getItem(2).isEmpty())) {
-                            knownOccupiedFurnaces.put(furnacePos.immutable(), System.currentTimeMillis() + 180_000L);
-                            placeClickCooldown = 8;
-                            return false;
+                final BlockPos targetFurnace = furnacePos;
+                WorkstationSession ws = bot.getController().getWorkstationSession();
+                double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
+                WorkstationSession.Status wsStatus = (placeClickCooldown == 0 && bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(targetFurnace)) <= reachSq)
+                    ? ws.tickMenuInteraction(
+                        level, bot, targetFurnace, gaze, arbiter, "cook_furnace",
+                        WorkstationSession.computeDwellTicks(2),
+                        () -> {
+                            if (!(level.getBlockEntity(targetFurnace) instanceof AbstractFurnaceBlockEntity fbe)) return false;
+                            if (!targetFurnace.equals(ownedFurnacePos) && (!fbe.getItem(0).isEmpty() || !fbe.getItem(2).isEmpty())) {
+                                bot.getController().getHomesteadManager().getBeliefStore().markFurnaceOccupiedByOther(targetFurnace);
+                                return false;
+                            }
+                            interactWithOwnedFurnace(level, bot, targetFurnace, fbe, profile);
+                            return true;
                         }
-                        interactWithOwnedFurnace(level, bot, furnacePos, fbe, profile);
-                        placeClickCooldown = 12;
-                    }
-                } else {
-                    movementExecutor.tickNavigate(bot, furnacePos, 2.4, false, false, false, 0.90, false, fallMitigation, arbiter);
+                    )
+                    : (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(targetFurnace)) <= reachSq
+                        ? WorkstationSession.Status.IN_PROGRESS
+                        : WorkstationSession.Status.NEED_APPROACH);
+
+                if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
+                    movementExecutor.tickNavigate(bot, targetFurnace, 2.0, false, true, true, 0.90, false, fallMitigation, arbiter);
+                } else if (wsStatus == WorkstationSession.Status.COMPLETED || wsStatus == WorkstationSession.Status.FAILED) {
+                    placeClickCooldown = 14;
                 }
                 return true;
             }
@@ -357,8 +376,12 @@ public final class FoodProvisioner {
                         var res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
                         if (res.consumesAction() && level.getBlockState(placeSpot).getBlock() instanceof CampfireBlock) {
                             bot.swing(InteractionHand.MAIN_HAND, true);
-                            EphemeralBlockTracker.recordPlacedBlock(level, placeSpot, level.getBlockState(placeSpot), "wild_cook_campfire");
-                            EphemeralBlockTracker.deferCleanup(45_000L);
+                            releaseCampfireScope();
+                            activeCampfireScopeId = "food_cook:" + placeSpot.toShortString();
+                            EphemeralBlockTracker.recordPlacedBlock(
+                                level, placeSpot, level.getBlockState(placeSpot),
+                                "wild_cook_campfire", activeCampfireScopeId, EphemeralBlockTracker.ReclaimClass.WORKSTATION
+                            );
                             activeCampfirePos = placeSpot.immutable();
                             campfireWatchUntilMs = System.currentTimeMillis() + 42_000L;
                             placeClickCooldown = 10;
@@ -387,6 +410,7 @@ public final class FoodProvisioner {
                 fbe.setItem(2, out);
             }
             fbe.setChanged();
+            bot.getController().getHomesteadManager().syncOpenedFurnaceBelief(pos, fbe);
             bot.swing(InteractionHand.MAIN_HAND, true);
             AgentTelemetryProbe.record("PROVISION", "FURNACE_COLLECT", 500L,
                 "item=" + cookedName + "x" + count + " pos=" + pos.toShortString());
@@ -416,20 +440,26 @@ public final class FoodProvisioner {
             }
         }
 
-        // 3. Top up safe fuel into slot (1) if input has raw food and furnace isn't already fueled
+        // 3. Top up fuel thermodynamically using unified TechTreePlanner physics (eliminates fuel predicate drift!)
         boolean isLit = level.getBlockState(pos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
-        if (!fbe.getItem(0).isEmpty() && !isLit && fbe.getItem(1).isEmpty()) {
-            for (int i = 0; i < 36; i++) {
-                ItemStack st = inv.getItem(i);
-                if (isSafeFuelStack(st) && fbe.canPlaceItem(1, st)) {
-                    int fuelMove = (st.is(Items.COAL) || st.is(Items.CHARCOAL)) ? 1 : Math.min(st.getCount(), 3);
-                    fbe.setItem(1, st.copyWithCount(fuelMove));
-                    st.shrink(fuelMove);
-                    fbe.setChanged();
-                    break;
-                }
+        ItemStack curInput = fbe.getItem(0);
+        if (!curInput.isEmpty()) {
+            java.util.List<ItemStack> invView = new java.util.ArrayList<>(36);
+            for (int i = 0; i < 36; i++) invView.add(inv.getItem(i));
+            ItemStack[] slot1Ref = {fbe.getItem(1)};
+            int estLitRem = isLit ? 200 : 0;
+            TechTreePlanner.FurnaceFuelAssessment fuelRes = TechTreePlanner.topUpFurnaceFuelThermodynamic(
+                curInput.getCount(), slot1Ref, estLitRem, invView,
+                st -> TechTreePlanner.burnDurationTicks(level, st)
+            );
+            if (fuelRes.totalInsertedCount() > 0) {
+                fbe.setItem(1, slot1Ref[0]);
+                fbe.setChanged();
             }
         }
+
+        // Always sync opened furnace belief after collect/insert/fuel so WorldBeliefStore stays 100% consistent!
+        bot.getController().getHomesteadManager().syncOpenedFurnaceBelief(pos, fbe);
 
         if (fbe.getItem(0).isEmpty() && fbe.getItem(2).isEmpty()) {
             ownedFurnacePos = null;
@@ -532,14 +562,27 @@ public final class FoodProvisioner {
         }
 
         // 3. Gentle hunting scout patrol around Home when reserves are low
+        // If subterranean, navigate back toward the nearest known sky exit via shared CaveTopologyGraph instead of blind horizontal roaming!
         if (huntRoamPos != null) {
             if (bot.position().distanceTo(Vec3.atBottomCenterOf(huntRoamPos)) <= 2.5 || --huntRoamTimeout <= 0) {
                 huntRoamPos = null;
             } else {
-                movementExecutor.tickNavigate(bot, huntRoamPos, 2.0, false, false, false, 0.88, true, fallMitigation, arbiter);
+                boolean underground = bot.getController().getWorldView().isSubterranean(level, bot.blockPosition());
+                movementExecutor.tickNavigate(bot, huntRoamPos, 2.0, false, underground, underground, 0.88, true, fallMitigation, arbiter);
                 return true;
             }
         } else if (profile.effectiveTotalReserveNutrition() < 20) {
+            SubjectiveWorldView wv = bot.getController().getWorldView();
+            if (wv.isSubterranean(level, bot.blockPosition())) {
+                List<BlockPos> skyRoute = wv.getTopologyGraph().findRouteToNearestSkyAccess(bot.blockPosition(), nowMs);
+                if (!skyRoute.isEmpty()) {
+                    huntRoamPos = skyRoute.get(0);
+                    huntRoamTimeout = 160;
+                    movementExecutor.tickNavigate(bot, huntRoamPos, 2.0, false, true, true, 0.88, true, fallMitigation, arbiter);
+                    return true;
+                }
+                return false;
+            }
             for (int attempt = 0; attempt < 8; attempt++) {
                 double ang = bot.getRandom().nextDouble() * Math.PI * 2.0;
                 double r = 14.0 + bot.getRandom().nextDouble() * 18.0;
@@ -580,55 +623,16 @@ public final class FoodProvisioner {
 
     @Nullable
     private BlockPos findUsableLitCampfire(ServerLevel level, AgentPlayer bot, int radius) {
-        BlockPos origin = bot.blockPosition();
-        BlockPos best = null;
-        double bestDist = Double.MAX_VALUE;
-        for (BlockPos p : BlockPos.betweenClosed(origin.offset(-radius, -4, -radius), origin.offset(radius, 4, radius))) {
-            BlockState st = level.getBlockState(p);
-            if (st.getBlock() instanceof CampfireBlock && st.getValue(CampfireBlock.LIT)
-                && CompatBridge.canInteractBlockInClaim(bot, p)
-                && (bot.getController().getWorldView().isSectorKnown(p.getX(), p.getY(), p.getZ())
-                    || SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p)))) {
-                double d = p.distSqr(origin);
-                if (d < bestDist) {
-                    bestDist = d;
-                    best = p.immutable();
-                }
-            }
-        }
-        return best;
+        return bot.getController().getHomesteadManager().getBeliefStore().findUsableWorkstation(
+            level, bot, WorldBeliefStore.WorkstationKind.LIT_CAMPFIRE, radius, activeCampfirePos
+        );
     }
 
     @Nullable
     private BlockPos findUsableFurnace(ServerLevel level, AgentPlayer bot, int radius) {
-        long now = System.currentTimeMillis();
-        knownOccupiedFurnaces.entrySet().removeIf(e -> e.getValue() <= now);
-        BlockPos origin = bot.blockPosition();
-        BlockPos best = null;
-        double bestScore = Double.MAX_VALUE;
-        for (BlockPos p : BlockPos.betweenClosed(origin.offset(-radius, -4, -radius), origin.offset(radius, 4, radius))) {
-            BlockState st = level.getBlockState(p);
-            if (!(st.getBlock() instanceof AbstractFurnaceBlock)) continue;
-            if (st.getBlock() instanceof net.minecraft.world.level.block.BlastFurnaceBlock) continue;
-            if (!CompatBridge.canOpenContainerInClaim(bot, p)) continue;
-            if (!bot.getController().getWorldView().isSectorKnown(p.getX(), p.getY(), p.getZ())
-                && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) continue;
-
-            boolean isOwned = p.equals(ownedFurnacePos);
-            if (!isOwned && knownOccupiedFurnaces.containsKey(p)) continue;
-            // Visible exterior cue only: skip lit furnaces belonging to others without peeking inside slots!
-            boolean litExterior = st.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
-            if (!isOwned && litExterior) continue;
-
-            // Prefer Smokers (2x faster food cooking) and owned sessions
-            String id = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
-            double distPenalty = Math.sqrt(p.distSqr(origin)) - (id.contains("smoker") ? 4.0 : 0.0) - (isOwned ? 8.0 : 0.0);
-            if (distPenalty < bestScore) {
-                bestScore = distPenalty;
-                best = p.immutable();
-            }
-        }
-        return best;
+        return bot.getController().getHomesteadManager().getBeliefStore().findUsableWorkstation(
+            level, bot, WorldBeliefStore.WorkstationKind.FURNACE_FOOD, radius, ownedFurnacePos
+        );
     }
 
     private boolean isOwnedFurnaceLit(ServerLevel level) {
@@ -638,15 +642,9 @@ public final class FoodProvisioner {
 
     private static boolean hasSafeFurnaceFuel(Inventory inv) {
         for (int i = 0; i < 36; i++) {
-            if (isSafeFuelStack(inv.getItem(i))) return true;
+            if (TechTreePlanner.isUsableFurnaceFuel(inv.getItem(i))) return true;
         }
         return false;
-    }
-
-    private static boolean isSafeFuelStack(ItemStack st) {
-        if (st.isEmpty()) return false;
-        return st.is(Items.COAL) || st.is(Items.CHARCOAL) || st.is(Items.STICK)
-            || st.is(Items.DRIED_KELP_BLOCK) || st.is(ItemTags.PLANKS) || st.is(ItemTags.LOGS_THAT_BURN);
     }
 
     private static boolean canSetupWildernessCampfire(ServerLevel level, AgentPlayer bot) {
@@ -657,24 +655,7 @@ public final class FoodProvisioner {
         for (int i = 0; i < 36; i++) {
             if (inv.getItem(i).is(Items.CAMPFIRE)) return true;
         }
-        return hasCampfireCraftIngredients(inv);
-    }
-
-    private static boolean hasCampfireCraftIngredients(Inventory inv) {
-        int coal = 0;
-        int logs = 0;
-        int sticks = 0;
-        int planks = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.isEmpty()) continue;
-            if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) coal += st.getCount();
-            else if (st.is(ItemTags.LOGS_THAT_BURN)) logs += st.getCount();
-            else if (st.is(Items.STICK)) sticks += st.getCount();
-            else if (st.is(ItemTags.PLANKS)) planks += st.getCount();
-        }
-        int potentialSticks = sticks + (planks / 2) * 4;
-        return coal >= 1 && logs >= 3 && potentialSticks >= 3;
+        return false;
     }
 
     private static int ensureCampfireInHotbarOrCraft(AgentPlayer bot) {
@@ -684,54 +665,28 @@ public final class FoodProvisioner {
         }
         for (int i = 9; i < 36; i++) {
             if (inv.getItem(i).is(Items.CAMPFIRE)) {
-                return swapIntoSpareHotbar(inv, i);
+                return swapIntoSpareHotbar(bot, i);
             }
-        }
-        if (!hasCampfireCraftIngredients(inv)) return -1;
-
-        // Craft sticks from 2 planks if fewer than 3 sticks
-        int sticksNow = countMatching(inv, s -> s.is(Items.STICK));
-        if (sticksNow < 3) {
-            consumeMatching(inv, s -> s.is(ItemTags.PLANKS), 2);
-            inv.add(new ItemStack(Items.STICK, 4));
-        }
-        if (countMatching(inv, s -> s.is(Items.STICK)) < 3) return -1;
-
-        // Vanilla Campfire recipe: 3 sticks + 1 coal/charcoal + 3 burnable logs -> 1 campfire
-        consumeMatching(inv, s -> s.is(Items.STICK), 3);
-        consumeMatching(inv, s -> s.is(Items.COAL) || s.is(Items.CHARCOAL), 1);
-        consumeMatching(inv, s -> s.is(ItemTags.LOGS_THAT_BURN), 3);
-        ItemStack crafted = new ItemStack(Items.CAMPFIRE, 1);
-        int hot = findSpareHotbar(inv);
-        ItemStack prev = inv.getItem(hot).copy();
-        inv.setItem(hot, crafted);
-        if (!prev.isEmpty()) inv.add(prev);
-        AgentTelemetryProbe.record("PROVISION", "CRAFT_CAMPFIRE", 0L, "consumed=3sticks+1coal+3logs");
-        return hot;
-    }
-
-    private static int promoteRawToHotbar(AgentPlayer bot, int rawSlot) {
-        Inventory inv = bot.getInventory();
-        if (rawSlot >= 0 && rawSlot < 9) return rawSlot;
-        if (rawSlot >= 9 && rawSlot < 36) {
-            return swapIntoSpareHotbar(inv, rawSlot);
         }
         return -1;
     }
 
-    private static int swapIntoSpareHotbar(Inventory inv, int backpackSlot) {
-        int hot = findSpareHotbar(inv);
+    private static int promoteRawToHotbar(AgentPlayer bot, int rawSlot) {
+        if (rawSlot >= 0 && rawSlot < 9) return rawSlot;
+        if (rawSlot >= 9 && rawSlot < 36) {
+            return swapIntoSpareHotbar(bot, rawSlot);
+        }
+        return -1;
+    }
+
+    private static int swapIntoSpareHotbar(AgentPlayer bot, int backpackSlot) {
+        Inventory inv = bot.getInventory();
+        int hot = bot.getController().getLoadoutPrep().selectHotbarVictimSlot(bot);
+        if (hot < 0 || hot >= 9) hot = 1;
         ItemStack tmp = inv.getItem(hot).copy();
         inv.setItem(hot, inv.getItem(backpackSlot).copy());
         inv.setItem(backpackSlot, tmp);
         return hot;
-    }
-
-    private static int findSpareHotbar(Inventory inv) {
-        for (int i = 1; i < 9; i++) {
-            if (inv.getItem(i).isEmpty()) return i;
-        }
-        return 6;
     }
 
     @Nullable

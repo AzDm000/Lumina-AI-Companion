@@ -103,6 +103,7 @@ public final class AgentPlayer extends ServerPlayer {
     public void onServerTeleportPacket() {
         this.pendingClientMotion = null;
         this.pendingExplosionImpulse = null;
+        BridgeServer.bumpLifeEpoch("server_teleport");
         this.controller.onAuthoritativeServerTeleport();
     }
 
@@ -116,12 +117,27 @@ public final class AgentPlayer extends ServerPlayer {
     }
 
     @Override
+    public void aiStep() {
+        // Mirror vanilla client LocalPlayer.aiStep(): holding Shift in water triggers goDownInWater() (-0.04/tick).
+        // Server-side ServerPlayer lacks LocalPlayer's input hook, causing vertical diving asymmetry.
+        if (this.isShiftKeyDown() && this.isAffectedByFluids() && this.isInWater() && !this.onClimbable()) {
+            this.goDownInWater();
+        }
+        super.aiStep();
+    }
+
+    @Override
     protected void updatePlayerPose() {
-        // Prevent auto-crawling (Pose.SWIMMING) in 1-block-tall spaces so the model's crawl anim never triggers
+        // Allow native Pose.SWIMMING in water (for high-speed sprint-swimming & pitch-guided 3D diving)
+        // and Pose.SPIN_ATTACK (for Riptide), while still preventing dry-land 1-block auto-crawling.
         if (this.isSleeping()) {
             this.setPose(Pose.SLEEPING);
         } else if (this.isFallFlying()) {
             this.setPose(Pose.FALL_FLYING);
+        } else if (this.isAutoSpinAttack()) {
+            this.setPose(Pose.SPIN_ATTACK);
+        } else if (this.isInWater() && this.isSprinting()) {
+            this.setPose(Pose.SWIMMING);
         } else if (this.isCrouching()) {
             this.setPose(Pose.CROUCHING);
         } else {
@@ -196,6 +212,7 @@ public final class AgentPlayer extends ServerPlayer {
     public void die(DamageSource source) {
         super.die(source);
         this.lastKiller = source.getEntity();
+        BridgeServer.bumpLifeEpoch("died");
         this.controller.stopAll("died");
         BridgeServer.emitDeathEvent(this, source.getMsgId(), source.getEntity());
     }

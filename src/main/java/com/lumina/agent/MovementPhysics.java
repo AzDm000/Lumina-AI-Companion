@@ -68,6 +68,8 @@ public final class MovementPhysics {
     public static final double FAILED_WAYPOINT_PENALTY = 85.0;
 
     public static final double BLOCK_INTERACT_REACH = 4.4;
+    /** Unified safe interaction reach shared by WorkstationSession, HomesteadTopology, and NavigationGoal. */
+    public static final double INTERACT_REACH = 4.25;
     public static final double MAX_AUTO_STEP = 0.60;
     public static final double BOAT_WIDTH = 1.375;
     public static final double BOAT_HEIGHT = 0.5625;
@@ -133,6 +135,11 @@ public final class MovementPhysics {
 
     public static double entityHeight() {
         return Math.max(0.60, AgentConfig.get().hitboxHeight);
+    }
+
+    /** Single authoritative eye height matching AgentPlayer's compact 0.9m hitbox (default 0.75m). */
+    public static double entityEyeHeight() {
+        return Math.max(0.45, Math.min(entityHeight() - 0.05, AgentConfig.get().eyeHeight));
     }
 
     public static int getJumpBoostLevel(@Nullable LivingEntity entity) {
@@ -257,7 +264,8 @@ public final class MovementPhysics {
         double bestCost = Double.POSITIVE_INFINITY;
 
         var inv = bot.getInventory();
-        for (int slot = 0; slot < 9; slot++) {
+        int maxSlot = bot.getController().isInTightMeleeCrisis() ? 9 : 36;
+        for (int slot = 0; slot < maxSlot; slot++) {
             ItemStack st = inv.getItem(slot);
             if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
             Block candidateBlock = bi.getBlock();
@@ -296,16 +304,18 @@ public final class MovementPhysics {
             // Exact Pillar Inequality: jump apex MUST clear newTopY + 0.04 margin!
             if (maxApexFootY < newTopY + 0.04) continue;
 
-            // Continuous swept-volume headroom check from currentFootY all the way to newTopY + entityHeight
-            double sweepTop = Math.max(maxApexFootY, newTopY) + h + 0.03;
+            // Continuous swept-volume headroom check from currentFootY to required clearance height above newTopY
+            // (feet only need newTopY + 0.05 to place beneath; avoids false 0.15m apex bonk inside 2-high shafts!)
+            double sweepTop = Math.min(maxApexFootY, newTopY + 0.05) + h;
             if (!hasSweptVerticalClearance(level, footCell.getX() + 0.5, currentFootY + 0.02, sweepTop, footCell.getZ() + 0.5, w)) {
                 continue;
             }
 
-            // Economic + Time Cost: penalizes 0.5m half-steps per meter climbed so once leveled, full blocks win!
+            // Economic + Time Cost across L1+L2 TERRAIN_BLOCK logical slot (small +2 tick swap overhead for L2)
             double actionTicks = PILLAR_STEP_PENALTY / Math.min(1.0, gainY);
             double econTicks = expectedPlacementMaterialCost(bot, level, targetCell, st, placedState, returnProbability);
-            double totalCost = actionTicks + econTicks;
+            double swapTicks = slot >= 9 ? 2.0 : 0.0;
+            double totalCost = actionTicks + econTicks + swapTicks;
             if (totalCost < bestCost) {
                 bestCost = totalCost;
                 best = new PillarPlacementOption(slot, st, targetCell.immutable(), placedState, newTopY, totalCost);
@@ -315,17 +325,18 @@ public final class MovementPhysics {
     }
 
     /**
-     * Evaluates the best hotbar block item for horizontal conservative bridging into {@code airSupportCell},
-     * factoring in FallingBlock gravity failure and Expected Irreversible Material Cost.
+     * Evaluates the best TERRAIN_BLOCK slot across 0..35 (L1+L2; 0..8 only during tight melee crisis),
+     * factoring in FallingBlock gravity failure, Expected Irreversible Material Cost, and L2 swap cost.
      */
     public static int selectBestBridgeBlockSlot(
         ServerLevel level, AgentPlayer bot, BlockPos airSupportCell, double returnProbability
     ) {
         if (!CompatBridge.canPlaceInClaim(bot, airSupportCell)) return -1;
         var inv = bot.getInventory();
+        int maxSlot = bot.getController().isInTightMeleeCrisis() ? 9 : 36;
         int bestSlot = -1;
         double bestCost = Double.POSITIVE_INFINITY;
-        for (int slot = 0; slot < 9; slot++) {
+        for (int slot = 0; slot < maxSlot; slot++) {
             ItemStack st = inv.getItem(slot);
             if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
             Block b = bi.getBlock();
@@ -334,7 +345,8 @@ public final class MovementPhysics {
             if (SensitiveAuditManager.isFragileOrRedstoneFixture(def) || def.hasBlockEntity()) continue;
             if (!def.isCollisionShapeFullBlock(level, airSupportCell)) continue;
 
-            double cost = expectedPlacementMaterialCost(bot, level, airSupportCell, st, def, returnProbability);
+            double cost = expectedPlacementMaterialCost(bot, level, airSupportCell, st, def, returnProbability)
+                + (slot >= 9 ? 2.0 : 0.0);
             if (cost < bestCost) {
                 bestCost = cost;
                 bestSlot = slot;
@@ -385,39 +397,130 @@ public final class MovementPhysics {
     }
 
     /**
-     * Evaluates exact mining ticks and drop recoverability across hotbar tools using vanilla tool speed & tier rules.
+     * Evaluates optimal mining tool across L1+L2 (0..35; 0..8 only in tight melee crisis) using vanilla
+     * destroy progress + {@link LogicalRoleCatalog} durability/enchantment/Mending amortization economics.
+     * Automatically preserves combat-enchanted Diamond Axes and Fortune/Silk tools when cheaper utility tools exist,
+     * while revoking wear penalties when Mending is present on healthy tools!
      */
     public static MiningOption evaluateBestMiningTool(AgentPlayer bot, ServerLevel level, BlockPos pos, BlockState state) {
+        return evaluateBestMiningTool(bot, level, pos, state, bot.getController().isInTightMeleeCrisis());
+    }
+
+    /** Evaluates optimal mining tool restricted strictly to L1 hotbar slots 0..8 (zero L2 backpack access). */
+    public static MiningOption evaluateBestHotbarMiningTool(AgentPlayer bot, ServerLevel level, BlockPos pos, BlockState state) {
+        return evaluateBestMiningTool(bot, level, pos, state, true);
+    }
+
+    private static MiningOption evaluateBestMiningTool(
+        AgentPlayer bot, ServerLevel level, BlockPos pos, BlockState state, boolean hotbarOnly
+    ) {
         float hardness = state.getDestroySpeed(level, pos);
         if (hardness < 0.0f) return new MiningOption(-1, 999999, false);
         if (hardness == 0.0f) return new MiningOption(bot.getInventory().selected, 1, true);
 
         boolean fragileNeedsSilk = isShatterWithoutSilkTouch(state);
+        boolean fortuneValuable = LogicalRoleCatalog.isFortuneValuableBlock(state);
+        boolean silkBeneficial = LogicalRoleCatalog.isSilkTouchBeneficialBlock(state);
         var inv = bot.getInventory();
+        int maxSlot = hotbarOnly ? 9 : 36;
         int savedSlot = inv.selected;
-        int bestSlot = savedSlot;
-        float bestProgress = 0.0f;
-        boolean bestDrops = false;
 
-        try {
-            for (int i = 0; i < 9; i++) {
-                inv.selected = i;
-                ItemStack tool = inv.getItem(i);
-                float prog = state.getDestroyProgress(bot, level, pos);
-                boolean tierOk = !state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state);
-                boolean drops = tierOk && (!fragileNeedsSilk || hasSilkTouch(tool));
-                if (prog > bestProgress || (Math.abs(prog - bestProgress) < 1e-4f && drops && !bestDrops)) {
-                    bestProgress = prog;
-                    bestSlot = i;
-                    bestDrops = drops;
-                }
+        int bestSlot = savedSlot;
+        int bestTicks = 9999;
+        boolean bestDrops = false;
+        double bestEffectiveCost = Double.POSITIVE_INFINITY;
+
+        // Pure read-only destroy-progress calculation: NEVER mutates inv.selected or slot 0!
+        boolean evaluatedEmptyHand = false;
+        for (int i = 0; i < maxSlot; i++) {
+            ItemStack tool = inv.getItem(i);
+            if (tool.isEmpty()) {
+                if (evaluatedEmptyHand) continue;
+                evaluatedEmptyHand = true;
             }
-        } finally {
-            inv.selected = savedSlot;
+            float prog = computeDestroyProgressReadOnly(bot, level, pos, state, hardness, tool);
+            if (prog <= 1e-5f) continue;
+
+            int ticks = Math.max(1, (int) Math.ceil(1.0f / prog));
+            boolean tierOk = !state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state);
+            boolean drops = tierOk && (!fragileNeedsSilk || hasSilkTouch(tool));
+
+            LogicalRoleCatalog.ToolWearProfile wearProfile = LogicalRoleCatalog.ToolWearProfile.fromStack(tool);
+            double effCost = LogicalRoleCatalog.evaluateEffectiveWorkCostTicks(
+                ticks, wearProfile, fortuneValuable, silkBeneficial, i >= 9
+            );
+            // Strongly prefer tools that actually yield drops when drops are required
+            if (!drops && state.requiresCorrectToolForDrops()) {
+                effCost += 250.0;
+            }
+            if (effCost < bestEffectiveCost) {
+                bestEffectiveCost = effCost;
+                bestSlot = i;
+                bestTicks = ticks;
+                bestDrops = drops;
+            }
         }
 
-        int ticks = bestProgress <= 1e-5f ? 9999 : Math.max(1, (int) Math.ceil(1.0f / bestProgress));
-        return new MiningOption(bestSlot, ticks, bestDrops);
+        return new MiningOption(bestSlot, bestTicks, bestDrops);
+    }
+
+    /**
+     * Pure read-only replica of vanilla MC 1.21.4 {@code BlockState.getDestroyProgress} for an arbitrary
+     * candidate {@code tool} stack without mutating player inventory or triggering container sync side effects.
+     */
+    public static float computeDestroyProgressReadOnly(
+        AgentPlayer bot, ServerLevel level, BlockPos pos, BlockState state, float hardness, ItemStack tool
+    ) {
+        if (hardness < 0.0f) return 0.0f;
+        if (hardness == 0.0f) return 1.0f;
+
+        float speed = tool.getDestroySpeed(state);
+        if (speed > 1.0f) {
+            int eff = getEnchantmentLevel(tool, Enchantments.EFFICIENCY);
+            if (eff > 0 && !tool.isEmpty()) {
+                speed += (float) (eff * eff + 1);
+            }
+        }
+        MobEffectInstance haste = bot.getEffect(MobEffects.DIG_SPEED);
+        MobEffectInstance conduit = bot.getEffect(MobEffects.CONDUIT_POWER);
+        int hasteAmp = -1;
+        if (haste != null) hasteAmp = Math.max(hasteAmp, haste.getAmplifier());
+        if (conduit != null) hasteAmp = Math.max(hasteAmp, conduit.getAmplifier());
+        if (hasteAmp >= 0) {
+            speed *= 1.0f + (hasteAmp + 1) * 0.2f;
+        }
+        MobEffectInstance fatigue = bot.getEffect(MobEffects.DIG_SLOWDOWN);
+        if (fatigue != null) {
+            float mult = switch (fatigue.getAmplifier()) {
+                case 0 -> 0.3f;
+                case 1 -> 0.09f;
+                case 2 -> 0.0027f;
+                default -> 0.00081f;
+            };
+            speed *= mult;
+        }
+        if (bot.isEyeInFluid(FluidTags.WATER)) {
+            ItemStack helmet = bot.getItemBySlot(EquipmentSlot.HEAD);
+            if (getEnchantmentLevel(helmet, Enchantments.AQUA_AFFINITY) <= 0) {
+                speed /= 5.0f;
+            }
+        }
+        if (!bot.onGround()) {
+            speed /= 5.0f;
+        }
+        boolean canHarvest = !state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state);
+        return speed / hardness / (canHarvest ? 30.0f : 100.0f);
+    }
+
+    private static int getEnchantmentLevel(ItemStack stack, net.minecraft.resources.ResourceKey<Enchantment> key) {
+        if (stack == null || stack.isEmpty()) return 0;
+        ItemEnchantments ench = stack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
+        for (Holder<Enchantment> holder : ench.keySet()) {
+            if (holder.is(key)) {
+                return ench.getLevel(holder);
+            }
+        }
+        return 0;
     }
 
     private static boolean isShatterWithoutSilkTouch(BlockState state) {

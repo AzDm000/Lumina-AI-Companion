@@ -95,6 +95,122 @@ public final class TacticalBlackboard {
         }
     }
 
+    /**
+     * Purely Visually-Grounded Social Perception State (Zero X-Ray):
+     * Tracks continuous kinematic social signals for each visible real player:
+     * - Gaze & staring (brief watch vs sustained stare)
+     * - Trailing / shadowing while Deepseek is on the move
+     * - Work-axis overlap (foundation for future polite spatial yielding & contention)
+     * - Universal harvest-poaching attribution (detects players grabbing freshly mined/chopped drops)
+     */
+    public static final class SocialState {
+        public double gazeAtMeEma = 0.0;
+        public double continuousStareSec = 0.0;
+        public double trailingScore = 0.0;
+        public double trailingDurationSec = 0.0;
+        public double workAxisOverlapSec = 0.0;
+        public double poachSuspicion = 0.0;
+        public int observedPoachCount = 0;
+        public String lastPoachedItem = "";
+        public long lastPoachMs = 0L;
+        public long lastSocialCueEmitMs = 0L;
+        public long lastUpdateMs = 0L;
+
+        public void updateVisualKinematics(
+            Vec3 botEye, Vec3 botVel, Vec3 playerEye, Vec3 playerLook, Vec3 playerVel,
+            boolean playerBusy, double dist, double dtSec, long nowMs
+        ) {
+            double dt = Math.max(0.05, Math.min(1.5, dtSec));
+            lastUpdateMs = nowMs;
+
+            // 1. Gaze & sustained staring
+            Vec3 toBot = botEye.subtract(playerEye);
+            double len = toBot.length();
+            double lookDot = len > 0.2 ? playerLook.dot(toBot.scale(1.0 / len)) : 0.0;
+            boolean lookingAtMe = dist <= 18.0 && lookDot > 0.86;
+            double gazeInst = lookingAtMe ? Math.min(1.0, (lookDot - 0.86) / 0.12) : 0.0;
+            gazeAtMeEma = gazeAtMeEma * Math.exp(-dt / 1.8) + gazeInst * (1.0 - Math.exp(-dt / 1.8));
+            if (lookingAtMe) {
+                continuousStareSec = Math.min(30.0, continuousStareSec + dt);
+            } else {
+                continuousStareSec = Math.max(0.0, continuousStareSec - dt * 1.6);
+            }
+
+            // 2. Trailing / shadowing detection (player moving toward bot while bot moves away at close-mid range)
+            double botSpeed = Math.hypot(botVel.x, botVel.z);
+            Vec3 horizToBot = new Vec3(toBot.x, 0.0, toBot.z);
+            double hLen = horizToBot.length();
+            double towardSpeed = hLen > 0.2
+                ? (playerVel.x * horizToBot.x + playerVel.z * horizToBot.z) / hLen
+                : 0.0;
+            boolean trailingNow = dist >= 2.2 && dist <= 15.0 && botSpeed > 0.045 && towardSpeed > 0.035;
+            if (trailingNow) {
+                trailingDurationSec = Math.min(60.0, trailingDurationSec + dt);
+                trailingScore = Math.min(1.0, trailingScore + 0.14 * dt);
+            } else {
+                trailingDurationSec = Math.max(0.0, trailingDurationSec - dt * 0.7);
+                trailingScore *= Math.exp(-dt / 8.0);
+            }
+
+            // 3. Work-axis overlap (pure perception primitive; future polite-yield / contention anchor)
+            if (dist <= 3.8 && playerBusy && lookDot > 0.78) {
+                workAxisOverlapSec = Math.min(15.0, workAxisOverlapSec + dt);
+            } else {
+                workAxisOverlapSec = Math.max(0.0, workAxisOverlapSec - dt * 2.0);
+            }
+
+            // 4. Exponential decay of harvest-poach suspicion (90s characteristic horizon)
+            if (poachSuspicion > 0.0) {
+                poachSuspicion *= Math.exp(-dt / 90.0);
+                if (poachSuspicion < 0.03) {
+                    poachSuspicion = 0.0;
+                    observedPoachCount = 0;
+                }
+            }
+        }
+
+        public void recordObservedPoach(String itemId, long nowMs) {
+            observedPoachCount++;
+            poachSuspicion = Math.min(1.0, poachSuspicion + 0.36);
+            lastPoachedItem = itemId != null ? itemId : "drop";
+            lastPoachMs = nowMs;
+        }
+
+        public boolean isStaring() {
+            return continuousStareSec >= 3.2 && gazeAtMeEma >= 0.45;
+        }
+
+        public boolean isBeingWatched() {
+            return gazeAtMeEma >= 0.35 || continuousStareSec >= 1.2;
+        }
+
+        public boolean isTrailing() {
+            return trailingScore >= 0.55 && trailingDurationSec >= 5.0;
+        }
+
+        public boolean isActivePoacher() {
+            return poachSuspicion >= 0.45;
+        }
+
+        public String toCompactSummary(long nowMs) {
+            StringBuilder sb = new StringBuilder();
+            if (isStaring()) {
+                sb.append(String.format("staring(%.1fs)", continuousStareSec));
+            } else if (isBeingWatched()) {
+                sb.append("watching");
+            }
+            if (isTrailing()) {
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(String.format("trailing(%.1fs)", trailingDurationSec));
+            }
+            if (poachSuspicion >= 0.30 && nowMs - lastPoachMs <= 90_000L) {
+                if (sb.length() > 0) sb.append(", ");
+                sb.append("poached_harvest(").append(observedPoachCount).append("x ").append(lastPoachedItem).append(")");
+            }
+            return sb.toString();
+        }
+    }
+
     public static final class EntityBelief {
         public final UUID uuid;
         public String name;
@@ -142,6 +258,7 @@ public final class TacticalBlackboard {
 
         public ThreatProfile profile = new ThreatProfile(2.5, false, 0.35, 0.4, 0.23, false);
         public final OpponentProfile habits = new OpponentProfile();
+        public final SocialState social = new SocialState();
 
         public EntityBelief(UUID uuid, String name, String archetype, boolean isPlayer, Vec3 pos) {
             this.uuid = uuid;
@@ -257,12 +374,6 @@ public final class TacticalBlackboard {
         }
     }
 
-    public static final class SquadReservations {
-        public final List<Vec3> firingLanes = Collections.emptyList();
-        public final Map<UUID, UUID> frontlineTokens = Collections.emptyMap();
-        public final List<UUID> distressSignals = Collections.emptyList();
-    }
-
     private final Map<UUID, EntityBelief> beliefs = new ConcurrentHashMap<>();
     private final Map<UUID, Long> witnessedPlayersMs = new ConcurrentHashMap<>();
     private final Map<String, Long> confirmedDefeatedMs = new ConcurrentHashMap<>();
@@ -271,7 +382,6 @@ public final class TacticalBlackboard {
     private final Map<String, Double> playerAffinityMap = new ConcurrentHashMap<>();
     private final Map<UUID, Long> detourIgnoredTargets = new ConcurrentHashMap<>();
     public final PerceptionQueue perceptionQueue = new PerceptionQueue();
-    public final SquadReservations reservations = new SquadReservations();
 
     // Blind-side incoming attack azimuth & unseen invisible prankster state
     @Nullable private Vec3 alertLookTarget = null;
@@ -828,6 +938,18 @@ public final class TacticalBlackboard {
 
                 updateOpponentProfile(bot, le, b, holdingAxe, raisingShield, aimingRanged);
 
+                if (b.isPlayer) {
+                    double dtSec = b.social.lastUpdateMs > 0L
+                        ? Math.max(0.05, (now - b.social.lastUpdateMs) / 1000.0)
+                        : 0.25;
+                    boolean playerBusy = le.swinging || le.isUsingItem() || le.isCrouching();
+                    b.social.updateVisualKinematics(
+                        bot.getEyePosition(), bot.getDeltaMovement(),
+                        le.getEyePosition(), le.getLookAngle(), b.lastVisibleVel,
+                        playerBusy, dist, dtSec, now
+                    );
+                }
+
                 if (b.isHostile() && dist <= 22.0) {
                     Vec3 look = le.getLookAngle();
                     Vec3 toBot = bot.getEyePosition().subtract(le.getEyePosition());
@@ -962,6 +1084,39 @@ public final class TacticalBlackboard {
         this.wasObservedPrev = this.amIObserved;
         this.amIObserved = anyObservingMe;
         this.justBrokeLos = this.wasObservedPrev && !this.amIObserved;
+    }
+
+    /**
+     * Purely visual (zero X-Ray) lookup of a currently visible real player standing within pickup radius
+     * of a harvest drop spot, used for causal harvest-poaching attribution.
+     */
+    @Nullable
+    public EntityBelief findVisiblePlayerNearHarvest(Vec3 harvestCenter, double maxDist) {
+        double maxSq = maxDist * maxDist;
+        EntityBelief closest = null;
+        double bestSq = Double.POSITIVE_INFINITY;
+        for (EntityBelief b : beliefs.values()) {
+            if (!b.isPlayer || !b.visibleNow) continue;
+            double dSq = b.lastKnownPos.distanceToSqr(harvestCenter);
+            if (dSq <= maxSq && dSq < bestSq) {
+                bestSq = dSq;
+                closest = b;
+            }
+        }
+        return closest;
+    }
+
+    /** Returns true if any currently visible player near {@code pos} has active harvest-poach suspicion. */
+    @Nullable
+    public EntityBelief findActivePoacherNear(Vec3 pos, double radius) {
+        double rSq = radius * radius;
+        for (EntityBelief b : beliefs.values()) {
+            if (!b.isPlayer || !b.visibleNow || !b.social.isActivePoacher()) continue;
+            if (b.lastKnownPos.distanceToSqr(pos) <= rSq) {
+                return b;
+            }
+        }
+        return null;
     }
 
     private void updateOpponentProfile(

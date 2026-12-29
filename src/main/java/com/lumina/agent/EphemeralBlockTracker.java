@@ -45,6 +45,11 @@ public final class EphemeralBlockTracker {
         return t;
     });
 
+    public enum ReclaimClass {
+        TERRAIN,
+        WORKSTATION
+    }
+
     public static final class FootprintEntry {
         public String dimension;
         public int x, y, z;
@@ -52,9 +57,19 @@ public final class EphemeralBlockTracker {
         public boolean isFluidSource;
         public long placedAtMs;
         public String reason;
+        /** RAII owning scope identifier (e.g. "project:craft_iron_chestplate:4" or "maneuver"). */
+        public String ownerScope = "maneuver";
+        /** False while an owning project scope is active; set true automatically on scope exit (destructor trigger). */
+        public boolean scopeReleased = true;
+        /** Resource value class governing recall distance and destructor ordering. */
+        public String reclaimClass = ReclaimClass.TERRAIN.name();
 
         public BlockPos pos() {
             return new BlockPos(x, y, z);
+        }
+
+        public boolean isWorkstation() {
+            return ReclaimClass.WORKSTATION.name().equals(reclaimClass);
         }
     }
 
@@ -115,32 +130,89 @@ public final class EphemeralBlockTracker {
     }
 
     public static void recordPlacedBlock(ServerLevel level, BlockPos pos, BlockState state, String reason) {
+        recordPlacedBlock(level, pos, state, reason, "maneuver", ReclaimClass.TERRAIN);
+    }
+
+    /**
+     * RAII Scoped Resource Registration:
+     * Associates a temporary placed block with an {@code ownerScope}. Project-owned scopes hold the block live
+     * ({@code scopeReleased = false}) until {@link #releaseScope(String)} is invoked on project completion/abort,
+     * guaranteeing automatic polymorphic teardown (drain-before-break for furnaces/containers) without timers.
+     */
+    public static void recordPlacedBlock(
+        ServerLevel level, BlockPos pos, BlockState state, String reason,
+        @Nullable String ownerScope, ReclaimClass reclaimClass
+    ) {
         if (state.isAir()) return;
         String dim = level.dimension().location().toString();
         String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+        boolean isFluid = state.getFluidState().is(FluidTags.WATER) || state.is(Blocks.POWDER_SNOW);
+        recordEntryInternal(dim, pos, id, isFluid, reason, ownerScope, reclaimClass);
+        saveAsync();
+    }
+
+    static void recordEntryInternal(
+        String dim, BlockPos pos, String blockId, boolean isFluidSource, String reason,
+        @Nullable String ownerScope, ReclaimClass reclaimClass
+    ) {
         ENTRIES.removeIf(e -> e.x == pos.getX() && e.y == pos.getY() && e.z == pos.getZ() && dim.equals(e.dimension));
+
+        String scope = (ownerScope == null || ownerScope.isBlank()) ? "maneuver" : ownerScope;
+        boolean releasedNow = "maneuver".equals(scope);
 
         FootprintEntry entry = new FootprintEntry();
         entry.dimension = dim;
         entry.x = pos.getX();
         entry.y = pos.getY();
         entry.z = pos.getZ();
-        entry.blockId = id;
-        entry.isFluidSource = state.getFluidState().is(FluidTags.WATER) || state.is(Blocks.POWDER_SNOW);
+        entry.blockId = blockId;
+        entry.isFluidSource = isFluidSource;
         entry.placedAtMs = System.currentTimeMillis();
         entry.reason = reason != null ? reason : "temp";
+        entry.ownerScope = scope;
+        entry.scopeReleased = releasedNow;
+        entry.reclaimClass = (reclaimClass != null ? reclaimClass : ReclaimClass.TERRAIN).name();
         ENTRIES.add(entry);
         indexSelfPlaced(dim, pos.asLong());
         while (ENTRIES.size() > 96) {
             ENTRIES.remove(0);
         }
-        deferCleanup(4_000L);
-        saveAsync();
+        if (releasedNow) {
+            deferCleanup(4_000L);
+        }
     }
 
-    /** Records permanent cave torches placed by Deepseek so they NEVER pollute Phi_anthro or trigger hidden-room alerts. */
-    public static void recordSelfCaveTorch(ServerLevel level, BlockPos pos) {
-        indexSelfPlaced(level.dimension().location().toString(), pos.asLong());
+    /**
+     * RAII Scope Destructor Trigger:
+     * Releases all ephemeral resources acquired by {@code ownerScope} so the polymorphic destructor
+     * drains and reclaims them cleanly once the owning project finishes or aborts.
+     */
+    public static int releaseScope(@Nullable String ownerScope) {
+        if (ownerScope == null || ownerScope.isBlank()) return 0;
+        int released = 0;
+        for (FootprintEntry e : ENTRIES) {
+            if (ownerScope.equals(e.ownerScope) && !e.scopeReleased) {
+                e.scopeReleased = true;
+                released++;
+            }
+        }
+        if (released > 0) {
+            // Allow immediate workstation teardown once its owning project explicitly exits
+            holdCleanupUntilMs = Math.min(holdCleanupUntilMs, System.currentTimeMillis());
+            saveAsync();
+        }
+        return released;
+    }
+
+    static void clearForTest() {
+        ENTRIES.clear();
+        SELF_PLACED_INDEX.clear();
+        SELF_PLACED_FIFO.clear();
+        holdCleanupUntilMs = 0L;
+    }
+
+    static List<FootprintEntry> snapshotEntriesForTest() {
+        return new ArrayList<>(ENTRIES);
     }
 
     private static void indexSelfPlaced(String dim, long packedPos) {
@@ -191,6 +263,8 @@ public final class EphemeralBlockTracker {
         List<FootprintEntry> candidates = new ArrayList<>();
 
         for (FootprintEntry e : ENTRIES) {
+            // Never tear down a scoped resource while its owning project is still active!
+            if (!e.scopeReleased) continue;
             if (now - e.placedAtMs > MAX_AGE_MS) {
                 if (toDrop == null) toDrop = new ArrayList<>();
                 toDrop.add(e);
@@ -199,14 +273,18 @@ public final class EphemeralBlockTracker {
             if (!dim.equals(e.dimension)) continue;
 
             BlockPos p = e.pos();
+            double maxRecallDist = e.isWorkstation() ? 56.0 : 40.0;
             double distSq = bot.blockPosition().distSqr(p);
-            if (distSq > 40.0 * 40.0) {
-                if (now - e.placedAtMs > 90_000L) {
+            if (distSq > maxRecallDist * maxRecallDist) {
+                if (!e.isWorkstation() && now - e.placedAtMs > 90_000L) {
                     if (toDrop == null) toDrop = new ArrayList<>();
                     toDrop.add(e);
                 }
                 continue;
             }
+
+            // Loaded-Chunk Gate: never inspect or falsely drop an entry in an unloaded chunk!
+            if (!level.hasChunkAt(p)) continue;
 
             BlockState cur = level.getBlockState(p);
             String curId = BuiltInRegistries.BLOCK.getKey(cur.getBlock()).getPath();
@@ -220,12 +298,9 @@ public final class EphemeralBlockTracker {
                 continue;
             }
 
-            // Never break a temporary block directly underneath our own feet if it would drop us into a deep pit!
+            // Never break a temporary block directly underneath our own feet if it would drop us into a pit!
             if (p.equals(bot.blockPosition().below())) {
-                BlockPos belowTwo = p.below();
-                boolean enclosedBelow = SubterraneanNavigator.isHorizontallyEnclosed(level, p)
-                    || level.getBlockState(belowTwo).isAir();
-                if (enclosedBelow) {
+                if (isUnsafeDropBelow(level, p)) {
                     continue;
                 }
             }
@@ -248,10 +323,29 @@ public final class EphemeralBlockTracker {
         }
         if (candidates.isEmpty()) return null;
 
-        // Sort strictly Top-Down (highest Y first), then LIFO (newest first) so pillars dismantle from top to ground!
-        candidates.sort(Comparator.<FootprintEntry>comparingInt(a -> a.y).reversed()
+        // Reclaim released WORKSTATION resources first (drain & recover field furnaces/tables),
+        // then Top-Down (highest Y first) LIFO for terrain pillars/bridges!
+        candidates.sort(Comparator.<FootprintEntry, Boolean>comparing(FootprintEntry::isWorkstation).reversed()
+            .thenComparing(Comparator.<FootprintEntry>comparingInt(a -> a.y).reversed())
             .thenComparing(Comparator.comparingLong((FootprintEntry a) -> a.placedAtMs).reversed()));
         return candidates.get(0);
+    }
+
+    private static boolean isUnsafeDropBelow(ServerLevel level, BlockPos footBlock) {
+        BlockPos below = footBlock.below();
+        if (level.getBlockState(below).getCollisionShape(level, below).isEmpty()) {
+            return true;
+        }
+        // Check if stepping out from footBlock level is boxed in on all 4 sides
+        int blockedSides = 0;
+        for (net.minecraft.core.Direction d : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+            BlockPos adj = footBlock.relative(d);
+            if (!level.getBlockState(adj).getCollisionShape(level, adj).isEmpty()
+                && !level.getBlockState(adj.above()).getCollisionShape(level, adj.above()).isEmpty()) {
+                blockedSides++;
+            }
+        }
+        return blockedSides >= 4;
     }
 
     public static boolean isTrackedAt(String dim, BlockPos pos) {

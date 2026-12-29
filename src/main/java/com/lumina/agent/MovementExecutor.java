@@ -4,6 +4,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
@@ -38,6 +39,12 @@ public final class MovementExecutor {
         MIDAIR_STEER
     }
 
+    public enum PillarStepOutcome {
+        IN_PROGRESS,
+        PLACED,
+        FAILED
+    }
+
     private List<Pathfinder.PathStep> path = Collections.emptyList();
     private int pathIndex = 0;
     @Nullable private BlockPos activeGoal = null;
@@ -60,11 +67,14 @@ public final class MovementExecutor {
     private int lastCrackStage = -1;
 
     private final Map<BlockPos, Long> failedWaypoints = new ConcurrentHashMap<>();
-    private boolean directMode = false;
 
-    public void setDirectMode(boolean direct) {
-        this.directMode = direct;
-    }
+    // Macro-detour state to break long-range (>16m) shoreline/peninsula/wall local minima without ping-ponging
+    @Nullable private BlockPos macroTrackedDest = null;
+    private double macroBestDistToDest = Double.MAX_VALUE;
+    private int macroStagnantTicks = 0;
+    @Nullable private BlockPos macroDetourGoal = null;
+    private int macroDetourTicks = 0;
+    private int macroDetourSign = 1;
 
     public void clear() {
         cancelProgressiveMining(null);
@@ -76,6 +86,22 @@ public final class MovementExecutor {
         pillaringMidair = false;
         pillarTicks = 0;
         stepStuckTicks = 0;
+        macroTrackedDest = null;
+        macroBestDistToDest = Double.MAX_VALUE;
+        macroStagnantTicks = 0;
+        macroDetourGoal = null;
+        macroDetourTicks = 0;
+    }
+
+    /** True while navigating toward an underwater target below current Y (suppresses swim_float repath bounce). */
+    public boolean isActivelyDiving(AgentPlayer bot) {
+        if (bot == null || !bot.isInWater() || activeGoal == null) return false;
+        if (activeGoal.getY() >= bot.getY() - 0.5) return false;
+        return !path.isEmpty() || inflightSearch != null;
+    }
+
+    public boolean isExecutingMacroDetour() {
+        return macroDetourGoal != null && macroDetourTicks > 0;
     }
 
     public void cancelProgressiveMining(@Nullable ServerLevel level) {
@@ -115,6 +141,7 @@ public final class MovementExecutor {
             return t == Pathfinder.StepType.SPRINT_JUMP
                 || t == Pathfinder.StepType.TRANSIT_SPRINT
                 || t == Pathfinder.StepType.VERTICAL_PILLAR
+                || t == Pathfinder.StepType.MINE_CEILING_PILLAR
                 || t == Pathfinder.StepType.MLG_WATER
                 || t == Pathfinder.StepType.MLG_BOAT
                 || t == Pathfinder.StepType.MLG_ITEM
@@ -203,47 +230,108 @@ public final class MovementExecutor {
         FallMitigation fallMitigation,
         ChannelArbiter arbiter
     ) {
+        return tickNavigate(
+            bot, NavigationGoal.fromLegacy(dest, arriveDist),
+            sprint, allowPlace, allowMine, returnProb, allowParkour, fallMitigation, arbiter
+        );
+    }
+
+    public boolean tickNavigate(
+        AgentPlayer bot,
+        NavigationGoal navGoal,
+        boolean sprint,
+        boolean allowPlace,
+        boolean allowMine,
+        double returnProb,
+        boolean allowParkour,
+        FallMitigation fallMitigation,
+        ChannelArbiter arbiter
+    ) {
         ServerLevel level = bot.serverLevel();
         GazeController gaze = bot.getController().getGaze();
         pruneFailedWaypoints(level.getGameTime());
+        BlockPos dest = navGoal.anchorPos();
+
+        // Online O(1) Bellman Return-Time Field update from real lived locomotion transitions
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        if (hm.hasHomestead() && hm.getHomesteadAnchor() != null) {
+            bot.getController().getWorldView().recordLocomotionReturnTime(
+                level.dimension().location().toString(), bot.blockPosition(), hm.getHomesteadAnchor(), System.currentTimeMillis()
+            );
+        }
 
         BlockPos underNow = BlockPos.containing(bot.getX(), bot.getY() - 0.08, bot.getZ());
         boolean standingOnTransient = MovementPhysics.profileSupportSurface(
             level, underNow, level.getBlockState(underNow), bot
         ).isTransient();
-        if (!standingOnTransient && bot.position().distanceToSqr(Vec3.atCenterOf(dest)) <= arriveDist * arriveDist) {
+        if (!standingOnTransient && navGoal.isSatisfied(level, bot.getX(), bot.getY(), bot.getZ())) {
             clear();
             return true;
         }
-        // Self-rescue from a >= 2-block enclosed vertical pit in unclaimed wilderness even when caller passed allowPlace=false!
-        if (!allowPlace && SubterraneanNavigator.isHorizontallyEnclosed(level, bot.blockPosition())
-            && CompatBridge.canEditClaim(bot, bot.blockPosition())
-            && bot.getController().getWorldView().sampleAnthropicPotential(level, bot.blockPosition()) < 0.25) {
-            allowPlace = true;
-            allowMine = true;
+
+        // Long-range (>16m) stagnation-aware macro-detour: breaks river-peninsula & wall local minima cleanly
+        double curDestDist = bot.position().distanceTo(Vec3.atBottomCenterOf(dest));
+        if (macroTrackedDest == null || macroTrackedDest.distSqr(dest) > 16.0) {
+            macroTrackedDest = dest.immutable();
+            macroBestDistToDest = curDestDist;
+            macroStagnantTicks = 0;
+            macroDetourGoal = null;
+            macroDetourTicks = 0;
+        } else if (curDestDist + 2.0 < macroBestDistToDest) {
+            macroBestDistToDest = curDestDist;
+            macroStagnantTicks = 0;
+        }
+        if (macroDetourGoal != null) {
+            if (bot.position().distanceToSqr(Vec3.atBottomCenterOf(macroDetourGoal)) <= 12.25
+                || --macroDetourTicks <= 0
+                || curDestDist < macroBestDistToDest - 1.5) {
+                macroDetourGoal = null;
+                macroDetourTicks = 0;
+            }
+        } else if (curDestDist > 16.0 && activeMiningPos == null && ++macroStagnantTicks >= 140) {
+            BlockPos detour = pickMacroDetourWaypoint(level, bot, dest, macroDetourSign);
+            macroDetourSign = -macroDetourSign;
+            macroStagnantTicks = 0;
+            if (detour != null) {
+                macroDetourGoal = detour;
+                macroDetourTicks = 150;
+            }
         }
 
-        boolean goalChanged = activeGoal == null || activeGoal.distSqr(dest) > 2.25;
-        boolean needRepath = path.isEmpty() || pathIndex >= path.size() || goalChanged || repathCooldown <= 0;
+        NavigationGoal effectiveGoal = macroDetourGoal != null
+            ? NavigationGoal.StandPoint.near(macroDetourGoal, 2.5)
+            : navGoal;
+        BlockPos effectiveDest = effectiveGoal.anchorPos();
+        boolean goalChanged = activeGoal == null || activeGoal.distSqr(effectiveDest) > 2.25;
+        boolean pathEmpty = path.isEmpty() || pathIndex >= path.size();
+        boolean approachingPartialEnd = !pathEmpty
+            && (path.size() - pathIndex) <= 5
+            && path.get(path.size() - 1).pos().distSqr(effectiveDest) > 16.0;
+        boolean driftedOffPath = !pathEmpty
+            && bot.position().distanceToSqr(Vec3.atBottomCenterOf(path.get(pathIndex).pos())) > 6.25;
+
+        // Event-driven healthy-path retention: NEVER discard a healthy path on a fixed 1.6s timer!
+        boolean needRepath = pathEmpty || goalChanged || ((approachingPartialEnd || driftedOffPath) && repathCooldown <= 0);
         if (needRepath && !isActionLocked(bot, fallMitigation)) {
-            if (inflightSearch == null || !inflightSearch.getGoal().equals(dest)) {
+            if (inflightSearch == null || !inflightSearch.getNavigationGoal().equals(effectiveGoal)) {
                 Pathfinder.Capabilities caps = Pathfinder.Capabilities.fromBot(bot, allowPlace, allowMine, allowParkour, returnProb);
                 inflightSearch = new Pathfinder.IncrementalSearch(
-                    level, bot.getX(), bot.getY(), bot.getZ(), dest, Math.max(1.2, arriveDist), caps, failedWaypoints.keySet()
+                    level, bot.getX(), bot.getY(), bot.getZ(), effectiveGoal, caps, failedWaypoints.keySet()
                 );
-                activeGoal = dest;
+                activeGoal = effectiveDest;
             }
         } else if (repathCooldown > 0) {
             repathCooldown--;
         }
 
         if (inflightSearch != null) {
-            if (inflightSearch.step(1.2, 85)) {
+            if (inflightSearch.step(1.35, 48)) {
                 cancelProgressiveMining(level);
-                path = inflightSearch.getResult();
-                pathIndex = 0;
+                List<Pathfinder.PathStep> nextPath = inflightSearch.getResult();
+                path = nextPath;
+                pathIndex = computeForwardSpliceIndex(nextPath, bot.position());
                 inflightSearch = null;
-                repathCooldown = 22;
+                repathCooldown = 20;
                 stepStuckTicks = 0;
                 lastProgressPos = bot.position();
                 parkourPhase = ParkourPhase.NONE;
@@ -255,16 +343,46 @@ public final class MovementExecutor {
             return false;
         }
 
+        // Generalized boat crossing lifecycle: deploy boat for long open surface water crossings (>= 10 steps)
+        // across ALL navigation callers (Autonomy, Explore, Companion, Goto), when destination is dry land.
+        if (!bot.isPassenger() && bot.isInWater() && bot.getController().getBlackboard().autoBoatCrossing
+            && !bot.getController().isInTightMeleeCrisis() && !Pathfinder.isWater(level, dest)) {
+            int consecutiveSurfaceSwim = 0;
+            for (int i = pathIndex; i < path.size() && consecutiveSurfaceSwim < 10; i++) {
+                Pathfinder.StepType st = path.get(i).type();
+                if (st == Pathfinder.StepType.SWIM_SURFACE || st == Pathfinder.StepType.SWIM) {
+                    consecutiveSurfaceSwim++;
+                } else {
+                    break;
+                }
+            }
+            if (consecutiveSurfaceSwim >= 10) {
+                bot.getController().tryDeployBoatInWater(dest);
+                if (bot.isPassenger()) {
+                    clear();
+                    return false;
+                }
+            }
+        }
+
         Pathfinder.PathStep step = path.get(pathIndex);
         Vec3 targetCenter = new Vec3(step.pos().getX() + 0.5, step.surfaceY(), step.pos().getZ() + 0.5);
 
         double hDistSq = sq(targetCenter.x - bot.getX()) + sq(targetCenter.z - bot.getZ());
         double yDiff = Math.abs(targetCenter.y - bot.getY());
-        double reachRad = (step.type() == Pathfinder.StepType.SPRINT_JUMP || step.type() == Pathfinder.StepType.TRANSIT_SPRINT)
-            ? 0.55 : 0.45;
-        boolean stepComplete = (step.type() == Pathfinder.StepType.VERTICAL_PILLAR)
+        boolean isAquatic = Pathfinder.isAquaticStep(step.type());
+        double reachRad = isAquatic
+            ? (step.type() == Pathfinder.StepType.SWIM_EXIT ? 0.55 : 0.62)
+            : ((step.type() == Pathfinder.StepType.SPRINT_JUMP || step.type() == Pathfinder.StepType.TRANSIT_SPRINT)
+                ? 0.55 : 0.45);
+        double yTol = isAquatic
+            ? ((step.type() == Pathfinder.StepType.SWIM_SURFACE || step.type() == Pathfinder.StepType.SWIM) ? 1.05 : 0.85)
+            : 0.65;
+        boolean isPillarStep = step.type() == Pathfinder.StepType.VERTICAL_PILLAR
+            || step.type() == Pathfinder.StepType.MINE_CEILING_PILLAR;
+        boolean stepComplete = isPillarStep
             ? (bot.getY() >= step.surfaceY() - 0.06 && bot.onGround())
-            : (hDistSq <= reachRad * reachRad && yDiff <= 0.65);
+            : (hDistSq <= reachRad * reachRad && yDiff <= yTol);
 
         if (stepComplete) {
             cancelProgressiveMining(level);
@@ -274,7 +392,7 @@ public final class MovementExecutor {
             pillaringMidair = false;
             lastProgressPos = bot.position();
             return !standingOnTransient && pathIndex >= path.size()
-                && bot.position().distanceToSqr(Vec3.atCenterOf(dest)) <= arriveDist * arriveDist;
+                && navGoal.isSatisfied(level, bot.getX(), bot.getY(), bot.getZ());
         }
 
         if (activeMiningPos != null || bot.position().distanceToSqr(lastProgressPos) > 0.035) {
@@ -282,7 +400,8 @@ public final class MovementExecutor {
             stepStuckTicks = 0;
         } else if (++stepStuckTicks > 36) {
             cancelProgressiveMining(level);
-            failedWaypoints.put(step.pos().immutable(), level.getGameTime() + 220L);
+            long blacklistTtl = curDestDist > 16.0 ? 600L : 220L;
+            failedWaypoints.put(step.pos().immutable(), level.getGameTime() + blacklistTtl);
             parkourPhase = ParkourPhase.NONE;
             pillaringMidair = false;
             repathCooldown = 0;
@@ -302,8 +421,14 @@ public final class MovementExecutor {
             case PLACE_BRIDGE -> tickBridgeStep(bot, level, gaze, step, targetCenter, arbiter);
             case VERTICAL_PILLAR -> tickVerticalPillarStep(bot, level, gaze, step, arbiter);
             case MINE_THROUGH -> tickMineThroughStep(bot, level, gaze, step, targetCenter, arbiter);
+            case MINE_STAIR_UP -> tickMineStairUpStep(bot, level, gaze, step, targetCenter, arbiter);
+            case MINE_STAIR_DOWN -> tickMineStairDownStep(bot, level, gaze, step, targetCenter, arbiter);
+            case MINE_CEILING_PILLAR -> tickMineCeilingPillarStep(bot, level, gaze, step, arbiter);
             case OPEN_DOOR -> tickDoorStep(bot, level, gaze, step, targetCenter, effectiveSprint, arbiter);
             case CLIMB -> tickClimbStep(bot, gaze, step, targetCenter, arbiter);
+            case SWIM, SWIM_SURFACE -> tickSwimSurfaceStep(bot, gaze, step, targetCenter, effectiveSprint, arbiter);
+            case SWIM_3D -> tickSwim3DStep(bot, gaze, step, targetCenter, effectiveSprint, arbiter);
+            case SWIM_EXIT -> tickSwimExitStep(bot, gaze, step, targetCenter, arbiter);
             default -> tickStandardStep(bot, gaze, step, targetCenter, effectiveSprint, standingOnTransient, arbiter);
         }
         return false;
@@ -313,12 +438,19 @@ public final class MovementExecutor {
         AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
         ChannelArbiter arbiter, String owner, boolean autonomous
     ) {
-        return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, true);
+        return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, true, -1);
     }
 
     public boolean tickProgressiveMineBlock(
         AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
         ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool
+    ) {
+        return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, autoSelectBestTool, -1);
+    }
+
+    public boolean tickProgressiveMineBlock(
+        AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
+        ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool, int forcedHotbarSlot
     ) {
         BlockState state = level.getBlockState(targetPos);
         if (state.isAir()) {
@@ -346,10 +478,6 @@ public final class MovementExecutor {
             lastCrackStage = -1;
         }
 
-        // Auto-promote matching tool from L2 backpack (9..35) if hotbar lacks a proper tool and not in tight melee!
-        if (autoSelectBestTool && !bot.getController().isInTightMeleeCrisis()) {
-            ensureMatchingToolInHotbar(bot, state);
-        }
         MovementPhysics.MiningOption toolOpt = autoSelectBestTool
             ? MovementPhysics.evaluateBestMiningTool(bot, level, targetPos, state)
             : null;
@@ -361,8 +489,24 @@ public final class MovementExecutor {
             if (!GazeController.isLookAligned(bot, hitCenter, 26.0f)) {
                 return; // Wait for smooth spring gaze to turn onto the block before swinging pickaxe
             }
-            if (toolOpt != null && toolOpt.bestToolSlot() >= 0 && toolOpt.bestToolSlot() < 9) {
-                bot.getInventory().selected = toolOpt.bestToolSlot();
+            if (forcedHotbarSlot >= 0 && forcedHotbarSlot < 9) {
+                bot.getInventory().selected = forcedHotbarSlot;
+            } else if (toolOpt != null && toolOpt.bestToolSlot() >= 0) {
+                int slot = toolOpt.bestToolSlot();
+                if (slot >= 9) {
+                    // Abolish 0-tick WORLD L2 swap: request real safe-window E-key fetch via LoadoutPrepPlanner!
+                    LoadoutPrepPlanner prep = bot.getController().getLoadoutPrep();
+                    prep.requestSlotFetch(slot);
+                    if (prep.isGuiOpen()) {
+                        return; // Wait cleanly while E-key GUI batch promotes the tool into hotbar 0..8!
+                    }
+                    // If unsafe combat edge blocks E-key GUI, gracefully fall back to best L1 hotbar tool (0..8)
+                    MovementPhysics.MiningOption l1Fallback = MovementPhysics.evaluateBestHotbarMiningTool(bot, level, targetPos, state);
+                    slot = l1Fallback.bestToolSlot();
+                }
+                if (slot >= 0 && slot < 9) {
+                    bot.getInventory().selected = slot;
+                }
             }
             float delta = state.getDestroyProgress(bot, level, targetPos);
             if (delta <= 0.0f) {
@@ -388,6 +532,7 @@ public final class MovementExecutor {
 
                 if (broke) {
                     EphemeralBlockTracker.markRemoved(level, targetPos);
+                    bot.getController().getWorldView().onObservedBlockMutated(level, targetPos);
                     if (autonomous && bot.getController().getWorldView().checkMiningIntrusion(level, targetPos)) {
                         tryImmediateIntrusionPatch(bot, level, targetPos, brokenBlock);
                     }
@@ -400,7 +545,7 @@ public final class MovementExecutor {
     private void tryImmediateIntrusionPatch(AgentPlayer bot, ServerLevel level, BlockPos breachedPos, Block originalBlock) {
         clear();
         blacklistWaypoint(breachedPos, level.getGameTime() + 3600L);
-        // CRITICAL: Notify AutonomyEngine & SubterraneanNavigator immediately so they block this heading and NEVER re-dig it!
+        // CRITICAL: Notify AutonomyEngine immediately so it blocks this heading and NEVER re-digs it!
         bot.getController().getAutonomyEngine().onMiningIntrusionDetected(bot, breachedPos);
 
         int patchSlot = -1;
@@ -420,11 +565,11 @@ public final class MovementExecutor {
             for (Direction dir : Direction.values()) {
                 BlockPos anchor = breachedPos.relative(dir);
                 if (!level.getBlockState(anchor).getCollisionShape(level, anchor).isEmpty()) {
-                    inv.selected = patchSlot;
                     Vec3 hitVec = Vec3.atCenterOf(anchor).add(Vec3.atLowerCornerOf(dir.getOpposite().getUnitVec3i()).scale(0.5));
                     if (!GazeController.isLookAligned(bot, hitVec, 40.0f)) {
                         break;
                     }
+                    inv.selected = patchSlot;
                     BlockHitResult hit = new BlockHitResult(hitVec, dir.getOpposite(), anchor, false);
                     var res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
                     bot.swing(InteractionHand.MAIN_HAND, true);
@@ -446,7 +591,7 @@ public final class MovementExecutor {
         Pathfinder.PathStep step, Vec3 targetCenter, ChannelArbiter arbiter
     ) {
         BlockPos minePos = step.mutatePos() != null ? step.mutatePos() : step.pos();
-        if (!level.getBlockState(minePos).isAir()) {
+        if (!level.getBlockState(minePos).getCollisionShape(level, minePos).isEmpty()) {
             dispatch(arbiter, ChannelArbiter.Channel.MOVE, 64, 0, "mine_hold", () -> {
                 bot.zza = 0.0f;
                 bot.xxa = 0.0f;
@@ -458,73 +603,188 @@ public final class MovementExecutor {
         }
     }
 
+    private void tickMineStairUpStep(
+        AgentPlayer bot, ServerLevel level, GazeController gaze,
+        Pathfinder.PathStep step, Vec3 targetCenter, ChannelArbiter arbiter
+    ) {
+        BlockPos first = step.mutatePos();
+        BlockPos second = step.secondaryMutatePos();
+        BlockPos toMine = (first != null && !level.getBlockState(first).getCollisionShape(level, first).isEmpty())
+            ? first
+            : ((second != null && !level.getBlockState(second).getCollisionShape(level, second).isEmpty()) ? second : null);
+        if (toMine != null) {
+            if (Pathfinder.isHazard(level, toMine)) {
+                blacklistWaypoint(step.pos(), level.getGameTime() + 400L);
+                path = Collections.emptyList();
+                return;
+            }
+            dispatch(arbiter, ChannelArbiter.Channel.MOVE, 64, 0, "stair_up_mine_hold", () -> {
+                bot.zza = 0.0f;
+                bot.xxa = 0.0f;
+                bot.setSprinting(false);
+            });
+            tickProgressiveMineBlock(bot, level, gaze, toMine, arbiter, "path_stair_up", true);
+            return;
+        }
+        // Both 0.9m stair blocks clear -> jump cleanly onto step.pos()
+        boolean shouldJump = bot.onGround() && (step.surfaceY() - bot.getY()) > MovementPhysics.MAX_AUTO_STEP;
+        steerToward(bot, gaze, targetCenter, false, false, arbiter, "stair_up_step",
+            shouldJump ? 70 : 62, shouldJump ? 1 : 0, shouldJump ? bot::jumpFromGround : null);
+    }
+
+    private void tickMineStairDownStep(
+        AgentPlayer bot, ServerLevel level, GazeController gaze,
+        Pathfinder.PathStep step, Vec3 targetCenter, ChannelArbiter arbiter
+    ) {
+        BlockPos first = step.mutatePos();
+        BlockPos second = step.secondaryMutatePos();
+        BlockPos toMine = (first != null && !level.getBlockState(first).getCollisionShape(level, first).isEmpty())
+            ? first
+            : ((second != null && !level.getBlockState(second).getCollisionShape(level, second).isEmpty()) ? second : null);
+        if (toMine != null) {
+            if (Pathfinder.isHazard(level, toMine)) {
+                blacklistWaypoint(step.pos(), level.getGameTime() + 400L);
+                path = Collections.emptyList();
+                return;
+            }
+            dispatch(arbiter, ChannelArbiter.Channel.MOVE, 64, 0, "stair_down_mine_hold", () -> {
+                bot.zza = 0.0f;
+                bot.xxa = 0.0f;
+                bot.setSprinting(false);
+            });
+            tickProgressiveMineBlock(bot, level, gaze, toMine, arbiter, "path_stair_down", true);
+            return;
+        }
+        // Reactive floor verification after mining (zero X-Ray pre-peeking!)
+        BlockPos floorPos = step.pos().below();
+        if (Pathfinder.isHazard(level, floorPos)
+            || level.getBlockState(floorPos).getCollisionShape(level, floorPos).isEmpty()) {
+            blacklistWaypoint(step.pos(), level.getGameTime() + 400L);
+            path = Collections.emptyList();
+            return;
+        }
+        steerToward(bot, gaze, targetCenter, false, false, arbiter, "stair_down_step");
+    }
+
+    private void tickMineCeilingPillarStep(
+        AgentPlayer bot, ServerLevel level, GazeController gaze,
+        Pathfinder.PathStep step, ChannelArbiter arbiter
+    ) {
+        BlockPos ceilingPos = step.mutatePos();
+        if (ceilingPos != null && !level.getBlockState(ceilingPos).getCollisionShape(level, ceilingPos).isEmpty()) {
+            if (Pathfinder.isHazard(level, ceilingPos)) {
+                blacklistWaypoint(step.pos(), level.getGameTime() + 400L);
+                path = Collections.emptyList();
+                return;
+            }
+            dispatch(arbiter, ChannelArbiter.Channel.MOVE, 66, 0, "ceil_pillar_hold", () -> {
+                bot.zza = 0.0f;
+                bot.xxa = 0.0f;
+                bot.setSprinting(false);
+            });
+            tickProgressiveMineBlock(bot, level, gaze, ceilingPos, arbiter, "path_ceil_pillar_mine", true);
+            return;
+        }
+        BlockPos placePos = step.secondaryMutatePos() != null ? step.secondaryMutatePos() : step.pos().below();
+        tickUnifiedPillarStep(bot, level, gaze, placePos, step.surfaceY(), step.preferredHotbarSlot(),
+            arbiter, "nav_ceil_pillar", 84, null);
+    }
+
     private void tickVerticalPillarStep(
         AgentPlayer bot, ServerLevel level, GazeController gaze, Pathfinder.PathStep step, ChannelArbiter arbiter
     ) {
         BlockPos placePos = step.mutatePos() != null ? step.mutatePos() : step.pos();
-        double cx = step.pos().getX() + 0.5;
-        double cz = step.pos().getZ() + 0.5;
+        tickUnifiedPillarStep(bot, level, gaze, placePos, step.surfaceY(), step.preferredHotbarSlot(),
+            arbiter, "nav_pillar", 84, null);
+    }
+
+    /**
+     * Single Unified Pure-Input Pillar-Up Primitive shared by Pathfinder, MovementExecutor, and AgentController.
+     * Strictly enforces horizontal centering, jump apex clearance, zero self-AABB overlap,
+     * GazeController alignment, and vanilla useItemOn placement through ChannelArbiter.
+     */
+    public PillarStepOutcome tickUnifiedPillarStep(
+        AgentPlayer bot, ServerLevel level, GazeController gaze,
+        BlockPos placePos, double targetSurfaceY, int preferredSlot,
+        ChannelArbiter arbiter, String reason, int priority, @Nullable Runnable onPlaced
+    ) {
+        double cx = placePos.getX() + 0.5;
+        double cz = placePos.getZ() + 0.5;
         Vec3 columnCenter = new Vec3(cx, bot.getY(), cz);
 
         if (!pillaringMidair) {
             double offSq = sq(cx - bot.getX()) + sq(cz - bot.getZ());
-            if (offSq > 0.05) {
-                steerToward(bot, gaze, columnCenter, false, true, arbiter, "pillar_center");
-                return;
+            if (offSq > 0.055) {
+                steerToward(bot, gaze, columnCenter, false, true, arbiter, "pillar_center", priority - 2, 1, null);
+                return PillarStepOutcome.IN_PROGRESS;
             }
             if (bot.onGround()) {
                 pillaringMidair = true;
                 pillarTicks = 0;
                 Vec3 belowAim = new Vec3(cx, placePos.getY(), cz);
-                dispatch(arbiter, ChannelArbiter.Channel.LOOK, 82, 2, "pillar_look",
-                    () -> gaze.trackPoint(bot, belowAim, 1.35f, false));
-                dispatch(arbiter, ChannelArbiter.Channel.MOVE, 82, 2, "pillar_jump", () -> {
+                dispatch(arbiter, ChannelArbiter.Channel.LOOK, priority, 2, "pillar_look",
+                    () -> gaze.trackPoint(bot, belowAim, 1.40f, false));
+                dispatch(arbiter, ChannelArbiter.Channel.MOVE, priority, 2, "pillar_jump", () -> {
                     projectWorldMoveToInputs(bot, columnCenter.subtract(bot.position()), false, false);
                     bot.jumpFromGround();
                 });
             }
-            return;
+            return PillarStepOutcome.IN_PROGRESS;
         }
 
         pillarTicks++;
         Vec3 belowAim = new Vec3(cx, placePos.getY(), cz);
-        dispatch(arbiter, ChannelArbiter.Channel.LOOK, 84, 2, "pillar_look",
-            () -> gaze.trackPoint(bot, belowAim, 1.45f, false));
-        dispatch(arbiter, ChannelArbiter.Channel.MOVE, 80, 1, "pillar_balance",
+        dispatch(arbiter, ChannelArbiter.Channel.LOOK, priority, 2, "pillar_look",
+            () -> gaze.trackPoint(bot, belowAim, 1.48f, false));
+        dispatch(arbiter, ChannelArbiter.Channel.MOVE, priority - 2, 1, "pillar_balance",
             () -> projectWorldMoveToInputs(bot, columnCenter.subtract(bot.position()), false, false));
 
-        if (bot.getY() >= step.surfaceY() + 0.02) {
-            int slot = step.preferredHotbarSlot() >= 0 ? step.preferredHotbarSlot() : findAnyBuildingBlock(bot);
-            if (slot >= 0) {
-                dispatch(arbiter, ChannelArbiter.Channel.MAINHAND, 84, 2, "pillar_place", true, () -> {
-                    BlockPos support = placePos.below();
-                    Vec3 hitVec = new Vec3(cx, support.getY() + 1.0, cz);
-                    if (!GazeController.isLookAligned(bot, hitVec, 28.0f)) {
-                        return; // Must actually look down at pillar support before placing
-                    }
-                    bot.getInventory().selected = slot;
-                    BlockHitResult hit = new BlockHitResult(hitVec, Direction.UP, support, false);
-                    var res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
-                    if (!res.consumesAction()) {
-                        BlockHitResult directHit = new BlockHitResult(Vec3.atCenterOf(placePos), Direction.UP, placePos, false);
-                        bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, directHit);
-                    }
-                    bot.swing(InteractionHand.MAIN_HAND, true);
-                    BlockState after = level.getBlockState(placePos);
-                    if (!after.isAir()) {
-                        EphemeralBlockTracker.recordPlacedBlock(level, placePos, after, "nav_pillar");
-                    }
-                    pillaringMidair = false;
-                });
-            } else {
+        if (bot.getY() >= targetSurfaceY + 0.02
+            && !bot.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(placePos))) {
+            int resolvedSlot = preferredSlot >= 0 ? preferredSlot : LogicalRoleCatalog.findBestTerrainBlockSlot(bot.getInventory());
+            if (resolvedSlot < 0) {
                 pillaringMidair = false;
+                return PillarStepOutcome.FAILED;
             }
-            return;
+            final int chosenSlot = resolvedSlot;
+            dispatch(arbiter, ChannelArbiter.Channel.MAINHAND, priority, 2, "pillar_place", true, () -> {
+                BlockPos support = placePos.below();
+                Vec3 hitVec = new Vec3(cx, support.getY() + 1.0, cz);
+                if (!GazeController.isLookAligned(bot, hitVec, 32.0f)) {
+                    return;
+                }
+                int hotSlot = chosenSlot;
+                if (hotSlot >= 9) {
+                    hotSlot = HomesteadManager.promoteToHotbar(bot.getInventory(), hotSlot);
+                }
+                if (hotSlot < 0 || hotSlot >= 9) {
+                    pillaringMidair = false;
+                    return;
+                }
+                bot.getInventory().selected = hotSlot;
+                BlockHitResult hit = new BlockHitResult(hitVec, Direction.UP, support, false);
+                var res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
+                if (!res.consumesAction()) {
+                    BlockHitResult directHit = new BlockHitResult(Vec3.atCenterOf(placePos), Direction.UP, placePos, false);
+                    res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, directHit);
+                }
+                bot.swing(InteractionHand.MAIN_HAND, true);
+                BlockState after = level.getBlockState(placePos);
+                if (res.consumesAction() && !after.isAir()) {
+                    EphemeralBlockTracker.recordPlacedBlock(level, placePos, after, reason);
+                    bot.getController().getWorldView().onObservedBlockMutated(level, placePos);
+                    if (onPlaced != null) onPlaced.run();
+                }
+                pillaringMidair = false;
+            });
+            return PillarStepOutcome.IN_PROGRESS;
         }
 
         if (pillarTicks > 15 || (bot.onGround() && pillarTicks > 2)) {
             pillaringMidair = false;
+            return PillarStepOutcome.FAILED;
         }
+        return PillarStepOutcome.IN_PROGRESS;
     }
 
     private void tickParkourStep(
@@ -616,7 +876,10 @@ public final class MovementExecutor {
                         int blockSlot = step.preferredHotbarSlot() >= 0
                             ? step.preferredHotbarSlot()
                             : MovementPhysics.selectBestBridgeBlockSlot(level, bot, supportPos, 0.85);
-                        if (blockSlot >= 0) {
+                        if (blockSlot >= 9 && !bot.getController().isInTightMeleeCrisis()) {
+                            blockSlot = HomesteadManager.promoteToHotbar(bot.getInventory(), blockSlot);
+                        }
+                        if (blockSlot >= 0 && blockSlot < 9) {
                             bot.getInventory().selected = blockSlot;
                             BlockHitResult hit = new BlockHitResult(hitPos, dir.getOpposite(), anchor, false);
                             bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
@@ -624,6 +887,7 @@ public final class MovementExecutor {
                             BlockState placed = level.getBlockState(supportPos);
                             if (!placed.isAir()) {
                                 EphemeralBlockTracker.recordPlacedBlock(level, supportPos, placed, "nav_bridge");
+                                bot.getController().getWorldView().onObservedBlockMutated(level, supportPos);
                             }
                         }
                     });
@@ -657,16 +921,145 @@ public final class MovementExecutor {
         steerToward(bot, gaze, targetCenter, sprint, false, arbiter, "walk_door");
     }
 
+    /**
+     * Vanilla ladder descent physics: holding Shift on a ladder clamps vy = 0 (LivingEntity.handleOnClimbable).
+     * Only sneak when intentionally holding stationary mid-ladder (|dy| <= 0.08); release BOTH jump and shift
+     * when descending so she slides smoothly down at vanilla -0.15 blocks/tick!
+     */
+    static boolean shouldSneakOnLadder(double botY, double targetY) {
+        return Math.abs(targetY - botY) <= 0.08;
+    }
+
     private void tickClimbStep(
         AgentPlayer bot, GazeController gaze, Pathfinder.PathStep step, Vec3 targetCenter, ChannelArbiter arbiter
     ) {
         boolean climbUp = targetCenter.y > bot.getY() + 0.08;
-        boolean holdLadder = !climbUp && targetCenter.y < bot.getY() - 0.08;
+        boolean holdStationary = shouldSneakOnLadder(bot.getY(), targetCenter.y);
         steerToward(
-            bot, gaze, targetCenter, false, holdLadder, arbiter, "climb",
+            bot, gaze, targetCenter, false, holdStationary, arbiter, "climb",
             climbUp ? 70 : 60, climbUp ? 1 : 0,
-            climbUp ? () -> bot.setJumping(true) : null
+            climbUp ? () -> bot.setJumping(true) : () -> bot.setJumping(false)
         );
+    }
+
+    /**
+     * Conflict-free surface swimming: fuses forward swim propulsion and surface buoyancy maintenance
+     * into ONE MOVE(60) + LOOK(>=58) intent so nav_move never fights swim_float or passive gaze!
+     */
+    private void tickSwimSurfaceStep(
+        AgentPlayer bot, GazeController gaze, Pathfinder.PathStep step,
+        Vec3 targetCenter, boolean sprint, ChannelArbiter arbiter
+    ) {
+        Vec3 lookPoint = new Vec3(targetCenter.x, step.surfaceY() + 0.70, targetCenter.z);
+        int lookPrio = sprint ? 68 : 58;
+        dispatch(arbiter, ChannelArbiter.Channel.LOOK, lookPrio, 0, "swim_surface",
+            () -> gaze.trackPoint(bot, lookPoint, 0.95f, false));
+        dispatch(arbiter, ChannelArbiter.Channel.MOVE, 60, 0, "swim_surface", () -> {
+            projectWorldMoveToInputs(bot, targetCenter.subtract(bot.position()), sprint, false);
+            boolean keepAfloat = bot.isEyeInFluid(FluidTags.WATER)
+                || bot.getY() < step.surfaceY() + 0.08
+                || bot.horizontalCollision;
+            bot.setJumping(keepAfloat);
+        });
+    }
+
+    /**
+     * True 3D volumetric underwater locomotion (SWIM_3D):
+     * - Ascend: jump key + slight upward pitch
+     * - Descend: release jump + pitch-guided sprint-swim (Pose.SWIMMING) + shift sink when steep
+     * - Cruise: gentle velocity-damped buoyancy hold
+     */
+    private void tickSwim3DStep(
+        AgentPlayer bot, GazeController gaze, Pathfinder.PathStep step,
+        Vec3 targetCenter, boolean sprint, ChannelArbiter arbiter
+    ) {
+        double dy = targetCenter.y - bot.getY();
+        double hDistSq = sq(targetCenter.x - bot.getX()) + sq(targetCenter.z - bot.getZ());
+        double lookYOffset = dy < -0.25 ? 0.15 : (dy > 0.25 ? 0.85 : 0.55);
+        Vec3 lookPoint = new Vec3(targetCenter.x, targetCenter.y + lookYOffset, targetCenter.z);
+
+        dispatch(arbiter, ChannelArbiter.Channel.LOOK, 64, 0, "swim_3d",
+            () -> gaze.trackPoint(bot, lookPoint, 1.05f, false));
+        dispatch(arbiter, ChannelArbiter.Channel.MOVE, 62, 0, "swim_3d", () -> {
+            boolean wantDive = dy < -0.18;
+            boolean wantAscend = dy > 0.18;
+            boolean steepDive = wantDive && hDistSq < 0.9;
+            // Allow native Pose.SWIMMING pitch-guided diving on angled underwater moves even if caller passed sprint=false
+            boolean allowSprintSwim = !steepDive && hDistSq > 0.25 && (sprint || wantDive);
+            projectWorldMoveToInputs(bot, targetCenter.subtract(bot.position()), allowSprintSwim, steepDive);
+            if (wantAscend) {
+                bot.setShiftKeyDown(false);
+                bot.setJumping(true);
+            } else if (wantDive) {
+                bot.setJumping(false);
+                // Triggers vanilla AgentPlayer.aiStep() -> goDownInWater() (-0.04/tick) on vertical dives!
+                bot.setShiftKeyDown(steepDive);
+            } else {
+                bot.setShiftKeyDown(false);
+                boolean holdFloat = bot.getDeltaMovement().y < -0.025 || dy > 0.04;
+                bot.setJumping(holdFloat);
+            }
+        });
+    }
+
+    /** Forward-splice helper: avoids backward half-step stutter when a repath starts right under the bot's feet. */
+    static int computeForwardSpliceIndex(List<Pathfinder.PathStep> newPath, Vec3 botPos) {
+        if (newPath == null || newPath.size() < 2) return 0;
+        Pathfinder.PathStep s0 = newPath.get(0);
+        double dx0 = (s0.pos().getX() + 0.5) - botPos.x;
+        double dz0 = (s0.pos().getZ() + 0.5) - botPos.z;
+        double dy0 = Math.abs(s0.surfaceY() - botPos.y);
+        if (dx0 * dx0 + dz0 * dz0 <= 0.72 && dy0 <= 0.65) {
+            return 1;
+        }
+        return 0;
+    }
+
+    @Nullable
+    private BlockPos pickMacroDetourWaypoint(ServerLevel level, AgentPlayer bot, BlockPos dest, int sideSign) {
+        Vec3 toDest = Vec3.atCenterOf(dest).subtract(bot.position());
+        double hLen = Math.hypot(toDest.x, toDest.z);
+        if (hLen < 4.0) return null;
+        double baseAng = Math.atan2(toDest.z, toDest.x);
+        double[] offsets = { sideSign * 1.15, sideSign * 0.80, -sideSign * 1.15, -sideSign * 0.80 };
+        BlockPos origin = bot.blockPosition();
+        SubjectiveWorldView wv = bot.getController().getWorldView();
+        for (double off : offsets) {
+            double ang = baseAng + off;
+            for (double dist : new double[]{ 20.0, 14.0 }) {
+                int tx = origin.getX() + (int) Math.round(Math.cos(ang) * dist);
+                int tz = origin.getZ() + (int) Math.round(Math.sin(ang) * dist);
+                BlockPos probeCol = new BlockPos(tx, origin.getY(), tz);
+                if (!level.hasChunkAt(probeCol)) continue;
+                // Zero-X-Ray guard: only pick macro-detour waypoints in known or open-sky columns!
+                if (!wv.isKnownOrOpenSky(level, tx, origin.getY(), tz)) continue;
+                double sy = Pathfinder.findBestSurfaceInColumn(level, wv, tx, tz, origin.getY() - 8, origin.getY() + 10, origin.getY(), bot);
+                if (Double.isNaN(sy)) continue;
+                BlockPos cand = new BlockPos(tx, (int) Math.floor(sy + 0.01), tz);
+                if (!wv.isKnownOrOpenSky(level, cand.getX(), cand.getY(), cand.getZ())) continue;
+                if (Pathfinder.isHazard(level, cand) || !CompatBridge.canStayInClaim(bot, cand)) continue;
+                return cand.immutable();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Explicit water-to-dry-bank exit: drives steadily into the shore block while holding jump
+     * so the 0.9m hitbox hops cleanly out of water without snagging on shoreline edges.
+     */
+    private void tickSwimExitStep(
+        AgentPlayer bot, GazeController gaze, Pathfinder.PathStep step,
+        Vec3 targetCenter, ChannelArbiter arbiter
+    ) {
+        Vec3 lookPoint = new Vec3(targetCenter.x, targetCenter.y + 0.75, targetCenter.z);
+        dispatch(arbiter, ChannelArbiter.Channel.LOOK, 66, 1, "swim_exit",
+            () -> gaze.trackPoint(bot, lookPoint, 1.05f, false));
+        dispatch(arbiter, ChannelArbiter.Channel.MOVE, 66, 1, "swim_exit", () -> {
+            projectWorldMoveToInputs(bot, targetCenter.subtract(bot.position()), false, false);
+            bot.setShiftKeyDown(false);
+            bot.setJumping(bot.isInWater() || targetCenter.y > bot.getY() + 0.15);
+        });
     }
 
     private void tickStandardStep(
@@ -678,11 +1071,14 @@ public final class MovementExecutor {
         float jf = bot.serverLevel().getBlockState(under).getBlock().getJumpFactor();
         double apex = MovementPhysics.jumpApexHeight(jb, jf);
 
+        double reqHeadTop = Pathfinder.requiredJumpHeadClearanceY(
+            bot.getY(), step.surfaceY(), apex, MovementPhysics.entityHeight()
+        );
         boolean shouldJump = !onTransientNow
             && (step.type() == Pathfinder.StepType.JUMP_STEP || (step.surfaceY() - bot.getY()) > MovementPhysics.MAX_AUTO_STEP)
             && bot.onGround()
             && Pathfinder.hasSweptClearance(bot.serverLevel(), bot.getController().getWorldView(),
-                bot.getX(), bot.getY() + 0.02, bot.getY() + apex + MovementPhysics.entityHeight(),
+                bot.getX(), bot.getY() + 0.02, reqHeadTop,
                 bot.getZ(), MovementPhysics.entityWidth(), bot);
 
         boolean mustSprint = onTransientNow || sprint;
@@ -753,28 +1149,14 @@ public final class MovementExecutor {
         ChannelArbiter arbiter, ChannelArbiter.Channel channel, int priority, int lockTicks,
         String owner, Runnable action
     ) {
-        if (directMode) {
-            if (blockedByHigherPriority(arbiter, channel, priority, owner)) return;
-            action.run();
-        } else {
-            arbiter.submit(channel, priority, lockTicks, owner, action);
-        }
+        arbiter.submit(channel, priority, lockTicks, owner, action);
     }
 
     private void dispatch(
         ChannelArbiter arbiter, ChannelArbiter.Channel channel, int priority, int lockTicks,
         String owner, boolean claimsUseItem, Runnable action
     ) {
-        if (directMode) {
-            if (blockedByHigherPriority(arbiter, channel, priority, owner)) return;
-            action.run();
-        } else {
-            arbiter.submit(channel, priority, lockTicks, owner, claimsUseItem, action);
-        }
-    }
-
-    private static boolean blockedByHigherPriority(ChannelArbiter arbiter, ChannelArbiter.Channel channel, int priority, String owner) {
-        return arbiter.isChannelBlocked(channel, priority, owner);
+        arbiter.submit(channel, priority, lockTicks, owner, claimsUseItem, action);
     }
 
     private static void ensureMatchingToolInHotbar(AgentPlayer bot, BlockState state) {

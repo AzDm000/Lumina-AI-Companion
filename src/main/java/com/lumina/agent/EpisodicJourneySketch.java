@@ -88,7 +88,7 @@ public final class EpisodicJourneySketch {
         List<AgentConfig.HomeNode> homes = HomeGravityField.list(dimKey);
         for (AgentConfig.HomeNode h : homes) {
             if (bp.distSqr(new BlockPos(h.x, h.y, h.z)) <= 22.0 * 22.0) {
-                appendCrumb("途经地标「" + h.name + "」");
+                appendCrumb("landmark=" + h.name);
                 break;
             }
         }
@@ -100,11 +100,11 @@ public final class EpisodicJourneySketch {
             appendCrumb(feature);
         }
 
-        // 3. Biome transitions
+        // 3. Biome transitions (language-neutral biome token; S2 handles natural-language rendering)
         String biome = level.getBiome(bp).unwrapKey().map(k -> k.location().getPath()).orElse("");
         if (!biome.isEmpty() && !biome.equals(lastBiomeId)) {
             lastBiomeId = biome;
-            appendCrumb(formatBiomeLabel(biome) + "(Y=" + bp.getY() + ")");
+            appendCrumb("biome=" + biome + "(Y=" + bp.getY() + ")");
         }
     }
 
@@ -241,20 +241,5 @@ public final class EpisodicJourneySketch {
             return "built_area(Y=" + bp.getY() + ")";
         }
         return "";
-    }
-
-    private static String formatBiomeLabel(String raw) {
-        return switch (raw) {
-            case "cherry_grove" -> "樱花林";
-            case "snowy_slopes", "jagged_peaks", "frozen_peaks", "snowy_plains" -> "积雪山原";
-            case "lush_caves" -> "繁茂洞穴";
-            case "dripstone_caves" -> "溶洞";
-            case "deep_dark" -> "深暗之域";
-            case "plains", "sunflower_plains" -> "平原";
-            case "forest", "birch_forest", "dark_forest" -> "森林";
-            case "desert" -> "沙漠";
-            case "ocean", "deep_ocean", "warm_ocean" -> "海域";
-            default -> raw;
-        };
     }
 }

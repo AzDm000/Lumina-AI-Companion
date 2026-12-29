@@ -63,6 +63,40 @@ public final class BridgeServer {
 
     private static final List<ClientSession> SESSIONS = new CopyOnWriteArrayList<>();
     private static final Map<String, Long> VALID_ADMIN_TURNS = new ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong LIFE_EPOCH = new java.util.concurrent.atomic.AtomicLong(1L);
+    private static final java.util.concurrent.atomic.AtomicLong STATE_SEQ = new java.util.concurrent.atomic.AtomicLong(1L);
+
+    private static final java.util.Set<String> EPOCH_FENCED_COMMANDS = java.util.Set.of(
+        "goto", "follow", "attack", "tactical_intent", "break_block", "place_block",
+        "interact_block", "use_item", "pillar_up", "ride_entity", "dismount",
+        "drop_item", "pursue_project", "set_directive", "travel_dimension"
+    );
+
+    public static long currentLifeEpoch() {
+        return LIFE_EPOCH.get();
+    }
+
+    public static long currentStateSeq() {
+        return STATE_SEQ.get();
+    }
+
+    public static long bumpLifeEpoch(String reason) {
+        long next = LIFE_EPOCH.incrementAndGet();
+        STATE_SEQ.incrementAndGet();
+        LOGGER.debug("[LuminaAgent] lifeEpoch -> {} ({})", next, reason);
+        return next;
+    }
+
+    public static long bumpStateSeq() {
+        return STATE_SEQ.incrementAndGet();
+    }
+
+    static boolean isCommandEpochValid(String type, @Nullable Long reqEpoch, long currentEpoch) {
+        if (!EPOCH_FENCED_COMMANDS.contains(type) || reqEpoch == null) {
+            return true;
+        }
+        return reqEpoch == currentEpoch;
+    }
 
     private static final class ClientSession {
         final Socket socket;
@@ -188,6 +222,9 @@ public final class BridgeServer {
                         ok.addProperty("type", "auth_ok");
                         ok.addProperty("botName", AgentConfig.get().botName);
                         ok.addProperty("online", AgentLifecycleManager.isOnline());
+                        ok.addProperty("lifeEpoch", LIFE_EPOCH.get());
+                        ok.addProperty("stateSeq", STATE_SEQ.get());
+                        ok.add("directiveSchema", CompanionDirector.directiveSchemaJson());
                         session.send(ok);
                         LOGGER.info("[LuminaAgent] Brain Service authenticated from {}", socket.getRemoteSocketAddress());
                     } else {
@@ -223,6 +260,15 @@ public final class BridgeServer {
             return;
         }
 
+        // Strict S1 <- S2 lifeEpoch fence: reject in-flight stale control commands from before death/respawn/dim-change!
+        Long reqEpoch = (msg.has("lifeEpoch") && !msg.get("lifeEpoch").isJsonNull())
+            ? msg.get("lifeEpoch").getAsLong() : null;
+        long curEpoch = LIFE_EPOCH.get();
+        if (!isCommandEpochValid(type, reqEpoch, curEpoch)) {
+            sendCmdResult(session, msg, false, "stale_epoch: expected=" + curEpoch + " got=" + reqEpoch);
+            return;
+        }
+
         switch (type) {
             case "say" -> {
                 String text = getStr(msg, "text", "");
@@ -250,8 +296,12 @@ public final class BridgeServer {
                 sendCmdResult(session, msg, true, "following_" + target.getName().getString());
             }
             case "set_directive" -> {
-                applyCompanionDirective(bot, msg);
-                sendCmdResult(session, msg, true, "directive_applied");
+                List<String> errors = applyCompanionDirective(bot, msg);
+                if (!errors.isEmpty()) {
+                    sendCmdResult(session, msg, false, "invalid_directive_enum: " + String.join(", ", errors));
+                } else {
+                    sendCmdResult(session, msg, true, "directive_applied");
+                }
             }
             case "travel_dimension" -> {
                 String targetDim = getStr(msg, "dimension", HomeGravityField.OVERWORLD_DIM);
@@ -269,6 +319,7 @@ public final class BridgeServer {
                     bb.interactPlayerName = null;
                     bb.suppressSoftFollowUntilMs = System.currentTimeMillis() + 45_000L;
                 }
+                boolean followTargetMissing = false;
                 if (msg.has("followTarget")) {
                     String ft = getStr(msg, "followTarget", "");
                     if (ft.isBlank()) {
@@ -280,11 +331,11 @@ public final class BridgeServer {
                     } else {
                         ServerPlayer sp = server.getPlayerList().getPlayerByName(ft);
                         if (sp != null && tbb.isPlayerPerceivedOrTethered(bot, sp, bb.followTargetUuid)) {
-                            bb.followTargetName = ft;
+                            double dist = msg.has("followDistance") ? msg.get("followDistance").getAsDouble() : bb.followDistance;
+                            bot.getController().setFollow(sp.getUUID(), ft, dist, "policy_follow");
                             bb.suppressSoftFollowUntilMs = 0L;
-                            bb.followTargetUuid = sp.getUUID();
-                            bot.getController().forgiveEntity(sp.getUUID());
-                            if (bot.isPassenger()) bot.stopRiding();
+                        } else {
+                            followTargetMissing = true;
                         }
                     }
                 }
@@ -375,6 +426,8 @@ public final class BridgeServer {
                 }
                 if (attackTargetMissing) {
                     sendCmdResult(session, msg, false, "attack_target_not_in_sight_ask_coordinates");
+                } else if (followTargetMissing) {
+                    sendCmdResult(session, msg, false, "follow_target_not_in_sight_ask_coordinates");
                 } else {
                     sendCmdResult(session, msg, true, "blackboard_updated");
                 }
@@ -444,19 +497,19 @@ public final class BridgeServer {
             case "break_block" -> {
                 BlockPos pos = new BlockPos(getInt(msg, "x", 0), getInt(msg, "y", 0), getInt(msg, "z", 0));
                 String requester = getStr(msg, "requester", "");
-                bot.getController().setBreakBlock(pos, getStr(msg, "reason", "brain_break"), requester);
-                sendCmdResult(session, msg, true, "breaking_" + pos.toShortString());
+                int qSize = bot.getController().setBreakBlock(pos, getStr(msg, "reason", "brain_break"), requester);
+                sendCmdResult(session, msg, true, "breaking_" + pos.toShortString() + " (queue=" + qSize + ")");
             }
             case "place_block" -> {
                 BlockPos pos = new BlockPos(getInt(msg, "x", 0), getInt(msg, "y", 0), getInt(msg, "z", 0));
                 String item = getStr(msg, "item", "");
-                bot.getController().setPlaceBlock(pos, item.isBlank() ? null : item, getStr(msg, "reason", "brain_place"));
-                sendCmdResult(session, msg, true, "placing_" + pos.toShortString());
+                int qSize = bot.getController().setPlaceBlock(pos, item.isBlank() ? null : item, getStr(msg, "reason", "brain_place"));
+                sendCmdResult(session, msg, true, "placing_" + pos.toShortString() + " (queue=" + qSize + ")");
             }
             case "interact_block" -> {
                 BlockPos pos = new BlockPos(getInt(msg, "x", 0), getInt(msg, "y", 0), getInt(msg, "z", 0));
-                bot.getController().setInteractBlock(pos, getStr(msg, "reason", "brain_interact"));
-                sendCmdResult(session, msg, true, "interacting_" + pos.toShortString());
+                int qSize = bot.getController().setInteractBlock(pos, getStr(msg, "reason", "brain_interact"));
+                sendCmdResult(session, msg, true, "interacting_" + pos.toShortString() + " (queue=" + qSize + ")");
             }
             case "drop_item" -> {
                 String item = getStr(msg, "item", "");
@@ -561,40 +614,74 @@ public final class BridgeServer {
         }
     }
 
-    private static void applyCompanionDirective(AgentPlayer bot, JsonObject msg) {
-        CompanionDirector cd = bot.getController().getCompanion();
-        AgentBlackboard bb = bot.getController().getBlackboard();
-        try {
-            if (msg.has("spatial")) cd.spatialMode = CompanionDirector.SpatialMode.valueOf(getStr(msg, "spatial", "COMPANION_ORBIT").toUpperCase());
-        } catch (IllegalArgumentException ignored) {}
-        try {
-            if (msg.has("bearing")) cd.bearingPref = CompanionDirector.BearingPref.valueOf(getStr(msg, "bearing", "AUTO_SIDE").toUpperCase());
-        } catch (IllegalArgumentException ignored) {}
-        try {
-            if (msg.has("posture")) cd.postureMode = CompanionDirector.PostureMode.valueOf(getStr(msg, "posture", "MIRROR_PLAYER").toUpperCase());
-        } catch (IllegalArgumentException ignored) {}
-        try {
-            if (msg.has("attention")) cd.attentionMode = CompanionDirector.AttentionMode.valueOf(getStr(msg, "attention", "AUTO_SALIENCY").toUpperCase());
-        } catch (IllegalArgumentException ignored) {}
-        try {
-            if (msg.has("loot")) cd.lootPolicy = CompanionDirector.LootPolicy.valueOf(getStr(msg, "loot", "RESPECT_PLAYER").toUpperCase());
-        } catch (IllegalArgumentException ignored) {}
-        try {
-            if (msg.has("terrain")) {
-                cd.terrainPolicy = CompanionDirector.TerrainPolicy.valueOf(getStr(msg, "terrain", "LEAVE_NO_TRACE").toUpperCase());
-                bb.allowHelperBlocks = cd.terrainPolicy != CompanionDirector.TerrainPolicy.NO_MUTATION;
+    static List<String> validateAndApplyDirective(CompanionDirector cd, AgentBlackboard bb, JsonObject msg) {
+        List<String> errors = new java.util.ArrayList<>();
+        if (msg.has("spatial") && !msg.get("spatial").isJsonNull()) {
+            String raw = getStr(msg, "spatial", "").toUpperCase();
+            try {
+                cd.spatialMode = CompanionDirector.SpatialMode.valueOf(raw);
+            } catch (IllegalArgumentException e) {
+                errors.add("spatial=" + raw);
             }
-        } catch (IllegalArgumentException ignored) {}
-
+        }
+        if (msg.has("bearing") && !msg.get("bearing").isJsonNull()) {
+            String raw = getStr(msg, "bearing", "").toUpperCase();
+            try {
+                cd.bearingPref = CompanionDirector.BearingPref.valueOf(raw);
+            } catch (IllegalArgumentException e) {
+                errors.add("bearing=" + raw);
+            }
+        }
+        if (msg.has("posture") && !msg.get("posture").isJsonNull()) {
+            String raw = getStr(msg, "posture", "").toUpperCase();
+            try {
+                cd.postureMode = CompanionDirector.PostureMode.valueOf(raw);
+            } catch (IllegalArgumentException e) {
+                errors.add("posture=" + raw);
+            }
+        }
+        if (msg.has("attention") && !msg.get("attention").isJsonNull()) {
+            String raw = getStr(msg, "attention", "").toUpperCase();
+            try {
+                cd.attentionMode = CompanionDirector.AttentionMode.valueOf(raw);
+            } catch (IllegalArgumentException e) {
+                errors.add("attention=" + raw);
+            }
+        }
+        if (msg.has("loot") && !msg.get("loot").isJsonNull()) {
+            String raw = getStr(msg, "loot", "").toUpperCase();
+            try {
+                cd.lootPolicy = CompanionDirector.LootPolicy.valueOf(raw);
+            } catch (IllegalArgumentException e) {
+                errors.add("loot=" + raw);
+            }
+        }
+        if (msg.has("terrain") && !msg.get("terrain").isJsonNull()) {
+            String raw = getStr(msg, "terrain", "").toUpperCase();
+            try {
+                cd.terrainPolicy = CompanionDirector.TerrainPolicy.valueOf(raw);
+                bb.allowHelperBlocks = cd.terrainPolicy != CompanionDirector.TerrainPolicy.NO_MUTATION;
+            } catch (IllegalArgumentException e) {
+                errors.add("terrain=" + raw);
+            }
+        }
         if (msg.has("minDist")) cd.orbitMinDist = Math.max(1.8, Math.min(16.0, msg.get("minDist").getAsDouble()));
         if (msg.has("maxDist")) cd.orbitMaxDist = Math.max(cd.orbitMinDist + 1.0, Math.min(24.0, msg.get("maxDist").getAsDouble()));
         if (msg.has("guardYaw")) cd.guardSectorYaw = (float) msg.get("guardYaw").getAsDouble();
+        return errors;
+    }
+
+    private static List<String> applyCompanionDirective(AgentPlayer bot, JsonObject msg) {
+        CompanionDirector cd = bot.getController().getCompanion();
+        AgentBlackboard bb = bot.getController().getBlackboard();
+        List<String> errors = validateAndApplyDirective(cd, bb, msg);
         if (msg.has("target")) {
             Entity t = resolvePerceivedEntity(bot, msg);
             if (t != null && cd.spatialMode == CompanionDirector.SpatialMode.COMPANION_ORBIT) {
                 bot.getController().setFollow(t.getUUID(), t.getName().getString(), cd.orbitMinDist, "directive_companion");
             }
         }
+        return errors;
     }
 
     /**
@@ -865,6 +952,8 @@ public final class BridgeServer {
     public static JsonObject buildStateSnapshot(MinecraftServer server) {
         JsonObject root = new JsonObject();
         root.addProperty("type", "state");
+        root.addProperty("lifeEpoch", LIFE_EPOCH.get());
+        root.addProperty("stateSeq", STATE_SEQ.get());
         AgentPlayer bot = AgentLifecycleManager.getBot();
         if (bot == null || bot.isRemoved()) {
             root.addProperty("online", false);
@@ -891,16 +980,47 @@ public final class BridgeServer {
         root.addProperty("hasFood", bot.getController().findEdibleSlot() >= 0);
         HomesteadManager hm = bot.getController().getHomesteadManager();
         root.addProperty("homestead", hm.describeStatus());
+        root.addProperty("siteInsecurity", Math.round(hm.getSiteInsecurity() * 100.0) / 100.0);
         root.addProperty("activeProject", bot.getController().getAutonomyEngine().describeActiveProject());
+        root.addProperty("pendingBlockTasks", bot.getController().getPendingBlockTaskCount());
+        root.addProperty("activeBlockTask", bot.getController().describeActiveBlockTask());
+
+        SubjectiveWorldView wv = bot.getController().getWorldView();
+        LocalVoxelGrid.NbvResult nbv = wv.getLastNbv();
+        BlockPos botBp = bot.blockPosition();
+        JsonObject spatial = new JsonObject();
+        spatial.addProperty("skyExposed", wv.isOnTrueOpenSurface(bot.serverLevel(), botBp));
+        spatial.addProperty("isSubterranean", wv.isSubterranean(bot.serverLevel(), botBp));
+        spatial.addProperty("opticalFrontierCount", nbv.opticalFrontierCount());
+        spatial.addProperty("opennessRatio", Math.round(nbv.opennessRatio() * 100.0) / 100.0);
+        double skyExitDist = wv.getTopologyGraph().getNearestSkyNodeDistance(botBp);
+        spatial.addProperty("nearestSkyExitDist", skyExitDist >= 0.0 ? Math.round(skyExitDist * 10.0) / 10.0 : -1.0);
+        spatial.addProperty("topologyNodes", wv.getTopologyGraph().getNodeCount());
+        root.add("spatialContext", spatial);
         if (hm.hasHomestead() && !hm.getBelievedStockSnapshot().isEmpty()) {
             JsonObject l3Obj = new JsonObject();
-            int count = 0;
-            for (var e : hm.getBelievedStockSnapshot().entrySet()) {
+            for (var e : hm.getPrioritizedBelievedStock(36).entrySet()) {
                 l3Obj.addProperty(e.getKey(), e.getValue());
-                if (++count >= 16) break;
             }
             root.add("believedHomeChest", l3Obj);
         }
+        if (hm.hasHomestead() && !hm.getBelievedFurnaceStockSnapshot().isEmpty()) {
+            JsonObject furnObj = new JsonObject();
+            for (var e : hm.getBelievedFurnaceStockSnapshot().entrySet()) {
+                furnObj.addProperty(e.getKey(), e.getValue());
+            }
+            root.add("believedHomeFurnace", furnObj);
+        }
+
+        JsonObject equipped = new JsonObject();
+        equipped.addProperty("mainHand", itemIdOrNone(bot.getMainHandItem()));
+        equipped.addProperty("offhand", itemIdOrNone(bot.getOffhandItem()));
+        equipped.addProperty("head", itemIdOrNone(bot.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.HEAD)));
+        equipped.addProperty("chest", itemIdOrNone(bot.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.CHEST)));
+        equipped.addProperty("legs", itemIdOrNone(bot.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.LEGS)));
+        equipped.addProperty("feet", itemIdOrNone(bot.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.FEET)));
+        root.add("equipped", equipped);
+        root.addProperty("offhand", itemIdOrNone(bot.getOffhandItem()));
 
         JsonArray hotbar = new JsonArray();
         for (int i = 0; i < 9; i++) {
@@ -921,7 +1041,11 @@ public final class BridgeServer {
         }
         root.add("inventory", allInv);
 
-        // FOV/LOS Entity Filter + Vanilla 64m All-Object-Penetrating Nametag for Non-Sneaking Players!
+        // S1 <-> S2 Perceptual Symmetry: serialize LivingEntities strictly from TacticalBlackboard.EntityBelief
+        // (same reaction-lagged coordinates, FOV/LOS filter, and no through-wall isAdmin leaks!).
+        TacticalBlackboard tbb = bot.getController().getTacticalBlackboard();
+        long nowMs = System.currentTimeMillis();
+        Vec3 botLook = bot.getLookAngle().normalize();
         JsonArray entities = new JsonArray();
         List<Entity> nearby = bot.serverLevel().getEntities(bot, bot.getBoundingBox().inflate(64.0, 24.0, 64.0),
             e -> {
@@ -931,14 +1055,24 @@ public final class BridgeServer {
                 }
                 if (bot.distanceToSqr(e) > 28.0 * 28.0) return false;
                 if (e instanceof LivingEntity le) {
-                    return TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0;
+                    TacticalBlackboard.EntityBelief b = tbb.getBelief(le.getUUID());
+                    return b != null && b.visibleNow;
                 }
                 if (e instanceof AbstractBoat || e instanceof AbstractMinecart) {
-                    return SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.4, 0));
+                    Vec3 delta = e.position().subtract(bot.getEyePosition());
+                    double dSq = delta.lengthSqr();
+                    boolean inCone = dSq <= 16.0 || (dSq > 1e-4 && botLook.dot(delta.normalize()) > 0.05);
+                    return inCone && SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.4, 0));
                 }
                 return false;
             });
-        nearby.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
+        nearby.sort((a, b) -> {
+            TacticalBlackboard.EntityBelief ba = tbb.getBelief(a.getUUID());
+            TacticalBlackboard.EntityBelief bb2 = tbb.getBelief(b.getUUID());
+            double da = ba != null ? bot.position().distanceToSqr(ba.laggedPos) : bot.distanceToSqr(a);
+            double db = bb2 != null ? bot.position().distanceToSqr(bb2.laggedPos) : bot.distanceToSqr(b);
+            return Double.compare(da, db);
+        });
         int limit = Math.min(nearby.size(), 16);
         for (int i = 0; i < limit; i++) {
             Entity e = nearby.get(i);
@@ -951,26 +1085,37 @@ public final class BridgeServer {
                 && TacticalBlackboard.canPerceiveEntityVisually(bot, sp) == 0;
             if (e instanceof ServerPlayer sp) {
                 eo.addProperty("isPlayer", true);
-                eo.addProperty("isAdmin", CompatBridge.isAdmin(sp));
                 if (nametagOnly) {
+                    // Never leak isAdmin or exact coords on a through-wall nametag!
                     eo.addProperty("nametagThroughWall", true);
                     eo.addProperty("sector", coarseDirectionSector(e.getX() - bot.getX(), e.getZ() - bot.getZ()));
                     entities.add(eo);
                     continue;
                 }
+                eo.addProperty("isAdmin", CompatBridge.isAdmin(sp));
             }
 
-            eo.addProperty("dist", Math.round(bot.distanceTo(e) * 10.0) / 10.0);
-            eo.addProperty("x", Math.round(e.getX()));
-            eo.addProperty("y", Math.round(e.getY()));
-            eo.addProperty("z", Math.round(e.getZ()));
+            TacticalBlackboard.EntityBelief belief = tbb.getBelief(e.getUUID());
+            Vec3 perceivedPos = (belief != null && belief.laggedPos != null) ? belief.laggedPos : e.position();
+            eo.addProperty("dist", Math.round(bot.position().distanceTo(perceivedPos) * 10.0) / 10.0);
+            eo.addProperty("x", Math.round(perceivedPos.x));
+            eo.addProperty("y", Math.round(perceivedPos.y));
+            eo.addProperty("z", Math.round(perceivedPos.z));
 
             if (e instanceof LivingEntity le) {
-                TacticalBlackboard.EntityBelief belief = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
                 if (belief != null) {
                     eo.addProperty("hpBand", belief.estimatedHpBand());
-                    if (e instanceof ServerPlayer && belief.habits.samples >= 6) {
-                        eo.addProperty("habits", belief.habits.toCompactSummary());
+                    if (e instanceof ServerPlayer) {
+                        if (belief.habits.samples >= 6) {
+                            eo.addProperty("habits", belief.habits.toCompactSummary());
+                        }
+                        String socialSummary = belief.social.toCompactSummary(nowMs);
+                        if (!socialSummary.isEmpty()) {
+                            eo.addProperty("social", socialSummary);
+                        }
+                    }
+                    if (belief.profile.isImminentExplosion(le)) {
+                        eo.addProperty("imminentExplosion", true);
                     }
                 } else {
                     eo.addProperty("hpBand", "healthy");
@@ -980,22 +1125,15 @@ public final class BridgeServer {
                     eo.addProperty("mainHand", BuiltInRegistries.ITEM.getKey(main.getItem()).getPath());
                 }
                 if (le.isCrouching()) eo.addProperty("crouching", true);
-                if (le.swinging) eo.addProperty("swinging", true);
+                if (tbb.perceptionQueue.didPerceiveSwingRecently(le.getUUID(), nowMs, 600L)) eo.addProperty("swinging", true);
                 if (le.isUsingItem() && !le.getUseItem().isEmpty()) {
                     eo.addProperty("usingItem", BuiltInRegistries.ITEM.getKey(le.getUseItem().getItem()).getPath());
                 }
                 if (le.isPassenger() && le.getVehicle() != null) {
                     eo.addProperty("riding", BuiltInRegistries.ENTITY_TYPE.getKey(le.getVehicle().getType()).getPath());
                 }
-                Vec3 look = le.getLookAngle();
-                Vec3 toBot = bot.getEyePosition().subtract(le.getEyePosition());
-                double len = toBot.length();
-                if (len > 0.2 && len < 16.0 && look.dot(toBot.scale(1.0 / len)) > 0.88) {
+                if (belief != null && belief.social.isBeingWatched()) {
                     eo.addProperty("lookingAtMe", true);
-                }
-                TacticalBlackboard.EntityBelief tb = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
-                if (tb != null && tb.profile.isImminentExplosion(le)) {
-                    eo.addProperty("imminentExplosion", true);
                 }
             }
             if (e instanceof AbstractBoat || e instanceof AbstractMinecart || e instanceof AbstractHorse) {
@@ -1005,12 +1143,17 @@ public final class BridgeServer {
         }
         root.add("nearby", entities);
 
-        // STRICT LOS Dropped Items (no cellar/underground X-ray!)
+        // STRICT FOV + LOS Dropped Items (no 360-degree omniscience or cellar/underground X-ray!)
         JsonArray dropped = new JsonArray();
         List<ItemEntity> items = bot.serverLevel().getEntitiesOfClass(
             ItemEntity.class, bot.getBoundingBox().inflate(14.0),
-            e -> e.isAlive() && !e.getItem().isEmpty()
-                && SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.25, 0))
+            e -> {
+                if (!e.isAlive() || e.getItem().isEmpty()) return false;
+                Vec3 delta = e.position().subtract(bot.getEyePosition());
+                double dSq = delta.lengthSqr();
+                boolean inCone = dSq <= 16.0 || (dSq > 1e-4 && botLook.dot(delta.normalize()) > 0.05);
+                return inCone && SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.25, 0));
+            }
         );
         items.sort((a, b) -> Double.compare(bot.distanceToSqr(a), bot.distanceToSqr(b)));
         int itemLimit = Math.min(items.size(), 10);
@@ -1112,13 +1255,22 @@ public final class BridgeServer {
         if (req.has("id")) res.add("id", req.get("id"));
         res.addProperty("ok", ok);
         res.addProperty("detail", detail);
+        res.addProperty("lifeEpoch", LIFE_EPOCH.get());
+        res.addProperty("stateSeq", STATE_SEQ.get());
         session.send(res);
     }
 
     private static void broadcast(JsonObject obj) {
+        if (!obj.has("lifeEpoch")) obj.addProperty("lifeEpoch", LIFE_EPOCH.get());
+        if (!obj.has("stateSeq")) obj.addProperty("stateSeq", STATE_SEQ.get());
         for (ClientSession s : SESSIONS) {
             s.send(obj);
         }
+    }
+
+    private static String itemIdOrNone(ItemStack st) {
+        if (st == null || st.isEmpty()) return "none";
+        return BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
     }
 
     private static String getStr(JsonObject obj, String key, String def) {

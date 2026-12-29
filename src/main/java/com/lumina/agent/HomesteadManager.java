@@ -155,22 +155,159 @@ public final class HomesteadManager {
         @Nullable public PosDto campfirePos;
         @Nullable public PosDto doorPos;
         public List<PlacedBlockRecord> placedBlocks = new ArrayList<>();
+        // Single mutable axis-aligned envelope (stored in rooms[0] for 100% homestead.json compatibility)
+        public List<HomesteadLayout.RoomVolume> rooms = new ArrayList<>();
+        public List<HomesteadLayout.StationRecord> stations = new ArrayList<>();
+        /** Old exterior wall/roof blocks scheduled for removal ONLY AFTER an in-place expansion's new outer shell closes. */
+        public List<PosDto> pendingPartitionClear = new ArrayList<>();
 
-        public int hw() { return halfWidthU >= 2 && halfWidthU <= 3 ? halfWidthU : 2; }
-        public int fd() { return frontDepthV >= 2 && frontDepthV <= 3 ? frontDepthV : 2; }
-        public int bd() { return backDepthV >= 2 && backDepthV <= 3 ? backDepthV : 2; }
-        public int rd() { return roofDy >= 3 && roofDy <= 4 ? roofDy : 3; }
+        public int hw() { return halfWidthU >= 2 && halfWidthU <= 6 ? halfWidthU : 2; }
+        public int fd() { return frontDepthV >= 2 && frontDepthV <= 6 ? frontDepthV : 2; }
+        public int bd() { return backDepthV >= 2 && backDepthV <= 6 ? backDepthV : 2; }
+        public int rd() { return roofDy >= 3 && roofDy <= HomesteadLayout.MAX_INTERIOR_HEIGHT ? roofDy : 3; }
 
         public BlockPos anchorPos() { return new BlockPos(anchorX, anchorY, anchorZ); }
         public Direction outwardDir() {
             Direction d = Direction.byName(facing == null ? "south" : facing.toLowerCase());
             return (d == null || d.getAxis().isVertical()) ? Direction.SOUTH : d;
         }
+
+        public HomesteadLayout.RoomVolume envelope() {
+            ensureDefaultsAndMigrate();
+            return rooms.get(0);
+        }
+
+        public boolean isPendingPartitionPos(BlockPos p) {
+            if (pendingPartitionClear == null || pendingPartitionClear.isEmpty()) return false;
+            for (PosDto d : pendingPartitionClear) {
+                if (d != null && d.x == p.getX() && d.y == p.getY() && d.z == p.getZ()) return true;
+            }
+            return false;
+        }
+
+        /** Ensures single mutable envelope & station registry are initialized and migrates legacy saves cleanly. */
+        public void ensureDefaultsAndMigrate() {
+            if (placedBlocks == null) placedBlocks = new ArrayList<>();
+            if (pendingPartitionClear == null) pendingPartitionClear = new ArrayList<>();
+            if (rooms == null) rooms = new ArrayList<>();
+            if (rooms.isEmpty()) {
+                rooms.add(HomesteadLayout.defaultCoreRoom(hw(), fd(), bd(), rd()));
+            } else if (rooms.size() > 1) {
+                HomesteadLayout.RoomVolume unified = HomesteadLayout.collapseToSingleEnvelope(rooms);
+                rooms.clear();
+                rooms.add(unified);
+            }
+            if (stations == null) stations = new ArrayList<>();
+            if (chestPos != null && !hasStationAt(chestPos.toPos())) {
+                stations.add(new HomesteadLayout.StationRecord("storage_0", chestPos.toPos(), null, HomesteadLayout.StationCapability.STORAGE, "chest"));
+            }
+            if (craftingTablePos != null && !hasStationAt(craftingTablePos.toPos())) {
+                stations.add(new HomesteadLayout.StationRecord("crafting_0", craftingTablePos.toPos(), null, HomesteadLayout.StationCapability.CRAFTING, "crafting_table"));
+            }
+            if (furnacePos != null && !hasStationAt(furnacePos.toPos())) {
+                stations.add(new HomesteadLayout.StationRecord("smelting_0", furnacePos.toPos(), null, HomesteadLayout.StationCapability.SMELTING, "furnace"));
+            }
+            if (bedFootPos != null && bedHeadPos != null && !hasStationAt(bedFootPos.toPos())) {
+                stations.add(new HomesteadLayout.StationRecord("sleep_0", bedFootPos.toPos(), bedHeadPos.toPos(), HomesteadLayout.StationCapability.SLEEP, "bed"));
+            }
+            if (campfirePos != null && !hasStationAt(campfirePos.toPos())) {
+                stations.add(new HomesteadLayout.StationRecord("campfire_0", campfirePos.toPos(), null, HomesteadLayout.StationCapability.CAMPFIRE, "campfire"));
+            }
+        }
+
+        public boolean hasStationAt(BlockPos p) {
+            if (stations == null) return false;
+            for (HomesteadLayout.StationRecord sr : stations) {
+                if (sr != null && sr.occupies(p)) return true;
+            }
+            return false;
+        }
+
+        public void registerStation(
+            BlockPos pos, @Nullable BlockPos secondaryPos, HomesteadLayout.StationCapability cap, Block block
+        ) {
+            ensureDefaultsAndMigrate();
+            stations.removeIf(sr -> sr == null || sr.occupies(pos) || (secondaryPos != null && sr.occupies(secondaryPos)));
+            String blockId = BuiltInRegistries.BLOCK.getKey(block).getPath();
+            String id = cap.name().toLowerCase() + "_" + stations.size();
+            stations.add(new HomesteadLayout.StationRecord(id, pos, secondaryPos, cap, blockId));
+            // Keep primary legacy single-fields synchronized for backwards compatibility
+            switch (cap) {
+                case STORAGE -> { if (chestPos == null) chestPos = new PosDto(pos); }
+                case CRAFTING -> { if (craftingTablePos == null) craftingTablePos = new PosDto(pos); }
+                case SMELTING -> { if (furnacePos == null) furnacePos = new PosDto(pos); }
+                case SLEEP -> {
+                    bedFootPos = new PosDto(pos);
+                    bedHeadPos = new PosDto(secondaryPos != null ? secondaryPos : pos);
+                }
+                case CAMPFIRE -> { if (campfirePos == null) campfirePos = new PosDto(pos); }
+                default -> {}
+            }
+        }
+
+        public void removeStationAt(BlockPos pos) {
+            if (stations != null) {
+                stations.removeIf(sr -> sr == null || sr.occupies(pos));
+            }
+            if (chestPos != null && chestPos.toPos().equals(pos)) {
+                chestPos = findFirstPosByCap(HomesteadLayout.StationCapability.STORAGE);
+            }
+            if (craftingTablePos != null && craftingTablePos.toPos().equals(pos)) {
+                craftingTablePos = findFirstPosByCap(HomesteadLayout.StationCapability.CRAFTING);
+            }
+            if (furnacePos != null && furnacePos.toPos().equals(pos)) {
+                furnacePos = findFirstPosByCap(HomesteadLayout.StationCapability.SMELTING);
+            }
+            if ((bedHeadPos != null && bedHeadPos.toPos().equals(pos))
+                || (bedFootPos != null && bedFootPos.toPos().equals(pos))) {
+                bedFootPos = null;
+                bedHeadPos = null;
+            }
+            if (campfirePos != null && campfirePos.toPos().equals(pos)) {
+                campfirePos = findFirstPosByCap(HomesteadLayout.StationCapability.CAMPFIRE);
+            }
+        }
+
+        @Nullable
+        private PosDto findFirstPosByCap(HomesteadLayout.StationCapability cap) {
+            if (stations == null) return null;
+            for (HomesteadLayout.StationRecord sr : stations) {
+                if (sr != null && sr.pos != null && sr.capabilityEnum() == cap) return sr.pos;
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Persisted, Crash/Preemption-Resilient Atomic Container Migration Intent:
+     * Stores ONLY the declarative intent (srcPos -> dstPos, preferred equivalent storage blockId) — never volatile
+     * sub-step counters! Resuming after combat, long-range chase, chunk unload, or server restart re-derives the
+     * exact next step purely from live world + inventory invariants.
+     */
+    public static final class ContainerMigrationTask {
+        public PosDto srcPos;
+        public PosDto dstPos;
+        public String blockId = "barrel";
+        public boolean fromOldSite = false;
+        public long createdAtMs = System.currentTimeMillis();
+
+        public ContainerMigrationTask() {}
+
+        public ContainerMigrationTask(BlockPos src, BlockPos dst, String blockId, boolean fromOldSite) {
+            this.srcPos = new PosDto(src);
+            this.dstPos = new PosDto(dst);
+            this.blockId = (blockId != null && !blockId.isBlank()) ? blockId : "barrel";
+            this.fromOldSite = fromOldSite;
+            this.createdAtMs = System.currentTimeMillis();
+        }
     }
 
     public static final class PersistentData {
         public SiteSnapshot activeSite = new SiteSnapshot();
         public Map<String, Integer> believedChestStock = new LinkedHashMap<>();
+        public Map<String, HomesteadLayout.ContainerBelief> containerBeliefs = new LinkedHashMap<>();
+        /** Separate per-furnace L3 beliefs (never distorts STORAGE occupancy %, keeps home smelting visible!). */
+        public Map<String, HomesteadLayout.ContainerBelief> furnaceBeliefs = new LinkedHashMap<>();
         public Map<String, Long> witnessedVisitorsSinceAudit = new LinkedHashMap<>();
         public double storageTrustDeficit = 0.0;
         public double siteInsecurity = 0.0;
@@ -183,6 +320,9 @@ public final class HomesteadManager {
         @Nullable public PosDto relocateHintPos = null;
         @Nullable public SiteSnapshot oldSiteToMigrate = null;
         public Map<String, Integer> oldBelievedStock = new LinkedHashMap<>();
+
+        // Persisted atomic container migration task (shared by in-place storage moves & long-distance relocation)
+        @Nullable public ContainerMigrationTask activeContainerMigration = null;
     }
 
     private static final Map<String, HomesteadManager> INSTANCES = new ConcurrentHashMap<>();
@@ -191,9 +331,13 @@ public final class HomesteadManager {
     private PersistentData DATA = new PersistentData();
     private long lastIntegrityWarnMs = 0L;
     private long lastInsecurityAlertMs = 0L;
+    private long lastTopologyAuditMs = 0L;
+    private long lastTrappedAlertMs = 0L;
+    private long lastOldSiteAuditMs = 0L;
     private int actionCooldownTicks = 0;
     private boolean lastBuildStepMadeRealProgress = false;
     private volatile int cachedMissingEnclosure = 0;
+    private boolean storageOverflowDetected = false;
 
     public HomesteadManager(String agentId) {
         this.agentId = (agentId == null || agentId.isBlank()) ? AgentConfig.get().botName : agentId;
@@ -241,7 +385,17 @@ public final class HomesteadManager {
             PersistentData loaded = GSON.fromJson(json, PersistentData.class);
             DATA = loaded != null ? loaded : new PersistentData();
             if (DATA.activeSite == null) DATA.activeSite = new SiteSnapshot();
+            DATA.activeSite.ensureDefaultsAndMigrate();
+            if (DATA.oldSiteToMigrate != null) DATA.oldSiteToMigrate.ensureDefaultsAndMigrate();
             if (DATA.believedChestStock == null) DATA.believedChestStock = new LinkedHashMap<>();
+            if (DATA.containerBeliefs == null) DATA.containerBeliefs = new LinkedHashMap<>();
+            if (DATA.furnaceBeliefs == null) DATA.furnaceBeliefs = new LinkedHashMap<>();
+            if (DATA.containerBeliefs.isEmpty() && DATA.activeSite.chestPos != null && !DATA.believedChestStock.isEmpty()) {
+                DATA.containerBeliefs.put(
+                    HomesteadLayout.posKey(DATA.activeSite.chestPos.toPos()),
+                    new HomesteadLayout.ContainerBelief(DATA.believedChestStock, Math.min(27, DATA.believedChestStock.size()), 27, DATA.lastChestAuditMs)
+                );
+            }
             if (DATA.witnessedVisitorsSinceAudit == null) DATA.witnessedVisitorsSinceAudit = new LinkedHashMap<>();
         } catch (Exception e) {
             LOGGER.warn("[LuminaAgent] Failed loading {}: {}", f.getFileName(), e.toString());
@@ -326,66 +480,395 @@ public final class HomesteadManager {
         return (hasHomestead() && DATA.activeSite.doorPos != null) ? DATA.activeSite.doorPos.toPos() : null;
     }
 
-    /** Counts missing perimeter wall, roof, and floor blocks across the site's adaptive shelter envelope. */
+    public synchronized List<BlockPos> getStationsByCapability(HomesteadLayout.StationCapability cap) {
+        if (!hasHomestead()) return List.of();
+        DATA.activeSite.ensureDefaultsAndMigrate();
+        List<BlockPos> out = new ArrayList<>();
+        for (HomesteadLayout.StationRecord sr : DATA.activeSite.stations) {
+            if (sr != null && sr.pos != null && sr.capabilityEnum() == cap) {
+                out.add(sr.pos.toPos());
+            }
+        }
+        return out;
+    }
+
+    public synchronized boolean hasStation(HomesteadLayout.StationCapability cap) {
+        return !getStationsByCapability(cap).isEmpty();
+    }
+
+    public synchronized List<BlockPos> getOwnedStoragePositions() {
+        return getStationsByCapability(HomesteadLayout.StationCapability.STORAGE);
+    }
+
+    public synchronized double getBelievedStorageOccupancy() {
+        List<BlockPos> storages = getOwnedStoragePositions();
+        if (storages.isEmpty()) return 1.0;
+        int used = 0;
+        int total = 0;
+        for (BlockPos p : storages) {
+            HomesteadLayout.ContainerBelief b = DATA.containerBeliefs.get(HomesteadLayout.posKey(p));
+            if (b != null) {
+                used += b.usedSlots;
+                total += b.totalSlots;
+            } else {
+                total += 27;
+            }
+        }
+        return total > 0 ? (double) used / total : 1.0;
+    }
+
+    public synchronized boolean needsStorageExpansion() {
+        if (!hasHomestead()) return false;
+        if (getOwnedStoragePositions().isEmpty()) return true;
+        return storageOverflowDetected || getBelievedStorageOccupancy() >= 0.80;
+    }
+
+    public synchronized void markStorageOverflowDetected() {
+        this.storageOverflowDetected = true;
+    }
+
+    /** True if the bot is currently carrying a functional station (bed, extra container, workstation) that should be installed. */
+    public synchronized boolean hasCarriedUnplacedStation(AgentPlayer bot) {
+        if (!hasHomestead()) return false;
+        Inventory inv = bot.getInventory();
+        boolean needStorage = needsStorageExpansion();
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
+            HomesteadLayout.StationCapability cap = HomesteadLayout.classifyBlock(bi.getBlock());
+            if (cap == null) continue;
+            if (cap == HomesteadLayout.StationCapability.STORAGE && needStorage) return true;
+            if (cap == HomesteadLayout.StationCapability.SLEEP && !hasStation(HomesteadLayout.StationCapability.SLEEP)) return true;
+            if (cap == HomesteadLayout.StationCapability.CRAFTING && !hasStation(HomesteadLayout.StationCapability.CRAFTING)) return true;
+            if (cap == HomesteadLayout.StationCapability.SMELTING && !hasStation(HomesteadLayout.StationCapability.SMELTING)) return true;
+            if (cap == HomesteadLayout.StationCapability.CAMPFIRE && !hasStation(HomesteadLayout.StationCapability.CAMPFIRE)) return true;
+            if (cap == HomesteadLayout.StationCapability.UTILITY) {
+                String blockId = BuiltInRegistries.BLOCK.getKey(bi.getBlock()).getPath();
+                boolean alreadyHaveKind = false;
+                for (HomesteadLayout.StationRecord sr : DATA.activeSite.stations) {
+                    if (sr != null && blockId.equals(sr.blockId)) { alreadyHaveKind = true; break; }
+                }
+                if (!alreadyHaveKind) return true;
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    public synchronized BlockPos selectBestDepositStoragePos(Set<BlockPos> excludePositions) {
+        List<BlockPos> storages = getOwnedStoragePositions();
+        BlockPos best = null;
+        int bestFree = -1;
+        for (BlockPos p : storages) {
+            if (excludePositions != null && excludePositions.contains(p)) continue;
+            HomesteadLayout.ContainerBelief b = DATA.containerBeliefs.get(HomesteadLayout.posKey(p));
+            int free = b != null ? b.freeSlots() : 27;
+            if (free > bestFree) {
+                bestFree = free;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    @Nullable
+    public synchronized BlockPos selectOwnedStorageContaining(Item target) {
+        String key = BuiltInRegistries.ITEM.getKey(target).getPath();
+        List<BlockPos> storages = getOwnedStoragePositions();
+        for (BlockPos p : storages) {
+            HomesteadLayout.ContainerBelief b = DATA.containerBeliefs.get(HomesteadLayout.posKey(p));
+            if (b != null && b.items.getOrDefault(key, 0) > 0) {
+                return p;
+            }
+        }
+        return storages.isEmpty() ? null : storages.get(0);
+    }
+
+    /** Counts missing floor, outer wall, and roof blocks across ALL rooms in the site's volumetric union. */
     public synchronized int countMissingEnclosureBlocks(ServerLevel level) {
         if (!hasHomestead()) return 0;
         SiteSnapshot site = DATA.activeSite;
         if (!site.dimension.equals(level.dimension().location().toString())) return 0;
+        site.ensureDefaultsAndMigrate();
         BlockPos center = site.anchorPos();
         Direction out = site.outwardDir();
-        int hw = site.hw(), fd = site.fd(), bd = site.bd(), rd = site.rd();
+        HomesteadLayout.LocalBounds bounds = HomesteadLayout.computeUnionBounds(site.rooms);
         int missing = 0;
-        // Floor
-        for (int u = -hw; u <= hw; u++) {
-            for (int v = -fd; v <= bd; v++) {
-                BlockPos fp = localToWorld(center, out, u, -1, v);
-                BlockState st = level.getBlockState(fp);
-                if (st.isAir() || st.canBeReplaced() || !st.isFaceSturdy(level, fp, Direction.UP)) missing++;
-            }
-        }
-        // Perimeter walls dy=0..rd-1 (natural cliff/hillside solid walls count as already closed!)
-        for (int dy = 0; dy < rd; dy++) {
-            for (int u = -hw; u <= hw; u++) {
-                for (int v = -fd; v <= bd; v++) {
-                    if (Math.abs(u) < hw && v > -fd && v < bd) continue;
-                    if (u == 0 && v == -fd && dy <= 1) continue;
-                    boolean isWindow = dy == 1 && ((Math.abs(u) == hw && v == 0) || (u == 0 && v == bd));
-                    if (isWindow) continue;
-                    BlockState cur = level.getBlockState(localToWorld(center, out, u, dy, v));
-                    if (cur.isAir() || cur.canBeReplaced()) missing++;
+
+        for (int dy = bounds.dyMin(); dy <= bounds.dyMax(); dy++) {
+            for (int u = bounds.uMin(); u <= bounds.uMax(); u++) {
+                for (int v = bounds.vMin(); v <= bounds.vMax(); v++) {
+                    HomesteadLayout.CellRole role = HomesteadLayout.classifyLocalCell(site.rooms, u, dy, v);
+                    if (role != HomesteadLayout.CellRole.FLOOR
+                        && role != HomesteadLayout.CellRole.WALL
+                        && role != HomesteadLayout.CellRole.ROOF) {
+                        continue;
+                    }
+                    if (role == HomesteadLayout.CellRole.WALL && isDecorativeWindowCell(site, u, dy, v)) {
+                        continue;
+                    }
+                    BlockPos wp = localToWorld(center, out, u, dy, v);
+                    BlockState cur = level.getBlockState(wp);
+                    if (role == HomesteadLayout.CellRole.FLOOR) {
+                        if (cur.isAir() || cur.canBeReplaced() || !cur.isFaceSturdy(level, wp, Direction.UP)) missing++;
+                    } else if (role == HomesteadLayout.CellRole.WALL) {
+                        if (cur.isAir() || cur.canBeReplaced()
+                            || (!isOwnedBlockPos(wp) && isSoftNaturalSoilBlock(cur))) {
+                            missing++;
+                        }
+                    } else {
+                        if (cur.isAir() || cur.canBeReplaced()) missing++;
+                    }
                 }
-            }
-        }
-        // Roof dy=rd
-        for (int u = -hw; u <= hw; u++) {
-            for (int v = -fd; v <= bd; v++) {
-                BlockState cur = level.getBlockState(localToWorld(center, out, u, rd, v));
-                if (cur.isAir() || cur.canBeReplaced()) missing++;
             }
         }
         cachedMissingEnclosure = missing;
         return missing;
     }
 
-    public synchronized boolean isOwnedContainerPos(BlockPos pos) {
-        if (pos == null) return false;
-        if (DATA.activeSite != null && DATA.activeSite.chestPos != null && DATA.activeSite.chestPos.toPos().equals(pos)) {
-            return true;
-        }
-        return DATA.oldSiteToMigrate != null && DATA.oldSiteToMigrate.chestPos != null
-            && DATA.oldSiteToMigrate.chestPos.toPos().equals(pos);
+    private static boolean isDecorativeWindowCell(SiteSnapshot site, int u, int dy, int v) {
+        if (site.rooms.isEmpty()) return false;
+        HomesteadLayout.RoomVolume core = site.rooms.get(0);
+        return dy == core.dyMin + 1
+            && (((u == core.uMin || u == core.uMax) && v == (core.vMin + core.vMax) / 2)
+                || (u == (core.uMin + core.uMax) / 2 && v == core.vMax));
     }
 
-    public synchronized boolean isOwnedBlockPos(BlockPos pos) {
-        if (pos == null || !hasHomestead()) return false;
-        for (PlacedBlockRecord r : DATA.activeSite.placedBlocks) {
-            if (r.x == pos.getX() && r.y == pos.getY() && r.z == pos.getZ()) return true;
+    public synchronized boolean isOwnedContainerPos(BlockPos pos) {
+        if (pos == null) return false;
+        if (DATA.activeSite != null) {
+            DATA.activeSite.ensureDefaultsAndMigrate();
+            for (HomesteadLayout.StationRecord sr : DATA.activeSite.stations) {
+                if (sr != null && sr.capabilityEnum() == HomesteadLayout.StationCapability.STORAGE && sr.occupies(pos)) {
+                    return true;
+                }
+            }
+        }
+        if (DATA.oldSiteToMigrate != null) {
+            DATA.oldSiteToMigrate.ensureDefaultsAndMigrate();
+            for (HomesteadLayout.StationRecord sr : DATA.oldSiteToMigrate.stations) {
+                if (sr != null && sr.capabilityEnum() == HomesteadLayout.StationCapability.STORAGE && sr.occupies(pos)) {
+                    return true;
+                }
+            }
         }
         return false;
     }
 
+    public synchronized boolean isOwnedBlockPos(BlockPos pos) {
+        if (pos == null) return false;
+        if (hasHomestead() && isSiteOwnedBlock(DATA.activeSite, pos)) return true;
+        return DATA.oldSiteToMigrate != null && isSiteOwnedBlock(DATA.oldSiteToMigrate, pos);
+    }
+
+    private static boolean isSiteOwnedBlock(@Nullable SiteSnapshot site, BlockPos pos) {
+        if (site == null) return false;
+        if (site.placedBlocks != null) {
+            for (PlacedBlockRecord r : site.placedBlocks) {
+                if (r.x == pos.getX() && r.y == pos.getY() && r.z == pos.getZ()) return true;
+            }
+        }
+        if (site.hasStationAt(pos)) return true;
+        if (site.doorPos != null) {
+            BlockPos dp = site.doorPos.toPos();
+            if (dp.equals(pos) || dp.above().equals(pos)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * True if {@code pos} lies anywhere inside Deepseek's own homestead envelope (floor..roof, uMin..uMax, vMin..vMax),
+     * enabling complete self-stripping when computing the external Anthropic Potential Field {@code Phi_anthro}!
+     */
+    public synchronized boolean isInsideOwnedEnvelope(BlockPos pos) {
+        if (pos == null || !hasHomestead()) return false;
+        SiteSnapshot site = DATA.activeSite;
+        HomesteadLayout.RoomVolume env = site.envelope();
+        BlockPos anchor = site.anchorPos();
+        Direction out = site.outwardDir();
+        Direction right = out.getClockWise();
+        Direction back = out.getOpposite();
+        int dx = pos.getX() - anchor.getX();
+        int dy = pos.getY() - anchor.getY();
+        int dz = pos.getZ() - anchor.getZ();
+        int u = dx * right.getStepX() + dz * right.getStepZ();
+        int v = dx * back.getStepX() + dz * back.getStepZ();
+        return env.isWithinEnvelope(u, dy, v);
+    }
+
+    public synchronized boolean hasPendingContainerMigration() {
+        return DATA.activeContainerMigration != null
+            && DATA.activeContainerMigration.srcPos != null
+            && DATA.activeContainerMigration.dstPos != null;
+    }
+
+    public synchronized void startContainerMigration(BlockPos srcPos, BlockPos dstPos, String blockId, boolean fromOldSite) {
+        DATA.activeContainerMigration = new ContainerMigrationTask(srcPos, dstPos, blockId, fromOldSite);
+        saveAsync();
+        AgentTelemetryProbe.record("HOMESTEAD", "CONTAINER_MIGRATION_START", 0L,
+            "src=" + srcPos.toShortString() + " dst=" + dstPos.toShortString() + " type=" + blockId);
+    }
+
+    public synchronized boolean isOwnedStationPos(BlockPos pos) {
+        if (pos == null) return false;
+        if (DATA.activeSite != null && DATA.activeSite.hasStationAt(pos)) return true;
+        return DATA.oldSiteToMigrate != null && DATA.oldSiteToMigrate.hasStationAt(pos);
+    }
+
+    private record CachedStandPos(
+        @Nullable BlockPos standPos,
+        long cachedTick,
+        boolean preferInside,
+        BlockState targetState,
+        @Nullable BlockState standState,
+        BlockPos botBucket
+    ) {}
+
+    private final WorldBeliefStore beliefStore = new WorldBeliefStore(this);
+    private final Map<BlockPos, CachedStandPos> standPosCache = new HashMap<>(32);
+
+    public WorldBeliefStore getBeliefStore() {
+        return beliefStore;
+    }
+    private static final double STAND_SOLVE_MAX_DIST_SQ = 100.0; // >10m away: route toward target/anchor first!
+    private static final long STAND_CACHE_TTL_TICKS = 40L;
+
+    /**
+     * Finds the nearest unobstructed standable tile for interacting with {@code targetPos} using the unified
+     * {@link WorkstationSession#raycastBlockHitFromStand} eye-height + {@code OUTLINE} sightline model.
+     * Guarded by a 10m distance gate and a world-state-validated O(1) cache to eliminate 20Hz raycast storms.
+     */
+    @Nullable
+    public synchronized BlockPos findAccessibleStandPosFor(ServerLevel level, BlockPos targetPos, BlockPos botPos) {
+        if (targetPos == null || botPos == null || !level.hasChunkAt(targetPos)) return null;
+        if (botPos.distSqr(targetPos) > STAND_SOLVE_MAX_DIST_SQ) {
+            return null;
+        }
+        boolean preferInside = hasHomestead() && isInsideOwnedEnvelope(targetPos);
+        long nowTick = level.getGameTime();
+        BlockPos key = targetPos.immutable();
+        BlockState curTargetState = level.getBlockState(key);
+        BlockPos botBucket = new BlockPos(botPos.getX() >> 1, botPos.getY() >> 1, botPos.getZ() >> 1);
+
+        CachedStandPos cached = standPosCache.get(key);
+        if (cached != null
+            && (nowTick - cached.cachedTick) <= STAND_CACHE_TTL_TICKS
+            && cached.preferInside == preferInside
+            && cached.targetState.equals(curTargetState)
+            && cached.botBucket.equals(botBucket)) {
+            if (cached.standPos == null) {
+                return null;
+            }
+            if (level.hasChunkAt(cached.standPos)
+                && level.getBlockState(cached.standPos).equals(cached.standState)
+                && HomesteadTopology.isVirtuallyStandable(level, cached.standPos, null)
+                && WorkstationSession.raycastBlockHitFromStand(
+                    level, cached.standPos, key, MovementPhysics.INTERACT_REACH, null) != null) {
+                return cached.standPos;
+            }
+        }
+
+        BlockPos solved = HomesteadTopology.findUnobstructedStandPos(
+            level, key, botPos, preferInside ? this::isInsideOwnedEnvelope : null
+        );
+        if (standPosCache.size() > 64) {
+            standPosCache.clear();
+        }
+        BlockState solvedState = (solved != null && level.hasChunkAt(solved)) ? level.getBlockState(solved) : null;
+        standPosCache.put(key, new CachedStandPos(solved, nowTick, preferInside, curTargetState, solvedState, botBucket));
+        return solved;
+    }
+
     public synchronized Map<String, Integer> getBelievedStockSnapshot() {
         return new LinkedHashMap<>(DATA.believedChestStock);
+    }
+
+    /**
+     * Returns distributed L3 storage stock prioritized by item rarity/utility descending (up to {@code maxEntries}),
+     * preventing high-value ores/ingots/tools in secondary barrels/chests from being truncated behind early clutter!
+     */
+    public synchronized Map<String, Integer> getPrioritizedBelievedStock(int maxEntries) {
+        return prioritizeStockMap(DATA.believedChestStock, maxEntries);
+    }
+
+    static Map<String, Integer> prioritizeStockMap(Map<String, Integer> stock, int maxEntries) {
+        if (stock == null || stock.isEmpty()) return Map.of();
+        List<Map.Entry<String, Integer>> entries = new ArrayList<>(stock.entrySet());
+        entries.sort((a, b) -> {
+            double ra = rarityForItemKey(a.getKey());
+            double rb = rarityForItemKey(b.getKey());
+            int cmp = Double.compare(rb, ra);
+            return cmp != 0 ? cmp : Integer.compare(b.getValue(), a.getValue());
+        });
+        Map<String, Integer> out = new LinkedHashMap<>();
+        int lim = Math.min(maxEntries, entries.size());
+        for (int i = 0; i < lim; i++) {
+            out.put(entries.get(i).getKey(), entries.get(i).getValue());
+        }
+        return out;
+    }
+
+    private static double rarityForItemKey(String key) {
+        if (key == null || key.isBlank()) return 0.1;
+        Item it = BuiltInRegistries.ITEM.getValue(net.minecraft.resources.ResourceLocation.withDefaultNamespace(key));
+        if (it == Items.AIR) return 0.1;
+        return itemRarityValue(new ItemStack(it));
+    }
+
+    /** Look-and-Sync for owned SMELTING stations: updates per-furnace L3 belief whenever physically opened. */
+    public synchronized void syncOpenedFurnaceBelief(BlockPos pos, AbstractFurnaceBlockEntity fbe) {
+        if (pos == null || fbe == null || !hasHomestead()) return;
+        if (!isOwnedSmeltingPos(pos)) return;
+        if (DATA.furnaceBeliefs == null) DATA.furnaceBeliefs = new LinkedHashMap<>();
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        int used = 0;
+        for (int s = 0; s < 3; s++) {
+            ItemStack st = fbe.getItem(s);
+            if (!st.isEmpty()) {
+                used++;
+                String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
+                counts.merge(id, st.getCount(), Integer::sum);
+            }
+        }
+        DATA.furnaceBeliefs.put(HomesteadLayout.posKey(pos),
+            new HomesteadLayout.ContainerBelief(counts, used, 3, System.currentTimeMillis()));
+        saveAsync();
+    }
+
+    public synchronized boolean isOwnedSmeltingPos(BlockPos pos) {
+        if (pos == null || !hasHomestead()) return false;
+        DATA.activeSite.ensureDefaultsAndMigrate();
+        for (HomesteadLayout.StationRecord sr : DATA.activeSite.stations) {
+            if (sr != null && sr.capabilityEnum() == HomesteadLayout.StationCapability.SMELTING && sr.occupies(pos)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized Map<String, Integer> getBelievedFurnaceStockSnapshot() {
+        if (DATA.furnaceBeliefs == null || DATA.furnaceBeliefs.isEmpty()) return Map.of();
+        Map<String, Integer> agg = new LinkedHashMap<>();
+        for (BlockPos p : getStationsByCapability(HomesteadLayout.StationCapability.SMELTING)) {
+            HomesteadLayout.ContainerBelief b = DATA.furnaceBeliefs.get(HomesteadLayout.posKey(p));
+            if (b == null) continue;
+            for (var e : b.items.entrySet()) {
+                agg.merge(e.getKey(), e.getValue(), Integer::sum);
+            }
+        }
+        return agg;
+    }
+
+    /** Formats a live opened Container's contents sorted by rarity descending for Brain visual observation feedback. */
+    public static String formatContainerSummary(Container container, int maxEntries) {
+        Map<String, Integer> counts = snapshotContainerCounts(container);
+        if (counts.isEmpty()) return "空";
+        Map<String, Integer> top = prioritizeStockMap(counts, maxEntries);
+        List<String> parts = new ArrayList<>(top.size());
+        for (var e : top.entrySet()) {
+            parts.add(e.getKey() + "x" + e.getValue());
+        }
+        return String.join(", ", parts);
     }
 
     public synchronized int getBelievedItemCount(Item item) {
@@ -417,16 +900,22 @@ public final class HomesteadManager {
             return "尚未建家";
         }
         SiteSnapshot s = DATA.activeSite;
+        s.ensureDefaultsAndMigrate();
         String enclosureDesc = cachedMissingEnclosure > 0
             ? ("未封顶(缺" + cachedMissingEnclosure + "块)")
             : "已封顶";
-        return String.format("基地(%d,%d,%d) 围护=%s 门=%s 箱子=%s 熔炉=%s 床=%s 账本物品种数=%d 信任赤字=%.2f 不安全度=%.2f",
+        int storageCount = getOwnedStoragePositions().size();
+        int occPct = (int) Math.round(getBelievedStorageOccupancy() * 100.0);
+        return String.format("基地(%d,%d,%d) 房间=%d 围护=%s 门=%s 仓库=%d个(%d%%满) 熔炉=%s 床=%s 设施总数=%d 账本物品种数=%d 信任赤字=%.2f 不安全度=%.2f",
             s.anchorX, s.anchorY, s.anchorZ,
+            s.rooms.size(),
             enclosureDesc,
             s.doorPos != null ? "有" : "无",
-            s.chestPos != null ? "有" : "无",
-            s.furnacePos != null ? "有" : "无",
-            s.bedHeadPos != null ? "有" : "无",
+            storageCount,
+            occPct,
+            hasStation(HomesteadLayout.StationCapability.SMELTING) ? "有" : "无",
+            hasStation(HomesteadLayout.StationCapability.SLEEP) ? "有" : "无",
+            s.stations.size(),
             DATA.believedChestStock.size(),
             DATA.storageTrustDeficit,
             DATA.siteInsecurity);
@@ -847,17 +1336,27 @@ public final class HomesteadManager {
     }
 
     /**
-     * Opens & reconciles the owned L3 container against {@code believedChestStock}.
-     * Must ONLY be called when {@code bot.position().distanceTo(center(chestPos)) <= 3.8}.
+     * Opens & reconciles the primary owned L3 container (legacy compatibility wrapper).
      */
     @Nullable
     public synchronized Container openAndAuditOwnedChest(AgentPlayer bot) {
         BlockPos cp = getOwnedChestPos();
-        if (cp == null) return null;
-        ServerLevel level = bot.serverLevel();
-        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(cp)) > 4.0) return null;
+        return cp != null ? openAndAuditOwnedStorage(bot, cp) : null;
+    }
 
-        // Auto-clear accidental obstruction right above chest if we somehow placed a removable block, else fail cleanly
+    /**
+     * Reconciles an already-opened owned L3 STORAGE container against its private {@link HomesteadLayout.ContainerBelief}.
+     * Enforces zero-X-Ray & zero-through-wall invariant: requires either a live open vanilla container menu
+     * ({@code bot.containerMenu != bot.inventoryMenu}) or an unobstructed {@link WorkstationSession#raycastBlockHit}.
+     */
+    @Nullable
+    public synchronized Container openAndAuditOwnedStorage(AgentPlayer bot, BlockPos cp) {
+        if (cp == null || !isOwnedContainerPos(cp)) return null;
+        ServerLevel level = bot.serverLevel();
+        boolean menuOpen = bot.containerMenu != bot.inventoryMenu;
+        if (!menuOpen && WorkstationSession.raycastBlockHit(level, bot, cp, 4.0) == null) return null;
+        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(cp)) > 4.2) return null;
+
         if (level.getBlockState(cp).getBlock() instanceof ChestBlock && ChestBlock.isChestBlockedAt(level, cp)) {
             AgentTelemetryProbe.record("HOMESTEAD", "CHEST_BLOCKED_ABOVE", 5_000L, "pos=" + cp.toShortString());
             return null;
@@ -865,18 +1364,21 @@ public final class HomesteadManager {
         Container container = resolveAccessibleOwnedContainer(level, cp);
         if (container == null) return null;
 
+        String key = HomesteadLayout.posKey(cp);
+        HomesteadLayout.ContainerBelief prevBelief = DATA.containerBeliefs.get(key);
         Map<String, Integer> actual = snapshotContainerCounts(container);
-        if (DATA.lastChestAuditMs > 0L) {
+
+        if (prevBelief != null && prevBelief.lastAuditedMs > 0L) {
             double lossScore = 0.0;
             double gainScore = 0.0;
             List<String> missingList = new ArrayList<>();
             List<String> giftedList = new ArrayList<>();
 
-            Set<String> allKeys = new HashSet<>(DATA.believedChestStock.keySet());
+            Set<String> allKeys = new HashSet<>(prevBelief.items.keySet());
             allKeys.addAll(actual.keySet());
 
             for (String itemKey : allKeys) {
-                int exp = DATA.believedChestStock.getOrDefault(itemKey, 0);
+                int exp = prevBelief.items.getOrDefault(itemKey, 0);
                 int act = actual.getOrDefault(itemKey, 0);
                 if (act < exp) {
                     int diff = exp - act;
@@ -900,10 +1402,10 @@ public final class HomesteadManager {
                 AgentTelemetryProbe.record("HOMESTEAD", "CHEST_THEFT_SURPRISE", 0L,
                     "lossScore=" + String.format("%.1f", lossScore) + " missing=" + missingList + " distrust=" + String.format("%.2f", DATA.storageTrustDeficit));
                 BridgeServer.emitActionEvent(bot, "chest_theft_discovered",
-                    String.format("基地储物箱对账发现物资减少：%s；%s；信任赤字=%.2f，基地不安全度=%.2f",
+                    String.format("基地储物容器 (%d,%d,%d) 对账发现物资减少：%s；%s；信任赤字=%.2f，基地不安全度=%.2f",
+                        cp.getX(), cp.getY(), cp.getZ(),
                         String.join(", ", missingList), suspectClause, DATA.storageTrustDeficit, DATA.siteInsecurity));
 
-                // Emergent behavioral shift: immediately rescue remaining high-rarity items from the compromised chest onto own body!
                 rescueValuablesFromCompromisedChest(bot, container);
                 actual = snapshotContainerCounts(container);
                 maybeEmitInsecurityAlert(bot);
@@ -913,23 +1415,56 @@ public final class HomesteadManager {
                 AgentTelemetryProbe.record("HOMESTEAD", "CHEST_GIFT_SURPRISE", 0L,
                     "gainScore=" + String.format("%.1f", gainScore) + " gifted=" + giftedList);
                 BridgeServer.emitActionEvent(bot, "chest_gift_discovered",
-                    String.format("基地储物箱对账发现新增物品：%s；%s",
+                    String.format("基地储物容器 (%d,%d,%d) 对账发现新增物品：%s；%s",
+                        cp.getX(), cp.getY(), cp.getZ(),
                         String.join(", ", giftedList), visitorClause));
             }
         }
 
-        DATA.believedChestStock = actual;
-        DATA.lastChestAuditMs = System.currentTimeMillis();
+        updateContainerBeliefAndAggregate(cp, container, actual);
         DATA.witnessedVisitorsSinceAudit.clear();
-        bot.swing(InteractionHand.MAIN_HAND, true);
         saveAsync();
         return container;
     }
 
     public synchronized void syncOpenedChestLedger(Container container) {
-        DATA.believedChestStock = snapshotContainerCounts(container);
-        DATA.lastChestAuditMs = System.currentTimeMillis();
+        BlockPos cp = getOwnedChestPos();
+        if (cp != null) {
+            syncOpenedStorageLedger(cp, container);
+        } else {
+            DATA.believedChestStock = snapshotContainerCounts(container);
+            DATA.lastChestAuditMs = System.currentTimeMillis();
+            saveAsync();
+        }
+    }
+
+    public synchronized void syncOpenedStorageLedger(BlockPos cp, Container container) {
+        updateContainerBeliefAndAggregate(cp, container, snapshotContainerCounts(container));
         saveAsync();
+    }
+
+    private void updateContainerBeliefAndAggregate(BlockPos cp, Container container, Map<String, Integer> counts) {
+        long now = System.currentTimeMillis();
+        int total = Math.max(1, container.getContainerSize());
+        int used = 0;
+        for (int i = 0; i < total; i++) {
+            if (!container.getItem(i).isEmpty()) used++;
+        }
+        DATA.containerBeliefs.put(HomesteadLayout.posKey(cp), new HomesteadLayout.ContainerBelief(counts, used, total, now));
+        DATA.lastChestAuditMs = now;
+        rebuildAggregateBelievedStock();
+    }
+
+    private void rebuildAggregateBelievedStock() {
+        Map<String, Integer> agg = new LinkedHashMap<>();
+        for (BlockPos p : getOwnedStoragePositions()) {
+            HomesteadLayout.ContainerBelief b = DATA.containerBeliefs.get(HomesteadLayout.posKey(p));
+            if (b == null) continue;
+            for (var e : b.items.entrySet()) {
+                agg.merge(e.getKey(), e.getValue(), Integer::sum);
+            }
+        }
+        DATA.believedChestStock = agg;
     }
 
     private static void rescueValuablesFromCompromisedChest(AgentPlayer bot, Container container) {
@@ -937,7 +1472,7 @@ public final class HomesteadManager {
         for (int s = 0; s < container.getContainerSize(); s++) {
             ItemStack st = container.getItem(s);
             if (st.isEmpty()) continue;
-            if (itemRarityValue(st) >= 2.5) { // Iron ingots, iron/diamond gear, diamonds, golden apples
+            if (itemRarityValue(st) >= 2.5) {
                 ItemStack copy = st.copy();
                 if (inv.add(copy)) {
                     container.setItem(s, ItemStack.EMPTY);
@@ -951,11 +1486,17 @@ public final class HomesteadManager {
     }
 
     public synchronized int depositSurplusIntoOpenedChest(AgentPlayer bot, Container container) {
+        BlockPos cp = getOwnedChestPos();
+        return depositSurplusIntoOpenedStorage(bot, cp, container);
+    }
+
+    public synchronized int depositSurplusIntoOpenedStorage(AgentPlayer bot, @Nullable BlockPos cp, Container container) {
         Inventory inv = bot.getInventory();
         Set<Integer> keepSlots = computeEssentialCarrySlots(bot);
         double fullness = CompanionDirector.computeInventoryFullnessPressure(bot);
         double distrust = DATA.storageTrustDeficit;
         int movedStacks = 0;
+        boolean hitFullOnSurplus = false;
 
         for (int i = 0; i < 36; i++) {
             if (keepSlots.contains(i)) continue;
@@ -965,21 +1506,38 @@ public final class HomesteadManager {
             if (insertIntoContainer(container, st)) {
                 movedStacks++;
             }
+            if (!st.isEmpty()) {
+                hitFullOnSurplus = true;
+            }
         }
-        // Also rescue valuables if distrust is currently elevated!
         if (distrust >= 0.45) {
             rescueValuablesFromCompromisedChest(bot, container);
         }
         container.setChanged();
-        syncOpenedChestLedger(container);
+        if (cp != null) {
+            syncOpenedStorageLedger(cp, container);
+        } else {
+            syncOpenedChestLedger(container);
+        }
+        if (hitFullOnSurplus && selectBestDepositStoragePos(cp != null ? Set.of(cp) : Set.of()) == null) {
+            storageOverflowDetected = true;
+        } else if (!hitFullOnSurplus && getBelievedStorageOccupancy() < 0.78) {
+            storageOverflowDetected = false;
+        }
         if (movedStacks > 0) {
             AgentTelemetryProbe.record("HOMESTEAD", "L3_DEPOSIT", 500L,
-                "stacks=" + movedStacks + " distrust=" + String.format("%.2f", distrust));
+                "stacks=" + movedStacks + " occ=" + String.format("%.2f", getBelievedStorageOccupancy()) + " distrust=" + String.format("%.2f", distrust));
         }
         return movedStacks;
     }
 
     public synchronized int withdrawItemFromOpenedChest(AgentPlayer bot, Container container, Item target, int countNeeded) {
+        return withdrawItemFromOpenedStorage(bot, getOwnedChestPos(), container, target, countNeeded);
+    }
+
+    public synchronized int withdrawItemFromOpenedStorage(
+        AgentPlayer bot, @Nullable BlockPos cp, Container container, Item target, int countNeeded
+    ) {
         int remaining = countNeeded;
         Inventory inv = bot.getInventory();
         for (int s = 0; s < container.getContainerSize() && remaining > 0; s++) {
@@ -997,7 +1555,11 @@ public final class HomesteadManager {
             }
         }
         container.setChanged();
-        syncOpenedChestLedger(container);
+        if (cp != null) {
+            syncOpenedStorageLedger(cp, container);
+        } else {
+            syncOpenedChestLedger(container);
+        }
         int got = countNeeded - remaining;
         if (got > 0) {
             AgentTelemetryProbe.record("HOMESTEAD", "L3_WITHDRAW", 500L,
@@ -1092,74 +1654,153 @@ public final class HomesteadManager {
     }
 
     public static Set<BlockPos> computeReservedWalkways(SiteSnapshot site) {
+        HomesteadLayout.RoomVolume env = site.envelope();
         Set<BlockPos> set = new HashSet<>();
         BlockPos c = site.anchorPos();
         Direction out = site.outwardDir();
-        int fd = site.fd();
-        int bd = site.bd();
-        for (int v = -(fd + 1); v <= bd - 1; v++) {
-            for (int dy = 0; dy <= 2; dy++) {
-                if (v == -fd && dy == 2) continue; // lintel above 2-block door
-                set.add(localToWorld(c, out, 0, dy, v));
+        int doorU = Math.max(env.uMin + 1, Math.min(env.uMax - 1, 0));
+        int headTop = Math.min(env.dyMax - 1, env.dyMin + 1);
+        // Reserve doorway porch + central interior access aisle (dyMin..dyMin+1 for 0.9m bot + headroom)
+        for (int v = env.vMin - 1; v <= env.vMax - 1; v++) {
+            for (int dy = env.dyMin; dy <= headTop; dy++) {
+                set.add(localToWorld(c, out, doorU, dy, v));
+            }
+        }
+        // When expanded laterally (interior width >= 4), also reserve a cross-corridor right inside the front door
+        // so lateral wings always keep a continuous floor walkway from the doorway!
+        if (env.uMax - env.uMin >= 5 && env.vMin + 1 <= env.vMax - 1) {
+            int crossV = env.vMin + 1;
+            for (int u = env.uMin + 1; u <= env.uMax - 1; u++) {
+                for (int dy = env.dyMin; dy <= headTop; dy++) {
+                    set.add(localToWorld(c, out, u, dy, crossV));
+                }
             }
         }
         return set;
     }
 
-    /** True for sturdy natural rock/earth blocks that can be reused directly as free hillside/cliff shelter walls! */
-    private static boolean isReusableNaturalWall(ServerLevel level, BlockPos pos, BlockState st) {
+    /** True for soft natural soil/dirt/grass blocks that should be replaced with proper wall blocks rather than reused. */
+    private static boolean isSoftNaturalSoilBlock(BlockState st) {
+        return st.is(BlockTags.DIRT)
+            || st.is(Blocks.CLAY)
+            || st.is(Blocks.FARMLAND)
+            || st.is(Blocks.DIRT_PATH)
+            || st.is(Blocks.SNOW_BLOCK)
+            || st.is(Blocks.SOUL_SOIL);
+    }
+
+    /** True ONLY for hard natural stone/rock/mineral blocks (never soft dirt/grass/clay/sand) reusable as sturdy walls! */
+    static boolean isReusableNaturalWall(ServerLevel level, BlockPos pos, BlockState st) {
         if (st.isAir() || st.canBeReplaced()) return false;
         if (st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock) return false;
         if (st.is(BlockTags.LOGS) || st.is(BlockTags.LEAVES) || st.is(BlockTags.ICE)) return false;
+        if (isSoftNaturalSoilBlock(st)) return false;
         if (SubjectiveWorldView.isFunctionalAnchorBlock(st) || SubjectiveWorldView.craftednessPrior(st) >= 0.5) return false;
         return st.isFaceSturdy(level, pos, Direction.UP);
     }
 
     private static boolean isOccupiedByOtherStation(SiteSnapshot site, BlockPos pos) {
-        if (site.chestPos != null && site.chestPos.toPos().equals(pos)) return true;
-        if (site.craftingTablePos != null && site.craftingTablePos.toPos().equals(pos)) return true;
-        if (site.furnacePos != null && site.furnacePos.toPos().equals(pos)) return true;
-        if (site.bedFootPos != null && site.bedFootPos.toPos().equals(pos)) return true;
-        if (site.bedHeadPos != null && site.bedHeadPos.toPos().equals(pos)) return true;
+        site.ensureDefaultsAndMigrate();
+        if (site.hasStationAt(pos)) return true;
         return site.doorPos != null && site.doorPos.toPos().equals(pos);
     }
 
     /**
-     * Constraint-Based Station Placement Solver:
-     * Searches all interior cells of {@code site} (never restricted to fixed hardcoded coordinates!)
-     * satisfying: not on reserved walkway, no station overlap, passes {@link #verifyFunctionalSlotAccessible},
-     * and maximizes wall-hugging compactness + proximity to interior center!
+     * First-Principles Storage Column & Station Placement Solver:
+     * Searches all interior cells of the single mutable envelope across legal heights ({@code footprint.minDy..maxDy}),
+     * enforcing Minecraft 1.21.4's exact {@code isRedstoneConductor} vertical stacking invariants via
+     * {@link HomesteadLayout#canPlaceBlockAtColumn}:
+     * - Chests stack Chest-on-Chest up to {@code dyMax - 2} under a solid roof (or {@code dyMax - 1} under non-conductor roof);
+     * - Barrels stack flush up to the solid ceiling ({@code 1 x 1 x H} dense column), NEVER on top of a Chest;
+     * - Column-cohesion scoring packs storage neatly into vertical wall-hugging columns before eating floor area!
      */
+    private static List<BlockPos> collectLiveStationPositions(ServerLevel level, SiteSnapshot site) {
+        site.ensureDefaultsAndMigrate();
+        List<BlockPos> out = new ArrayList<>();
+        if (site.stations == null) return out;
+        for (HomesteadLayout.StationRecord sr : site.stations) {
+            if (sr == null || sr.pos == null) continue;
+            BlockPos p = sr.pos.toPos();
+            if (level.hasChunkAt(p) && !level.getBlockState(p).isAir()) {
+                out.add(p);
+            }
+            if (sr.secondaryPos != null) {
+                BlockPos ep = sr.secondaryPos.toPos();
+                if (level.hasChunkAt(ep) && !level.getBlockState(ep).isAir()) {
+                    out.add(ep);
+                }
+            }
+        }
+        return out;
+    }
+
     @Nullable
     private static BlockPos solveAccessibleStationSlot(
-        ServerLevel level, SiteSnapshot site, String functionalKind, @Nullable Direction bedFacing,
+        ServerLevel level, SiteSnapshot site, Block stationBlock, @Nullable Direction bedFacing,
         int preferredU, int preferredV
     ) {
+        HomesteadLayout.RoomVolume env = site.envelope();
+        HomesteadLayout.StationFootprint fp = HomesteadLayout.footprintOf(stationBlock);
+        boolean isBed = stationBlock instanceof BedBlock;
+        boolean isStorage = stationBlock instanceof ChestBlock || stationBlock instanceof BarrelBlock;
         BlockPos center = site.anchorPos();
         Direction out = site.outwardDir();
-        int hw = site.hw(), fd = site.fd(), bd = site.bd();
+        List<BlockPos> existingStations = collectLiveStationPositions(level, site);
         BlockPos best = null;
         double bestScore = -1e9;
 
-        for (int u = -(hw - 1); u <= (hw - 1); u++) {
-            for (int v = -(fd - 1); v <= (bd - 1); v++) {
-                BlockPos cand = localToWorld(center, out, u, 0, v);
-                if (isOccupiedByOtherStation(site, cand)) continue;
-                if (!isClearOrReplaceable(level, cand)) continue;
-                if (!level.getBlockState(cand.below()).isFaceSturdy(level, cand.below(), Direction.UP)) continue;
-                if ("BED".equals(functionalKind) && bedFacing != null) {
-                    BlockPos head = cand.relative(bedFacing);
-                    if (isOccupiedByOtherStation(site, head)) continue;
-                }
-                if (!verifyFunctionalSlotAccessible(level, site, cand, functionalKind, bedFacing)) continue;
+        int dyLo = env.dyMin + fp.minDy();
+        int dyHi = Math.min(env.dyMax - 1, env.dyMin + fp.maxDy());
+        BlockState candidateState = stationBlock.defaultBlockState();
 
-                // Prefer wall-hugging interior tiles so central living area remains open; soft preference near ergonomic cluster
-                boolean hugsWall = Math.abs(u) == (hw - 1) || v == (bd - 1) || v == -(fd - 1);
-                double prefDist = Math.hypot(u - preferredU, v - preferredV);
-                double score = (hugsWall ? 4.0 : 0.0) - prefDist * 0.8;
-                if (score > bestScore) {
-                    bestScore = score;
-                    best = cand.immutable();
+        for (int dy = dyLo; dy <= dyHi; dy++) {
+            for (int u = env.uMin + 1; u <= env.uMax - 1; u++) {
+                for (int v = env.vMin + 1; v <= env.vMax - 1; v++) {
+                    BlockPos cand = localToWorld(center, out, u, dy, v);
+                    if (isOccupiedByOtherStation(site, cand)
+                        || site.isPendingPartitionPos(cand)
+                        || site.isPendingPartitionPos(cand.below())) continue;
+                    if (!isClearOrReplaceable(level, cand)) continue;
+                    BlockState belowSt = level.getBlockState(cand.below());
+                    if (belowSt.getCollisionShape(level, cand.below()).isEmpty()) continue;
+
+                    // Account for both current world state above AND planned solid roof shell at dy == env.dyMax - 1
+                    BlockState liveAbove = level.getBlockState(cand.above());
+                    BlockState effectiveAbove = (dy == env.dyMax - 1 && (liveAbove.isAir() || liveAbove.canBeReplaced()))
+                        ? Blocks.OAK_PLANKS.defaultBlockState()
+                        : liveAbove;
+                    if (!HomesteadLayout.canPlaceBlockAtColumn(level, cand, candidateState, belowSt, effectiveAbove)) {
+                        continue;
+                    }
+
+                    BlockPos bedHead = (isBed && bedFacing != null) ? cand.relative(bedFacing) : null;
+                    if (bedHead != null) {
+                        if (isOccupiedByOtherStation(site, bedHead) || site.isPendingPartitionPos(bedHead)) continue;
+                    }
+                    if (!verifyFunctionalSlotAccessible(level, site, cand, fp, isBed ? bedFacing : null)) continue;
+
+                    // Global Non-Occlusion & Walkable Connectivity Invariant (I_reach):
+                    // Placing cand MUST keep G_walk connected to doorway AND preserve unobstructed sightlines
+                    // (eye 1.62 + OUTLINE) to EVERY existing live station + cand itself!
+                    if (!HomesteadTopology.verifyGlobalPlacementInvariants(
+                        level, env, center, out, existingStations, cand, candidateState, bedHead
+                    )) {
+                        continue;
+                    }
+
+                    boolean hugsWall = HomesteadLayout.isWallHuggingInterior(env, u, v);
+                    double prefDist = Math.hypot(u - preferredU, v - preferredV);
+                    // Column-cohesion bonus: stack storage vertically on an existing compatible storage column!
+                    boolean stacksOnStorage = isStorage
+                        && (belowSt.getBlock() instanceof ChestBlock || belowSt.getBlock() instanceof BarrelBlock);
+                    double columnBonus = stacksOnStorage ? 3.5 : 0.0;
+                    double ceilingBarrelBonus = (stationBlock instanceof BarrelBlock && dy == env.dyMax - 1) ? 1.0 : 0.0;
+                    double heightCost = (dy - env.dyMin) * 0.35;
+                    double score = (hugsWall ? 4.0 : 0.0) + columnBonus + ceilingBarrelBonus - heightCost - prefDist * 0.40;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = cand.immutable();
+                    }
                 }
             }
         }
@@ -1167,23 +1808,24 @@ public final class HomesteadManager {
     }
 
     /**
-     * Topological Accessibility Invariant Check before placing any functional workstation/container/bed:
-     * 1. Never overlaps reserved doorway/aisle {@code WALKWAY};
-     * 2. Chest requires {@code y+1} non-conductive / air so lid never locks;
-     * 3. Bed requires 2 horizontal cells + air above + valid vanilla stand-up dismount position;
-     * 4. At least 1 orthogonal adjacent standable tile has unobstructed sightline to the block face.
+     * Topological Accessibility Invariant Check driven by {@link HomesteadLayout.StationFootprint}:
+     * 1. Never overlaps reserved doorways or central aisle;
+     * 2. Respects {@code footprint.needsOpenLidAbove} (chests need non-redstone-conductor above);
+     * 3. Beds verify 2 horizontal cells + headroom + sturdy floors;
+     * 4. Uses the unified {@link HomesteadTopology#findUnobstructedStandPos} (eye 1.62 + OUTLINE).
      */
     public static boolean verifyFunctionalSlotAccessible(
-        ServerLevel level, SiteSnapshot site, BlockPos pos, String functionalKind, @Nullable Direction bedFacing
+        ServerLevel level, SiteSnapshot site, BlockPos pos, HomesteadLayout.StationFootprint fp, @Nullable Direction bedFacing
     ) {
         Set<BlockPos> walkways = computeReservedWalkways(site);
         if (walkways.contains(pos)) return false;
 
-        if ("CHEST".equals(functionalKind)) {
+        if (fp.needsOpenLidAbove()) {
             BlockPos above = pos.above();
             BlockState aboveSt = level.getBlockState(above);
             if (!aboveSt.isAir() && aboveSt.isRedstoneConductor(level, above)) return false;
-        } else if ("BED".equals(functionalKind) && bedFacing != null) {
+        }
+        if (bedFacing != null) {
             BlockPos head = pos.relative(bedFacing);
             if (walkways.contains(head)) return false;
             if (!isClearOrReplaceable(level, pos) || !isClearOrReplaceable(level, head)) return false;
@@ -1194,22 +1836,237 @@ public final class HomesteadManager {
             }
         }
 
-        // Verify at least one adjacent standable interaction tile
-        for (Direction dir : Direction.Plane.HORIZONTAL) {
-            BlockPos stand = pos.relative(dir);
-            if (Pathfinder.isStandable(level, stand, false)) {
-                Vec3 eye = Vec3.atBottomCenterOf(stand).add(0, 0.9, 0);
-                Vec3 target = Vec3.atCenterOf(pos);
-                BlockHitResult hit = level.clip(new ClipContext(
-                    eye, target, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE,
-                    net.minecraft.world.phys.shapes.CollisionContext.empty()
-                ));
-                if (hit.getType() == HitResult.Type.MISS || hit.getBlockPos().equals(pos)) {
-                    return true;
+        return HomesteadTopology.findUnobstructedStandPos(level, pos, site.anchorPos(), null) != null;
+    }
+
+    /**
+     * Self-Stripped Anthropic In-Place Length / Width / Height Envelope Expansion:
+     * Expands the single mutable homestead envelope outward along -U / +U / +V / -V (or raises roof +Y)
+     * wherever the external Anthropic Potential Field (computed AFTER stripping Deepseek's own shelter &
+     * homestead node!) permits it. Schedules old exterior partition walls into {@code pendingPartitionClear}
+     * so the builder seals the NEW outer shell FIRST before carving the old interior wall (Zero-Exposure Invariant!).
+     */
+    public synchronized boolean tryPlanInPlaceExpansion(AgentPlayer bot) {
+        if (!hasHomestead()) return false;
+        SiteSnapshot site = DATA.activeSite;
+        HomesteadLayout.RoomVolume curEnv = site.envelope();
+        ServerLevel level = bot.serverLevel();
+        if (!site.dimension.equals(level.dimension().location().toString())) return false;
+        // Wait until any previous expansion's partition wall has been cleared before expanding again
+        if (!site.pendingPartitionClear.isEmpty()) return false;
+
+        List<HomesteadLayout.ExpansionCandidate> candidates = HomesteadLayout.generateInPlaceExpansions(curEnv);
+        if (candidates.isEmpty()) return false;
+
+        BlockPos center = site.anchorPos();
+        Direction out = site.outwardDir();
+        SubjectiveWorldView wv = bot.getController().getWorldView();
+        // Flush any stale cached Phi_anthro entries near our own shelter before scoring expansion faces
+        wv.invalidateAnthropicCacheNear(center, 16);
+
+        HomesteadTopology.BreakCostEvaluator costEval = HomesteadTopology.liveEvaluator(level, bot, this, true);
+        HomesteadLayout.ExpansionCandidate bestCand = null;
+        double bestScore = -1e9;
+
+        for (HomesteadLayout.ExpansionCandidate cand : candidates) {
+            HomesteadLayout.RoomVolume exp = cand.expanded();
+            boolean valid = true;
+            double prepCost = 0.0;
+            int naturalWallReuse = 0;
+            double maxAnthro = 0.0;
+
+            // Verify every old partition wall/roof cell to be carved is actually breakable within affordable cost!
+            for (int[] c : cand.oldPartitionCells()) {
+                BlockPos p = localToWorld(center, out, c[0], c[1], c[2]);
+                if (!level.hasChunkAt(p)) continue;
+                BlockState pSt = level.getBlockState(p);
+                if (pSt.isAir() || pSt.canBeReplaced()) continue;
+                int breakTicks = costEval.breakTicks(p, pSt);
+                if (breakTicks > HomesteadTopology.AFFORDABLE_CLEAR_TICKS) {
+                    valid = false;
+                    break;
+                }
+                prepCost += breakTicks / 25.0;
+            }
+            if (!valid) continue;
+
+            for (int dy = exp.dyMin - 1; dy <= exp.dyMax && valid; dy++) {
+                for (int u = exp.uMin; u <= exp.uMax && valid; u++) {
+                    for (int v = exp.vMin; v <= exp.vMax; v++) {
+                        // Only inspect NEW footprint cells strictly outside the current envelope
+                        if (curEnv.isWithinEnvelope(u, dy, v)) continue;
+                        BlockPos wp = localToWorld(center, out, u, dy, v);
+                        if (!CompatBridge.canEditClaim(bot, wp)) {
+                            valid = false;
+                            break;
+                        }
+                        if (!wv.isKnownOrOpenSky(level, wp.getX(), wp.getY(), wp.getZ())) {
+                            prepCost += 1.0;
+                            continue;
+                        }
+                        BlockState st = level.getBlockState(wp);
+                        if (Pathfinder.isWater(level, wp) || Pathfinder.isHazard(level, wp)) {
+                            valid = false;
+                            break;
+                        }
+                        if (SubjectiveWorldView.isFunctionalAnchorBlock(st)
+                            || SubjectiveWorldView.craftednessPrior(st) >= 0.85) {
+                            if (!isOwnedBlockPos(wp)) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if (!isOwnedBlockPos(wp) && SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, wp, st)) {
+                            valid = false;
+                            break;
+                        }
+                        maxAnthro = Math.max(maxAnthro, wv.sampleAnthropicPotential(level, wp));
+                        if (maxAnthro >= 0.38) {
+                            valid = false;
+                            break;
+                        }
+                        boolean isInterior = exp.isStrictlyInterior(u, dy, v);
+                        boolean isWall = exp.isOnWall(u, dy, v);
+                        if (isInterior && !st.isAir() && !st.canBeReplaced()) {
+                            int breakTicks = costEval.breakTicks(wp, st);
+                            if (breakTicks > HomesteadTopology.AFFORDABLE_CLEAR_TICKS) {
+                                valid = false;
+                                break;
+                            }
+                            prepCost += Math.max(0.5, breakTicks / 25.0);
+                        }
+                        if (isWall && isReusableNaturalWall(level, wp, st)) naturalWallReuse++;
+                    }
                 }
             }
+            if (!valid) continue;
+
+            double dirBias = "RAISE_ROOF".equals(cand.label()) ? -2.0 : (cand.shiftsDoorway() ? -3.5 : 2.5);
+            // Prefer expansion directions that immediately connect floor-to-floor with the front doorway aisle
+            // (instead of expanding across a wall-to-wall row of furniture that traps the new wing!).
+            double corridorBonus = 0.0;
+            if (!"RAISE_ROOF".equals(cand.label())) {
+                Set<BlockPos> virtualOpen = new HashSet<>();
+                for (int[] c : cand.oldPartitionCells()) {
+                    virtualOpen.add(localToWorld(center, out, c[0], c[1], c[2]));
+                }
+                for (int u = exp.uMin + 1; u <= exp.uMax - 1; u++) {
+                    for (int v = exp.vMin + 1; v <= exp.vMax - 1; v++) {
+                        if (!curEnv.isWithinEnvelope(u, exp.dyMin, v)) {
+                            virtualOpen.add(localToWorld(center, out, u, exp.dyMin, v));
+                        }
+                    }
+                }
+                Set<BlockPos> walkWithNewWing = HomesteadTopology.computeFloorWalkableGraph(
+                    level, exp, center, out, null, virtualOpen
+                );
+                int connectedNewFloor = 0;
+                for (int u = exp.uMin + 1; u <= exp.uMax - 1; u++) {
+                    for (int v = exp.vMin + 1; v <= exp.vMax - 1; v++) {
+                        if (!curEnv.isWithinEnvelope(u, exp.dyMin, v)
+                            && walkWithNewWing.contains(localToWorld(center, out, u, exp.dyMin, v))) {
+                            connectedNewFloor++;
+                        }
+                    }
+                }
+                corridorBonus = connectedNewFloor > 0 ? 5.0 : -4.5;
+            }
+            double score = 12.0 + dirBias + corridorBonus + Math.min(8.0, naturalWallReuse * 0.45) - prepCost * 0.22 - maxAnthro * 18.0;
+            if (score > bestScore) {
+                bestScore = score;
+                bestCand = cand;
+            }
         }
-        return false;
+
+        if (bestCand == null) return false;
+        HomesteadLayout.RoomVolume exp = bestCand.expanded();
+        site.rooms.clear();
+        site.rooms.add(exp);
+        site.roofDy = exp.dyMax;
+        for (int[] c : bestCand.oldPartitionCells()) {
+            BlockPos wp = localToWorld(center, out, c[0], c[1], c[2]);
+            if (!level.getBlockState(wp).isAir() && !site.isPendingPartitionPos(wp)) {
+                site.pendingPartitionClear.add(new PosDto(wp));
+            }
+        }
+        if (bestCand.shiftsDoorway()) {
+            // Old doorway becomes interior; new doorway will be mounted on the new front wall
+            if (site.doorPos != null) {
+                BlockPos oldDoor = site.doorPos.toPos();
+                if (!site.isPendingPartitionPos(oldDoor)) site.pendingPartitionClear.add(new PosDto(oldDoor));
+                site.doorPos = null;
+            }
+        }
+        storageOverflowDetected = false;
+        wv.invalidateAnthropicCacheNear(center, 16);
+        saveAsync();
+        AgentTelemetryProbe.record("HOMESTEAD", "ENVELOPE_EXPANDED", 0L,
+            "dir=" + bestCand.label() + " spanU=" + exp.outerWidthU() + " spanV=" + exp.outerLengthV()
+                + " h=" + exp.interiorHeight() + " oldPartition=" + site.pendingPartitionClear.size());
+        return true;
+    }
+
+    /**
+     * Natural Space Escalation Ladder:
+     * 1. Attempts in-place envelope expansion first;
+     * 2. If all expansion faces are blocked (external anthropic potential, claims, water/lava, max span,
+     *    or unbreakable/prohibitive barriers), escalates cleanly to autonomous relocation instead of looping!
+     */
+    public synchronized boolean tryExpandOrRelocateForSpace(AgentPlayer bot, String reason) {
+        if (tryPlanInPlaceExpansion(bot)) return true;
+        if (!hasHomestead() || isRelocating()) return false;
+        if (!DATA.activeSite.pendingPartitionClear.isEmpty()) return false;
+        String res = startRelocation(bot, null, reason);
+        return "relocation_started".equals(res);
+    }
+
+    /**
+     * Zero-X-Ray check: returns true if the loaded, nearby homestead has an affordable foreign obstruction inside
+     * its interior/doorway/station sightline OR is sealed behind an obstructing barrier.
+     */
+    public synchronized boolean hasObservedTopologyCompromise(ServerLevel level, AgentPlayer bot) {
+        if (!hasHomestead() || isRelocating()) return false;
+        SiteSnapshot site = DATA.activeSite;
+        if (!site.dimension.equals(level.dimension().location().toString())) return false;
+        BlockPos anchor = site.anchorPos();
+        if (!level.hasChunkAt(anchor) || bot.blockPosition().distSqr(anchor) > 24.0 * 24.0) return false;
+
+        if (findOwnedCorridorBlockerToRelocate(level, site) != null) {
+            return true;
+        }
+        HomesteadTopology.BreakCostEvaluator costEval = HomesteadTopology.liveEvaluator(level, bot, this, true);
+        HomesteadTopology.ObstructionFinding obs = HomesteadTopology.findForeignObstruction(
+            level, site.envelope(), anchor, site.outwardDir(),
+            this::isOwnedBlockPos, collectLiveStationPositions(level, site), costEval
+        );
+        return obs != null && obs.affordable();
+    }
+
+    /**
+     * Abandons a shelter proven topologically unreachable (e.g. 6-sided bedrock cage or obsidian tomb without
+     * diamond pickaxe), notifies System 2 with the observed barrier material, and starts a fresh build elsewhere
+     * without deadlocking in SHUTTLE_TRANSFER on the sealed vault.
+     */
+    public synchronized void abandonUnreachableAndRelocate(AgentPlayer bot, String barrierBlockId, String reason) {
+        if (!hasHomestead() || isRelocating()) return;
+        BlockPos oldAnchor = DATA.activeSite.anchorPos();
+        String mat = (barrierBlockId == null || barrierBlockId.isBlank()) ? "unknown_barrier" : barrierBlockId;
+        BridgeServer.emitActionEvent(bot, "homestead_compromised",
+            "Homestead at " + oldAnchor.toShortString() + " is sealed/unreachable (" + reason
+                + ", barrier=" + mat + "); abandoning sealed site to relocate.");
+        AgentTelemetryProbe.record("HOMESTEAD", "SITE_SEALED_ABANDON", 0L,
+            "anchor=" + oldAnchor.toShortString() + " barrier=" + mat + " reason=" + reason);
+        DATA.oldSiteToMigrate = null;
+        DATA.oldBelievedStock = new LinkedHashMap<>();
+        DATA.activeContainerMigration = null;
+        DATA.activeSite = new SiteSnapshot();
+        DATA.believedChestStock = new LinkedHashMap<>();
+        DATA.containerBeliefs = new LinkedHashMap<>();
+        DATA.furnaceBeliefs = new LinkedHashMap<>();
+        DATA.relocateHintPos = null;
+        DATA.relocateReason = "原庇护所被 " + mat + " 封堵(" + reason + ")，异地重建";
+        DATA.relocatePhase = RelocatePhase.SCOUT_NEW_SITE;
+        saveAsync();
     }
 
     private static boolean isClearOrReplaceable(ServerLevel level, BlockPos pos) {
@@ -1401,6 +2258,8 @@ public final class HomesteadManager {
         }
 
         if (bestPos == null) return null;
+        // Free-aspect planar footprint growth under Phi_anthro & flat terrain constraints (e.g. 5x5, 5x7, 7x5, 6x7, 7x7)
+        HomesteadLayout.RoomVolume chosenEnv = growFreeAspectInitialEnvelope(level, bot, wv, bestPos, bestOut);
         SiteSnapshot snap = new SiteSnapshot();
         snap.established = true;
         snap.dimension = HomeGravityField.primaryHomeDim();
@@ -1408,30 +2267,122 @@ public final class HomesteadManager {
         snap.anchorY = bestPos.getY();
         snap.anchorZ = bestPos.getZ();
         snap.facing = bestOut.getName().toUpperCase();
-        snap.halfWidthU = 2;
-        snap.frontDepthV = 2;
-        snap.backDepthV = 2;
-        snap.roofDy = 3;
+        snap.halfWidthU = Math.max(Math.abs(chosenEnv.uMin), Math.abs(chosenEnv.uMax));
+        snap.frontDepthV = Math.abs(chosenEnv.vMin);
+        snap.backDepthV = chosenEnv.vMax;
+        snap.roofDy = chosenEnv.dyMax;
         snap.reuseNaturalWalls = true;
+        snap.rooms.clear();
+        snap.rooms.add(chosenEnv);
+        snap.ensureDefaultsAndMigrate();
         return snap;
     }
 
     /**
-     * Incrementally places the next missing block of {@code site} (foundation -> functional stations -> shell/door/lighting).
-     * @return true if an action (navigation/mining/placement) was submitted this tick; false if current available build steps are complete.
+     * Freely grows a planar (W x L) homestead footprint from the minimum viable 5x5 core up to 7x7 along
+     * -U, +U, +V wherever local terrain is flat/low-prep and external Phi_anthro < 0.22 (no forced square!).
+     */
+    private static HomesteadLayout.RoomVolume growFreeAspectInitialEnvelope(
+        ServerLevel level, AgentPlayer bot, SubjectiveWorldView wv, BlockPos anchor, Direction out
+    ) {
+        int uMin = -2, uMax = 2, vMin = -2, vMax = 2;
+        int maxInitialSpan = 6; // up to 7 blocks outer (5 interior) in either axis freely!
+        boolean grew = true;
+        while (grew) {
+            grew = false;
+            // Try expanding -U, +U, +V by 1 block if the newly added strip is clean & flat
+            int[][] proposals = {
+                {uMin - 1, uMax, vMin, vMax},
+                {uMin, uMax + 1, vMin, vMax},
+                {uMin, uMax, vMin, vMax + 1}
+            };
+            int bestIdx = -1;
+            int bestCost = 5; // Only grow naturally when terrain prep cost for the extra strip is low (<=4 blocks)
+            for (int i = 0; i < proposals.length; i++) {
+                int nuMin = proposals[i][0], nuMax = proposals[i][1];
+                int nvMin = proposals[i][2], nvMax = proposals[i][3];
+                if (nuMax - nuMin > maxInitialSpan || nvMax - nvMin > maxInitialSpan) continue;
+                int stripCost = scoreFreeStrip(level, bot, wv, anchor, out, uMin, uMax, vMin, vMax, nuMin, nuMax, nvMin, nvMax);
+                if (stripCost >= 0 && stripCost < bestCost) {
+                    bestCost = stripCost;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx >= 0) {
+                uMin = proposals[bestIdx][0];
+                uMax = proposals[bestIdx][1];
+                vMin = proposals[bestIdx][2];
+                vMax = proposals[bestIdx][3];
+                grew = true;
+            }
+        }
+        return new HomesteadLayout.RoomVolume("core", "CORE_LIVING", uMin, uMax, 0, 3, vMin, vMax);
+    }
+
+    private static int scoreFreeStrip(
+        ServerLevel level, AgentPlayer bot, SubjectiveWorldView wv, BlockPos anchor, Direction out,
+        int oldUMin, int oldUMax, int oldVMin, int oldVMax,
+        int newUMin, int newUMax, int newVMin, int newVMax
+    ) {
+        int prepCost = 0;
+        for (int u = newUMin; u <= newUMax; u++) {
+            for (int v = newVMin; v <= newVMax; v++) {
+                if (u >= oldUMin && u <= oldUMax && v >= oldVMin && v <= oldVMax) continue;
+                BlockPos ground = localToWorld(anchor, out, u, -1, v);
+                BlockPos a0 = localToWorld(anchor, out, u, 0, v);
+                BlockPos a1 = localToWorld(anchor, out, u, 1, v);
+                if (!CompatBridge.canEditClaim(bot, a0)
+                    || Pathfinder.isWater(level, ground) || Pathfinder.isWater(level, a0)
+                    || Pathfinder.isHazard(level, ground) || Pathfinder.isHazard(level, a0)) {
+                    return -1;
+                }
+                if (wv.sampleAnthropicPotential(level, a0) >= 0.22) return -1;
+                BlockState gs = level.getBlockState(ground);
+                BlockState s0 = level.getBlockState(a0);
+                BlockState s1 = level.getBlockState(a1);
+                if (SubjectiveWorldView.isFunctionalAnchorBlock(s0) || SubjectiveWorldView.isFunctionalAnchorBlock(s1)
+                    || SubjectiveWorldView.craftednessPrior(s0) >= 0.85 || SubjectiveWorldView.craftednessPrior(s1) >= 0.85) {
+                    return -1;
+                }
+                if (gs.isAir() || gs.canBeReplaced()) prepCost++;
+                boolean isOuterWall = (u == newUMin || u == newUMax || v == newVMin || v == newVMax);
+                if (isOuterWall && isReusableNaturalWall(level, a0, s0)) continue;
+                if (!s0.isAir() && !s0.canBeReplaced()) {
+                    if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, a0, s0)) return -1;
+                    prepCost++;
+                }
+                if (!s1.isAir() && !s1.canBeReplaced()) {
+                    if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, a1, s1)) return -1;
+                    prepCost++;
+                }
+            }
+        }
+        return prepCost;
+    }
+
+    /**
+     * Generalized Multi-Room Volumetric Builder & Polymorphic Station Installer:
+     * 0. Clears interior, doorway, AND newly opened shared-wall connecting archways across all rooms;
+     * 1. Grades floor across the volumetric union + front porch;
+     * 2. Installs core stations, overflow storage (Chests / stacked Barrels), Beds, and any carried Utility workstations;
+     *    automatically triggers {@link #tryPlanAnnexExpansion} if existing rooms have zero available slots!
+     * 3-6. Closes exterior walls, front door, wall-mounted lighting (dy=1..2 freeing floor space!), and roof across all rooms.
      */
     public synchronized boolean tickBuildSiteStep(
         AgentPlayer bot, SiteSnapshot site, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter, boolean shellOptional
     ) {
+        site.ensureDefaultsAndMigrate();
         ServerLevel level = bot.serverLevel();
         BlockPos center = site.anchorPos();
         Direction out = site.outwardDir();
-        int hw = site.hw(), fd = site.fd(), bd = site.bd(), rd = site.rd();
+        HomesteadLayout.RoomVolume core = site.rooms.get(0);
+        HomesteadLayout.LocalBounds bounds = HomesteadLayout.computeUnionBounds(site.rooms);
+        int hw = site.hw(), fd = site.fd(), bd = site.bd();
 
         // Walk near construction site first
-        if (bot.position().distanceTo(Vec3.atBottomCenterOf(localToWorld(center, out, 0, 0, -(fd + 1)))) > 5.5
-            && bot.position().distanceTo(Vec3.atBottomCenterOf(center)) > 4.5) {
-            moveExec.tickNavigate(bot, localToWorld(center, out, 0, 0, -(fd + 1)), 2.2, false, false, false, 0.90, true, fallMit, arbiter);
+        if (bot.position().distanceTo(Vec3.atBottomCenterOf(localToWorld(center, out, 0, 0, core.vMin - 1))) > 6.5
+            && bot.position().distanceTo(Vec3.atBottomCenterOf(center)) > 6.5) {
+            moveExec.tickNavigate(bot, localToWorld(center, out, 0, 0, core.vMin - 1), 2.2, false, false, false, 0.90, true, fallMit, arbiter);
             return true;
         }
         if (actionCooldownTicks > 0) {
@@ -1439,33 +2390,139 @@ public final class HomesteadManager {
             return true;
         }
 
-        // 0. Terrain-Adaptive Clearing & Grading (clears interior + doorway; PRESERVES reusable natural cliff/hillside walls!)
+        // 0a. Active Foreign Obstruction Clearing (interior / doorway / porch / station sightline & chest-lid blockers)
         GazeController gaze = bot.getController().getGaze();
-        for (int dy = 0; dy <= rd; dy++) {
-            for (int u = -hw; u <= hw; u++) {
-                for (int v = -(fd + 1); v <= bd; v++) {
-                    if (v == -(fd + 1) && u != 0) continue; // Only clear front porch doorway approach
-                    boolean isPerimeterOrRoof = (dy == rd) || (Math.abs(u) == hw) || (v == bd) || (v == -fd && !(u == 0 && dy <= 1));
+        HomesteadTopology.BreakCostEvaluator costEval = HomesteadTopology.liveEvaluator(level, bot, this, true);
+        HomesteadTopology.ObstructionFinding foreignObs = HomesteadTopology.findForeignObstruction(
+            level, core, center, out, this::isOwnedBlockPos, collectLiveStationPositions(level, site), costEval
+        );
+        if (foreignObs != null && foreignObs.affordable()) {
+            BlockPos obsPos = foreignObs.pos();
+            BlockState obsSt = level.getBlockState(obsPos);
+            if (!obsSt.isAir() && !obsSt.canBeReplaced()) {
+                if (WorkstationSession.raycastBlockHit(level, bot, obsPos, 4.2) == null) {
+                    BlockPos stand = findAccessibleStandPosFor(level, obsPos, bot.blockPosition());
+                    moveExec.tickNavigate(bot, stand != null ? stand : obsPos, stand != null ? 0.45 : 1.5,
+                        false, false, false, 0.90, true, fallMit, arbiter);
+                } else {
+                    if (bot.getController().getAutonomyEngine().tryBootstrapToolForBlock(
+                        level, bot, obsSt, moveExec, fallMit, gaze, arbiter)) {
+                        lastBuildStepMadeRealProgress = true;
+                        return true;
+                    }
+                    moveExec.tickProgressiveMineBlock(bot, level, gaze, obsPos, arbiter, "homestead_clear_obstruction", true, true);
+                    lastBuildStepMadeRealProgress = true;
+                }
+                return true;
+            }
+        }
+
+        // 0b. Bounded 3D Weighted Siege / Enclosure Connectivity Audit (throttled every 2s — zero steady-state overhead!)
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastTopologyAuditMs >= 2_000L && site == DATA.activeSite) {
+            lastTopologyAuditMs = nowMs;
+            boolean botInside = isInsideOwnedEnvelope(bot.blockPosition());
+            boolean hasPillarBlocks = LogicalRoleCatalog.findBestTerrainBlockSlot(bot.getInventory()) >= 0;
+            HomesteadTopology.BreachPlan plan;
+            if (botInside) {
+                int[] wb = HomesteadTopology.envelopeWorldBounds(core, center, out);
+                plan = HomesteadTopology.solveEscapeFromBox(
+                    level, bot.blockPosition(), wb[0], wb[1], wb[2], wb[3], wb[4], wb[5], costEval, hasPillarBlocks
+                );
+            } else if (bot.blockPosition().distSqr(center) <= 14.0 * 14.0) {
+                plan = HomesteadTopology.solveEntryIntoHomestead(
+                    level, bot.blockPosition(), core, center, out, costEval, hasPillarBlocks
+                );
+            } else {
+                plan = null;
+            }
+
+            if (plan != null) {
+                if (plan.outcome() == HomesteadTopology.BreachOutcome.AFFORDABLE_BREACH && plan.firstBlockToMine() != null) {
+                    BlockPos bp = plan.firstBlockToMine();
+                    if (WorkstationSession.raycastBlockHit(level, bot, bp, 4.2) == null) {
+                        BlockPos stand = findAccessibleStandPosFor(level, bp, bot.blockPosition());
+                        moveExec.tickNavigate(bot, stand != null ? stand : bp, stand != null ? 0.45 : 1.5,
+                            false, false, false, 0.90, true, fallMit, arbiter);
+                    } else {
+                        moveExec.tickProgressiveMineBlock(bot, level, gaze, bp, arbiter,
+                            botInside ? "homestead_breach_escape" : "homestead_breach_entry", true, true);
+                        lastBuildStepMadeRealProgress = true;
+                    }
+                    return true;
+                }
+                if (plan.outcome() == HomesteadTopology.BreachOutcome.SEALED_UNBREAKABLE
+                    || plan.outcome() == HomesteadTopology.BreachOutcome.TOOL_INSUFFICIENT) {
+                    if (!botInside && !isRelocating()) {
+                        abandonUnreachableAndRelocate(bot, plan.dominantBarrierBlockId(), plan.outcome().name().toLowerCase());
+                        return true;
+                    }
+                    if (botInside) {
+                        // Vanilla teleport escape check: Chorus Fruit!
+                        int chorusSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.CHORUS_FRUIT));
+                        if (chorusSlot >= 0) {
+                            if (chorusSlot < 9) {
+                                bot.getInventory().selected = chorusSlot;
+                                bot.startUsingItem(InteractionHand.MAIN_HAND);
+                                lastBuildStepMadeRealProgress = true;
+                            } else {
+                                bot.getController().getLoadoutPrep().requestSlotFetch(chorusSlot);
+                            }
+                            return true;
+                        }
+                        if (nowMs - lastTrappedAlertMs >= 60_000L) {
+                            lastTrappedAlertMs = nowMs;
+                            String barrier = plan.dominantBarrierBlockId().isEmpty() ? "solid_barrier" : plan.dominantBarrierBlockId();
+                            BridgeServer.emitActionEvent(bot, "trapped_in_enclosure",
+                                "Trapped inside enclosure at " + bot.blockPosition().toShortString()
+                                    + " (outcome=" + plan.outcome().name().toLowerCase()
+                                    + ", barrier=" + barrier + ", minBreakTicks=" + plan.totalBreakTicks() + ")");
+                        }
+                        lastBuildStepMadeRealProgress = false;
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // 0c. Terrain-Adaptive Clearing across the single envelope (Zero-Exposure Invariant: NEVER clear
+        //     pendingPartitionClear blocks until the new expanded outer shell is 100% sealed!)
+        int doorU = Math.max(core.uMin + 1, Math.min(core.uMax - 1, 0));
+        for (int dy = Math.max(bounds.dyMin() + 1, core.dyMin); dy <= bounds.dyMax(); dy++) {
+            for (int u = bounds.uMin(); u <= bounds.uMax(); u++) {
+                for (int v = Math.min(bounds.vMin(), core.vMin - 1); v <= bounds.vMax(); v++) {
+                    boolean isFrontApproach = (v == core.vMin - 1 && u == doorU && dy >= core.dyMin && dy <= core.dyMin + 1);
+                    HomesteadLayout.CellRole role = HomesteadLayout.classifyLocalCell(site.rooms, u, dy, v);
+                    if (!isFrontApproach && role == HomesteadLayout.CellRole.OUTSIDE) continue;
+                    if (role == HomesteadLayout.CellRole.FLOOR) continue;
+
                     BlockPos clearPos = localToWorld(center, out, u, dy, v);
-                    if (isOwnedBlockPos(clearPos)) continue;
+                    if (isOwnedBlockPos(clearPos) || site.isPendingPartitionPos(clearPos)) continue;
                     BlockState cur = level.getBlockState(clearPos);
                     if (cur.isAir() || cur.canBeReplaced()) continue;
+                    boolean isPerimeterOrRoof = role == HomesteadLayout.CellRole.WALL || role == HomesteadLayout.CellRole.ROOF;
                     if (site.reuseNaturalWalls && isPerimeterOrRoof && isReusableNaturalWall(level, clearPos, cur)) {
-                        continue; // Keep sturdy natural stone/earth cliff walls intact as free shelter enclosure!
+                        continue;
                     }
+                    boolean isOwnedInteriorOrDoor = isFrontApproach
+                        || role == HomesteadLayout.CellRole.INTERIOR
+                        || role == HomesteadLayout.CellRole.DOORWAY;
                     if (cur.getBlock() instanceof DoorBlock || cur.getBlock() instanceof BedBlock
-                        || SubjectiveWorldView.isFunctionalAnchorBlock(cur)
-                        || SubjectiveWorldView.craftednessPrior(cur) >= 0.85) {
+                        || (!isOwnedInteriorOrDoor && (SubjectiveWorldView.isFunctionalAnchorBlock(cur)
+                            || SubjectiveWorldView.craftednessPrior(cur) >= 0.85))) {
                         continue;
                     }
                     if (!CompatBridge.canEditClaim(bot, clearPos)
                         || SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, clearPos, cur)) {
                         continue;
                     }
+                    int clearCost = costEval.breakTicks(clearPos, cur);
+                    if (clearCost > HomesteadTopology.AFFORDABLE_CLEAR_TICKS) {
+                        continue;
+                    }
                     if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(clearPos)) > 4.2) {
-                        moveExec.tickNavigate(bot, clearPos, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
+                        moveExec.tickNavigate(bot, clearPos, 1.5, false, false, false, 0.88, true, fallMit, arbiter);
                     } else {
-                        // Tool-first prerequisite: craft highest immediately available Axe/Pickaxe/Shovel before bare-hand grading!
                         if (bot.getController().getAutonomyEngine().tryBootstrapToolForBlock(
                             level, bot, cur, moveExec, fallMit, gaze, arbiter)) {
                             lastBuildStepMadeRealProgress = true;
@@ -1479,20 +2536,23 @@ public final class HomesteadManager {
             }
         }
 
-        // 1. Ensure sturdy floor under adaptive envelope + front threshold — fill natural holes with dirt/cobble/planks!
-        for (int u = -hw; u <= hw; u++) {
-            for (int v = -fd; v <= bd; v++) {
-                BlockPos floorPos = localToWorld(center, out, u, -1, v);
-                BlockState st = level.getBlockState(floorPos);
-                if (st.isAir() || st.canBeReplaced() || !st.isFaceSturdy(level, floorPos, Direction.UP)) {
-                    int slot = findFoundationFillSlot(bot.getInventory());
-                    if (slot >= 0 && placeSiteBlock(bot, site, floorPos, slot, "FLOOR", moveExec, fallMit, arbiter)) {
-                        return true;
+        // 1. Ensure sturdy FLOOR across all rooms + front threshold
+        for (int dy = bounds.dyMin(); dy <= bounds.dyMax(); dy++) {
+            for (int u = bounds.uMin(); u <= bounds.uMax(); u++) {
+                for (int v = bounds.vMin(); v <= bounds.vMax(); v++) {
+                    if (HomesteadLayout.classifyLocalCell(site.rooms, u, dy, v) != HomesteadLayout.CellRole.FLOOR) continue;
+                    BlockPos floorPos = localToWorld(center, out, u, dy, v);
+                    BlockState st = level.getBlockState(floorPos);
+                    if (st.isAir() || st.canBeReplaced() || !st.isFaceSturdy(level, floorPos, Direction.UP)) {
+                        int slot = findFoundationFillSlot(bot.getInventory());
+                        if (slot >= 0 && placeSiteBlock(bot, site, floorPos, slot, "FLOOR", moveExec, fallMit, arbiter)) {
+                            return true;
+                        }
                     }
                 }
             }
         }
-        BlockPos porchFloor = localToWorld(center, out, 0, -1, -(fd + 1));
+        BlockPos porchFloor = localToWorld(center, out, 0, core.dyMin - 1, core.vMin - 1);
         if (!level.getBlockState(porchFloor).isFaceSturdy(level, porchFloor, Direction.UP)) {
             int slot = findFoundationFillSlot(bot.getInventory());
             if (slot >= 0 && placeSiteBlock(bot, site, porchFloor, slot, "FLOOR", moveExec, fallMit, arbiter)) {
@@ -1500,86 +2560,136 @@ public final class HomesteadManager {
             }
         }
 
-        // Clear replaceable tall grass/snow inside interior & doorway walkway
-        for (int u = -(hw - 1); u <= (hw - 1); u++) {
-            for (int v = -(fd + 1); v <= (bd - 1); v++) {
-                if (v < -(fd - 1) && u != 0) continue;
-                for (int dy = 0; dy < rd; dy++) {
-                    if (v == -fd && dy >= 2) continue;
+        // Clear replaceable tall grass/snow inside interior & doorway via vanilla progressive break
+        for (int dy = bounds.dyMin() + 1; dy < bounds.dyMax(); dy++) {
+            for (int u = bounds.uMin(); u <= bounds.uMax(); u++) {
+                for (int v = bounds.vMin(); v <= bounds.vMax(); v++) {
+                    HomesteadLayout.CellRole role = HomesteadLayout.classifyLocalCell(site.rooms, u, dy, v);
+                    if (role != HomesteadLayout.CellRole.INTERIOR
+                        && role != HomesteadLayout.CellRole.DOORWAY) continue;
                     BlockPos ip = localToWorld(center, out, u, dy, v);
                     BlockState cur = level.getBlockState(ip);
                     if (!cur.isAir() && cur.canBeReplaced() && !(cur.getBlock() instanceof DoorBlock)) {
-                        level.destroyBlock(ip, true, bot);
+                        moveExec.tickProgressiveMineBlock(
+                            bot, level, bot.getController().getGaze(), ip, arbiter, "homestead_clear_veg", true, false
+                        );
+                        return true;
                     }
                 }
             }
         }
 
-        // 2. Constraint-Based Core Functional Station Placement (solves reachable wall-hugging interior tiles!)
-        // 2a. Chest / Barrel
-        if (site.chestPos == null || !(level.getBlockState(site.chestPos.toPos()).getBlock() instanceof ChestBlock
-            || level.getBlockState(site.chestPos.toPos()).getBlock() instanceof BarrelBlock)) {
-            int cSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.CHEST) || s.is(Items.BARREL));
-            if (cSlot >= 0) {
-                BlockPos chestSlotPos = solveAccessibleStationSlot(level, site, "CHEST", null, hw - 1, bd - 1);
-                if (chestSlotPos != null
-                    && placeContainerAt(bot, site, chestSlotPos, cSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
+        // 2. Vanilla-Physics Storage Columns & Functional Station Placement (auto-expands envelope in-place if full!)
+        // Strict phase invariant: NEVER place new containers/stations while old expansion partition walls are
+        // still awaiting demolition (prevents placing chests on top of soon-to-be-removed walls!).
+        if (site.pendingPartitionClear.isEmpty()) {
+        // 2a. Primary OR Overflow Storage: tries Barrel first (full 1x1xH ceiling-flush column), then Chest (C-on-C up to H-1)
+        boolean needStorageNow = getOwnedStoragePositions().isEmpty() || needsStorageExpansion();
+        if (needStorageNow) {
+            int bSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.BARREL));
+            int cSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.CHEST));
+            int chosenSlot = -1;
+            BlockPos storageSlotPos = null;
+            if (bSlot >= 0) {
+                storageSlotPos = solveAccessibleStationSlot(level, site, Blocks.BARREL, null, hw - 1, bd - 1);
+                if (storageSlotPos != null) chosenSlot = bSlot;
+            }
+            if (storageSlotPos == null && cSlot >= 0) {
+                storageSlotPos = solveAccessibleStationSlot(level, site, Blocks.CHEST, null, hw - 1, bd - 1);
+                if (storageSlotPos != null) chosenSlot = cSlot;
+            }
+            if (storageSlotPos != null && chosenSlot >= 0) {
+                if (placeContainerAt(bot, site, storageSlotPos, chosenSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
                     return true;
                 }
+            } else if ((bSlot >= 0 || cSlot >= 0) && tryExpandOrRelocateForSpace(bot, "仓库空间饱和且无法原地扩建，自动搬家")) {
+                return true;
             }
         }
 
         // 2b. Crafting Table
-        if (site.craftingTablePos == null || !(level.getBlockState(site.craftingTablePos.toPos()).getBlock() instanceof CraftingTableBlock)) {
+        if (!hasLiveStation(level, site, HomesteadLayout.StationCapability.CRAFTING)) {
             int tSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.CRAFTING_TABLE));
             if (tSlot >= 0) {
-                BlockPos tablePos = solveAccessibleStationSlot(level, site, "TABLE", null, hw - 1, -(fd - 1));
-                if (tablePos != null && placeSiteBlock(bot, site, tablePos, tSlot, "FUNCTIONAL", moveExec, fallMit, arbiter)) {
-                    site.craftingTablePos = new PosDto(tablePos);
-                    saveAsync();
+                BlockPos tablePos = solveAccessibleStationSlot(level, site, Blocks.CRAFTING_TABLE, null, hw - 1, -(fd - 1));
+                if (tablePos != null) {
+                    if (placeSiteBlock(bot, site, tablePos, tSlot, "FUNCTIONAL", moveExec, fallMit, arbiter)) {
+                        if (level.getBlockState(tablePos).getBlock() instanceof CraftingTableBlock) {
+                            site.registerStation(tablePos, null, HomesteadLayout.StationCapability.CRAFTING, Blocks.CRAFTING_TABLE);
+                            saveAsync();
+                        }
+                        return true;
+                    }
+                } else if (tryExpandOrRelocateForSpace(bot, "空间不足安放工作台且无法原地扩建，自动搬家")) {
                     return true;
                 }
             }
         }
 
-        // 2c. Furnace
-        if (site.furnacePos == null || !(level.getBlockState(site.furnacePos.toPos()).getBlock() instanceof AbstractFurnaceBlock)) {
+        // 2c. Furnace / Blast Furnace / Smoker
+        if (!hasLiveStation(level, site, HomesteadLayout.StationCapability.SMELTING)) {
             int fSlot = findItemInInventory(bot.getInventory(),
                 s -> s.is(Items.FURNACE) || s.is(Items.BLAST_FURNACE) || s.is(Items.SMOKER));
             if (fSlot >= 0) {
-                BlockPos furnacePos = solveAccessibleStationSlot(level, site, "FURNACE", null, hw - 1, 0);
-                if (furnacePos != null
-                    && placeDirectionalFunctionalAt(bot, site, furnacePos, fSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
-                    site.furnacePos = new PosDto(furnacePos);
-                    saveAsync();
+                Block fBlock = ((BlockItem) bot.getInventory().getItem(fSlot).getItem()).getBlock();
+                BlockPos furnacePos = solveAccessibleStationSlot(level, site, fBlock, null, hw - 1, 0);
+                if (furnacePos != null) {
+                    if (placeDirectionalFunctionalAt(bot, site, furnacePos, fSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
+                        return true;
+                    }
+                } else if (tryExpandOrRelocateForSpace(bot, "空间不足安放熔炉且无法原地扩建，自动搬家")) {
                     return true;
                 }
             }
         }
 
-        // 2d. Bed (solves 2-cell + vanilla respawn dismount legality!)
+        // 2d. Bed (solves 2-cell + vanilla respawn dismount legality; expands or relocates if full!)
         Direction backDir = out.getOpposite();
-        if (site.bedHeadPos == null || !(level.getBlockState(site.bedHeadPos.toPos()).getBlock() instanceof BedBlock)) {
+        if (!hasLiveStation(level, site, HomesteadLayout.StationCapability.SLEEP)) {
             int bSlot = findItemInInventory(bot.getInventory(), s -> s.getItem() instanceof BedItem);
             if (bSlot >= 0) {
-                BlockPos bedFoot = solveAccessibleStationSlot(level, site, "BED", backDir, -(hw - 1), 0);
-                if (bedFoot != null && placeBedAt(bot, site, bedFoot, bedFoot.relative(backDir), backDir, bSlot, moveExec, fallMit, arbiter)) {
+                Block bedBlock = ((BedItem) bot.getInventory().getItem(bSlot).getItem()).getBlock();
+                BlockPos bedFoot = solveAccessibleStationSlot(level, site, bedBlock, backDir, -(hw - 1), 0);
+                if (bedFoot != null) {
+                    if (placeBedAt(bot, site, bedFoot, bedFoot.relative(backDir), backDir, bSlot, moveExec, fallMit, arbiter)) {
+                        return true;
+                    }
+                } else if (tryExpandOrRelocateForSpace(bot, "空间不足安放床铺且无法原地扩建，自动搬家")) {
                     return true;
                 }
             }
         }
 
-        // 2e. Outdoor Porch Campfire
-        BlockPos campPos = localToWorld(center, out, hw, 0, -(fd + 1));
+        // 2e. Generic Extensible Utility Workstations (Anvil, Grindstone, Stonecutter, SmithingTable, EnchantingTable, BrewingStand, etc.)
+        int utilSlot = findCarriedUnplacedUtilitySlot(bot.getInventory(), site);
+        if (utilSlot >= 0) {
+            Block utilBlock = ((BlockItem) bot.getInventory().getItem(utilSlot).getItem()).getBlock();
+            BlockPos utilPos = solveAccessibleStationSlot(level, site, utilBlock, null, 0, bd - 1);
+            if (utilPos != null) {
+                if (placeDirectionalFunctionalAt(bot, site, utilPos, utilSlot, out.getCounterClockWise(), moveExec, fallMit, arbiter)) {
+                    return true;
+                }
+            } else if (tryExpandOrRelocateForSpace(bot, "空间不足安放新工作站且无法原地扩建，自动搬家")) {
+                return true;
+            }
+        }
+
+        // 2f. Outdoor Porch Campfire
+        BlockPos campPos = localToWorld(center, out, hw, core.dyMin, core.vMin - 1);
         if (level.getBlockState(campPos).getBlock() instanceof CampfireBlock) {
-            site.campfirePos = new PosDto(campPos);
+            if (!site.hasStationAt(campPos)) {
+                site.registerStation(campPos, null, HomesteadLayout.StationCapability.CAMPFIRE, level.getBlockState(campPos).getBlock());
+                saveAsync();
+            }
         } else {
             int cfSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.CAMPFIRE));
             if (cfSlot >= 0 && level.getBlockState(campPos.below()).isFaceSturdy(level, campPos.below(), Direction.UP)
                 && isClearOrReplaceable(level, campPos) && isClearOrReplaceable(level, campPos.above())) {
                 if (placeSiteBlock(bot, site, campPos, cfSlot, "FUNCTIONAL", moveExec, fallMit, arbiter)) {
-                    site.campfirePos = new PosDto(campPos);
-                    saveAsync();
+                    if (level.getBlockState(campPos).getBlock() instanceof CampfireBlock) {
+                        site.registerStation(campPos, null, HomesteadLayout.StationCapability.CAMPFIRE, Blocks.CAMPFIRE);
+                        saveAsync();
+                    }
                     return true;
                 }
             }
@@ -1588,17 +2698,16 @@ public final class HomesteadManager {
         if (shellOptional && countShellBlocks(bot.getInventory()) < 6) {
             return false;
         }
+        } // end if (site.pendingPartitionClear.isEmpty())
 
-        // 3. Adaptive Incremental Enclosure Closure (closes only open perimeter cells, reusing natural cliffs!)
-        for (int dy = 0; dy < rd; dy++) {
-            for (int u = -hw; u <= hw; u++) {
-                for (int v = -fd; v <= bd; v++) {
-                    if (Math.abs(u) < hw && v > -fd && v < bd) continue;
-                    if (u == 0 && v == -fd && dy <= 1) continue; // Doorway!
-                    boolean isWindow = dy == 1 && ((Math.abs(u) == hw && v == 0) || (u == 0 && v == bd));
+        // 3. Adaptive Incremental Exterior Wall Closure across ALL rooms in the union
+        for (int dy = bounds.dyMin() + 1; dy < bounds.dyMax(); dy++) {
+            for (int u = bounds.uMin(); u <= bounds.uMax(); u++) {
+                for (int v = bounds.vMin(); v <= bounds.vMax(); v++) {
+                    if (HomesteadLayout.classifyLocalCell(site.rooms, u, dy, v) != HomesteadLayout.CellRole.WALL) continue;
                     BlockPos wp = localToWorld(center, out, u, dy, v);
                     BlockState cur = level.getBlockState(wp);
-                    if (isWindow) {
+                    if (isDecorativeWindowCell(site, u, dy, v)) {
                         if (cur.isAir() || cur.canBeReplaced()) {
                             int winSlot = findWindowBlockSlot(bot.getInventory());
                             if (winSlot >= 0 && placeSiteBlock(bot, site, wp, winSlot, "WINDOW", moveExec, fallMit, arbiter)) {
@@ -1618,8 +2727,8 @@ public final class HomesteadManager {
             }
         }
 
-        // 4. Wooden Door at doorway (0, 0..1, -fd)
-        BlockPos doorLower = localToWorld(center, out, 0, 0, -fd);
+        // 4. Wooden Door at front doorway (doorU, core.dyMin..+1, core.vMin)
+        BlockPos doorLower = localToWorld(center, out, doorU, core.dyMin, core.vMin);
         if (level.getBlockState(doorLower).getBlock() instanceof DoorBlock) {
             site.doorPos = new PosDto(doorLower);
         } else {
@@ -1630,33 +2739,212 @@ public final class HomesteadManager {
             }
         }
 
-        // 5. Indoor Torch Lighting (ensure BlockLight >= 9 inside)
-        if (level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, center) < 9) {
-            BlockPos torchFloorSlot = solveAccessibleStationSlot(level, site, "TORCH", null, -(hw - 1), -(fd - 1));
-            if (torchFloorSlot != null && isClearOrReplaceable(level, torchFloorSlot)) {
-                int trSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.TORCH) || s.is(Items.LANTERN));
-                if (trSlot >= 0 && placeSiteBlock(bot, site, torchFloorSlot, trSlot, "TORCH", moveExec, fallMit, arbiter)) {
-                    return true;
-                }
+        // 5. Elevated Wall-Mounted Indoor Lighting (dy=1..2 on walls so dy=0 floor stays 100% free for beds & stations!)
+        for (HomesteadLayout.RoomVolume r : site.rooms) {
+            BlockPos roomMid = localToWorld(center, out, (r.uMin + r.uMax) / 2, r.dyMin, (r.vMin + r.vMax) / 2);
+            if (level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, roomMid) >= 9) continue;
+            int trSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.TORCH) || s.is(Items.LANTERN));
+            if (trSlot < 0) break;
+            BlockPos wallLightPos = findElevatedWallLightSlot(level, site, r);
+            if (wallLightPos != null && placeSiteBlock(bot, site, wallLightPos, trSlot, "TORCH", moveExec, fallMit, arbiter)) {
+                return true;
             }
         }
 
-        // 6. Roof closure at dy = rd (preserves headroom above Chest/Bed/Interior)
-        for (int u = -hw; u <= hw; u++) {
-            for (int v = -fd; v <= bd; v++) {
-                BlockPos rp = localToWorld(center, out, u, rd, v);
-                BlockState cur = level.getBlockState(rp);
-                if (cur.isAir() || cur.canBeReplaced()) {
-                    int sSlot = findShellBlockSlot(bot.getInventory());
-                    if (sSlot < 0) return false;
-                    if (placeSiteBlock(bot, site, rp, sSlot, "ROOF", moveExec, fallMit, arbiter)) {
-                        return true;
+        // 6. Roof closure across the envelope
+        for (int dy = bounds.dyMin(); dy <= bounds.dyMax(); dy++) {
+            for (int u = bounds.uMin(); u <= bounds.uMax(); u++) {
+                for (int v = bounds.vMin(); v <= bounds.vMax(); v++) {
+                    if (HomesteadLayout.classifyLocalCell(site.rooms, u, dy, v) != HomesteadLayout.CellRole.ROOF) continue;
+                    BlockPos rp = localToWorld(center, out, u, dy, v);
+                    BlockState cur = level.getBlockState(rp);
+                    if (cur.isAir() || cur.canBeReplaced()) {
+                        int sSlot = findShellBlockSlot(bot.getInventory());
+                        if (sSlot < 0) return false;
+                        if (placeSiteBlock(bot, site, rp, sSlot, "ROOF", moveExec, fallMit, arbiter)) {
+                            return true;
+                        }
                     }
                 }
             }
         }
 
+        // 7. Zero-Exposure Partition Clearing: ONLY AFTER the new expanded outer shell is 100% sealed,
+        //    carve away the old interior wall/roof top-down so the shelter merges into one spacious open hall!
+        if (!site.pendingPartitionClear.isEmpty() && countMissingEnclosureBlocks(level) == 0) {
+            site.pendingPartitionClear.removeIf(d -> d == null || level.getBlockState(d.toPos()).isAir());
+            if (!site.pendingPartitionClear.isEmpty()) {
+                site.pendingPartitionClear.sort(Comparator.comparingInt((PosDto d) -> d.y).reversed());
+                BlockPos partPos = site.pendingPartitionClear.get(0).toPos();
+                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(partPos)) > 4.0) {
+                    moveExec.tickNavigate(bot, partPos, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
+                } else {
+                    moveExec.tickProgressiveMineBlock(
+                        bot, level, bot.getController().getGaze(), partPos, arbiter, "homestead_clear_old_partition", false, true
+                    );
+                    if (level.getBlockState(partPos).isAir()) {
+                        pickupNearbyDropsImmediate(level, bot, partPos);
+                        removePlacedRecord(site, partPos);
+                        site.pendingPartitionClear.remove(0);
+                        saveAsync();
+                    }
+                    lastBuildStepMadeRealProgress = true;
+                }
+                return true;
+            }
+            saveAsync();
+        }
+
+        // 7b. Interior Wing Floor-Corridor Reconnection:
+        // If an expanded wing has standable floor cells unreachable from the front doorway at floor level (dy == dyMin),
+        // relocate ONE cheapest owned movable workstation (crafting_table first, then empty furnace) blocking the seam
+        // so Step 2b/2c re-places it cleanly inside the newly opened wing and establishes a continuous interior road!
+        if (site.pendingPartitionClear.isEmpty() && countMissingEnclosureBlocks(level) == 0) {
+            BlockPos blocker = findOwnedCorridorBlockerToRelocate(level, site);
+            if (blocker != null) {
+                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(blocker)) > 4.0) {
+                    moveExec.tickNavigate(bot, blocker, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
+                } else {
+                    moveExec.tickProgressiveMineBlock(
+                        bot, level, bot.getController().getGaze(), blocker, arbiter, "homestead_open_corridor", false, true
+                    );
+                    if (level.getBlockState(blocker).isAir()) {
+                        pickupNearbyDropsImmediate(level, bot, blocker);
+                        removePlacedRecord(site, blocker);
+                        site.stations.removeIf(sr -> sr == null || sr.occupies(blocker));
+                        if (site.craftingTablePos != null && site.craftingTablePos.toPos().equals(blocker)) {
+                            site.craftingTablePos = null;
+                        }
+                        if (site.furnacePos != null && site.furnacePos.toPos().equals(blocker)) {
+                            site.furnacePos = null;
+                        }
+                        DATA.furnaceBeliefs.remove(HomesteadLayout.posKey(blocker));
+                        saveAsync();
+                        AgentTelemetryProbe.record("HOMESTEAD", "CORRIDOR_RELOCATE_STATION", 0L,
+                            "freed=" + blocker.toShortString());
+                    }
+                    lastBuildStepMadeRealProgress = true;
+                }
+                return true;
+            }
+        }
+
         return false;
+    }
+
+    /**
+     * Finds a single owned, safely relocatable floor-level workstation ({@code crafting_table} or empty furnace)
+     * whose removal connects doorway-unreachable interior floor cells into the main doorway floor graph {@code G_walk}.
+     */
+    @Nullable
+    private static BlockPos findOwnedCorridorBlockerToRelocate(ServerLevel level, SiteSnapshot site) {
+        HomesteadLayout.RoomVolume env = site.envelope();
+        BlockPos center = site.anchorPos();
+        Direction out = site.outwardDir();
+        Set<BlockPos> floorWalk = HomesteadTopology.computeFloorWalkableGraph(level, env, center, out, null, null);
+        if (floorWalk.isEmpty()) return null;
+
+        // Check whether any standable interior floor cell is currently disconnected from the front doorway!
+        boolean hasDisconnectedFloor = false;
+        for (int u = env.uMin + 1; u <= env.uMax - 1 && !hasDisconnectedFloor; u++) {
+            for (int v = env.vMin + 1; v <= env.vMax - 1; v++) {
+                BlockPos fp = localToWorld(center, out, u, env.dyMin, v);
+                if (!floorWalk.contains(fp) && HomesteadTopology.isVirtuallyStandable(level, fp, null, null)) {
+                    hasDisconnectedFloor = true;
+                    break;
+                }
+            }
+        }
+        if (!hasDisconnectedFloor) return null;
+
+        int floorY = center.getY() + env.dyMin;
+        BlockPos best = null;
+        int bestPriority = Integer.MAX_VALUE;
+        int bestGain = 0;
+
+        for (HomesteadLayout.StationRecord sr : site.stations) {
+            if (sr == null || sr.pos == null) continue;
+            BlockPos p = sr.pos.toPos();
+            if (p.getY() != floorY) continue;
+            if (!level.hasChunkAt(p)) continue;
+            BlockState st = level.getBlockState(p);
+            int prio;
+            if (st.getBlock() instanceof CraftingTableBlock) {
+                prio = 1;
+            } else if (st.getBlock() instanceof net.minecraft.world.level.block.AbstractFurnaceBlock) {
+                if (level.getBlockEntity(p) instanceof Container c) {
+                    boolean empty = true;
+                    for (int s = 0; s < c.getContainerSize(); s++) {
+                        if (!c.getItem(s).isEmpty()) { empty = false; break; }
+                    }
+                    if (!empty) continue;
+                }
+                prio = 2;
+            } else {
+                continue; // Never break chests/barrels/beds for corridor carving
+            }
+            Set<BlockPos> afterWalk = HomesteadTopology.computeFloorWalkableGraph(
+                level, env, center, out, null, Set.of(p)
+            );
+            int gain = afterWalk.size() - floorWalk.size();
+            // Must connect >= 2 new tiles (the freed cell itself + at least 1 previously isolated wing tile!)
+            if (gain >= 2 && (prio < bestPriority || (prio == bestPriority && gain > bestGain))) {
+                bestPriority = prio;
+                bestGain = gain;
+                best = p.immutable();
+            }
+        }
+        return best;
+    }
+
+    private static boolean hasLiveStation(ServerLevel level, SiteSnapshot site, HomesteadLayout.StationCapability cap) {
+        site.ensureDefaultsAndMigrate();
+        for (HomesteadLayout.StationRecord sr : site.stations) {
+            if (sr == null || sr.pos == null || sr.capabilityEnum() != cap) continue;
+            Block b = level.getBlockState(sr.pos.toPos()).getBlock();
+            if (HomesteadLayout.classifyBlock(b) == cap) return true;
+        }
+        return false;
+    }
+
+    private static int findCarriedUnplacedUtilitySlot(Inventory inv, SiteSnapshot site) {
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
+            HomesteadLayout.StationCapability cap = HomesteadLayout.classifyBlock(bi.getBlock());
+            if (cap != HomesteadLayout.StationCapability.UTILITY && cap != HomesteadLayout.StationCapability.SMELTING) continue;
+            String blockId = BuiltInRegistries.BLOCK.getKey(bi.getBlock()).getPath();
+            boolean alreadyHave = false;
+            for (HomesteadLayout.StationRecord sr : site.stations) {
+                if (sr != null && blockId.equals(sr.blockId)) { alreadyHave = true; break; }
+            }
+            if (!alreadyHave) return i;
+        }
+        return -1;
+    }
+
+    @Nullable
+    private static BlockPos findElevatedWallLightSlot(ServerLevel level, SiteSnapshot site, HomesteadLayout.RoomVolume r) {
+        BlockPos center = site.anchorPos();
+        Direction out = site.outwardDir();
+        int[] prefDys = {r.dyMin + 1, r.dyMin + 2};
+        for (int dy : prefDys) {
+            if (dy >= r.dyMax) continue;
+            for (int u = r.uMin + 1; u <= r.uMax - 1; u++) {
+                for (int v = r.vMin + 1; v <= r.vMax - 1; v++) {
+                    if (!HomesteadLayout.isWallHuggingInterior(r, u, v)) continue;
+                    Direction wallDir = HomesteadLayout.findWallTorchSupportDir(site.rooms, out, u, dy, v);
+                    if (wallDir == null) continue;
+                    BlockPos p = localToWorld(center, out, u, dy, v);
+                    if (!isClearOrReplaceable(level, p)) continue;
+                    if (!level.getBlockState(p.relative(wallDir)).isFaceSturdy(level, p.relative(wallDir), wallDir.getOpposite())) {
+                        continue;
+                    }
+                    return p.immutable();
+                }
+            }
+        }
+        return null;
     }
 
     // =========================================================================
@@ -1722,21 +3010,36 @@ public final class HomesteadManager {
             }
 
             case BUILD_NEW_BASE -> {
-                // Ensure we have wood/chest to establish new receiving pad; craft a chest if we have 8 planks/2 logs
+                // Long-Distance Relocation Invariant:
+                // Build the NEW shelter FIRST (complete floor/walls/roof + at least 1 receiving storage container)
+                // BEFORE migrating a single item from the old site!
                 Inventory inv = bot.getInventory();
-                if (DATA.activeSite.chestPos == null
-                    && findItemInInventory(inv, s -> s.is(Items.CHEST) || s.is(Items.BARREL)) < 0) {
-                    if (!TechTreePlanner.tryQuickCraftChestOrPlanks(level, bot)) {
-                        // If we have an old base with a chest, move straight to SHUTTLE_TRANSFER to bring materials/chest!
-                        if (DATA.oldSiteToMigrate != null) {
-                            DATA.relocatePhase = RelocatePhase.SHUTTLE_TRANSFER;
-                            saveAsync();
-                            return true;
-                        }
+                int missingShell = countMissingEnclosureBlocks(level);
+                boolean hasNewStorage = !getOwnedStoragePositions().isEmpty();
+                boolean carryingStorage = findItemInInventory(inv, s -> s.is(Items.BARREL) || s.is(Items.CHEST)) >= 0;
+
+                if (!hasNewStorage && !carryingStorage) {
+                    TechTreePlanner.tryQuickCraftChestOrPlanks(level, bot);
+                    carryingStorage = findItemInInventory(inv, s -> s.is(Items.BARREL) || s.is(Items.CHEST)) >= 0;
+                    if (!carryingStorage) {
+                        bot.getController().getAutonomyEngine().tickSustainableWoodHarvestExternal(
+                            level, bot, moveExec, fallMit, bot.getController().getGaze(), arbiter
+                        );
+                        return true;
                     }
                 }
-                boolean building = tickBuildSiteStep(bot, DATA.activeSite, moveExec, fallMit, arbiter, true);
-                if (!building) {
+                if (missingShell > 0 && countShellBlocks(inv) < Math.min(12, missingShell)) {
+                    TechTreePlanner.tryQuickCraftChestOrPlanks(level, bot);
+                    if (countShellBlocks(inv) < Math.min(12, missingShell)) {
+                        bot.getController().getAutonomyEngine().tickSustainableWoodHarvestExternal(
+                            level, bot, moveExec, fallMit, bot.getController().getGaze(), arbiter
+                        );
+                        return true;
+                    }
+                }
+
+                boolean building = tickBuildSiteStep(bot, DATA.activeSite, moveExec, fallMit, arbiter, false);
+                if (!building && countMissingEnclosureBlocks(level) == 0 && !getOwnedStoragePositions().isEmpty()) {
                     DATA.relocatePhase = DATA.oldSiteToMigrate != null
                         ? RelocatePhase.SHUTTLE_TRANSFER
                         : RelocatePhase.NONE;
@@ -1766,131 +3069,432 @@ public final class HomesteadManager {
         }
     }
 
+    /**
+     * Unified Crash / Preemption-Resilient Atomic Container Migration Primitive:
+     * Shared identically by in-place storage reorganization AND long-distance base relocation.
+     *
+     * <p>Enforces all 4 idempotent self-healing invariants on EVERY tick:
+     * 1. Declarative persisted intent only (srcPos -> dstPos, requiredBlock) — zero volatile batch counters;
+     * 2. Loaded-chunk & proximity gate (<=16m & hasChunkAt) before inspecting or judging either container;
+     * 3. Full-backpack first-unload into dstPos (with automatic overflow routing to another free owned container);
+     * 4. Reclaim srcPos ONLY after live WorkstationSession confirms 0 remaining items (or gracefully closes if destroyed).</p>
+     */
+    public synchronized boolean tickContainerMigration(
+        AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
+    ) {
+        if (!hasPendingContainerMigration()) return false;
+        ServerLevel level = bot.serverLevel();
+        SiteSnapshot newSite = DATA.activeSite;
+        if (newSite == null || !newSite.established) {
+            DATA.activeContainerMigration = null;
+            saveAsync();
+            return false;
+        }
+        ContainerMigrationTask task = DATA.activeContainerMigration;
+        BlockPos srcPos = task.srcPos.toPos();
+        BlockPos dstPos = task.dstPos.toPos();
+        Inventory inv = bot.getInventory();
+        int freeSlots = countEmptyMainSlots(inv);
+
+        // Step A: Decide whether we MUST visit dstPos first (either to prepare/place target container OR to unload full backpack!)
+        boolean dstLoadedAndNear = level.hasChunkAt(dstPos) && bot.blockPosition().distSqr(dstPos) <= 16.0 * 16.0;
+        boolean dstConfirmedReady = dstLoadedAndNear && resolveAccessibleOwnedContainer(level, dstPos) != null;
+
+        // If backpack is nearly full (<=2 empty slots) OR target container isn't confirmed ready yet -> go to dstPos first!
+        if (!dstConfirmedReady || freeSlots <= 2) {
+            if (!dstLoadedAndNear) {
+                BlockPos nav = findAccessibleStandPosFor(level, dstPos, bot.blockPosition());
+                moveExec.tickNavigate(bot, nav != null ? nav : dstPos, 2.0, false, true, true, 0.92, true, fallMit, arbiter);
+                if (bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) lastBuildStepMadeRealProgress = true;
+                return true;
+            }
+
+            // Now within 16m & chunk loaded at dstPos: verify or prepare target storage block!
+            Container dstCont = resolveAccessibleOwnedContainer(level, dstPos);
+            if (dstCont == null) {
+                BlockState dstState = level.getBlockState(dstPos);
+                // If dstPos is blocked by a protected external block or locked above -> re-solve a fresh legal slot!
+                Block preferredBlock = "chest".equals(task.blockId) ? Blocks.CHEST : Blocks.BARREL;
+                BlockState aboveSt = level.getBlockState(dstPos.above());
+                boolean lockedAbove = (dstState.getBlock() instanceof ChestBlock && ChestBlock.isChestBlockedAt(level, dstPos))
+                    || !HomesteadLayout.canPlaceBlockAtColumn(level, dstPos, preferredBlock.defaultBlockState(), level.getBlockState(dstPos.below()), aboveSt);
+                boolean blockedExternal = !dstState.isAir() && !dstState.canBeReplaced()
+                    && !isOwnedBlockPos(dstPos)
+                    && SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, dstPos, dstState);
+
+                if (lockedAbove || blockedExternal) {
+                    BlockPos replacement = solveAccessibleStationSlot(level, newSite, preferredBlock, null, 1, 1);
+                    if (replacement == null) {
+                        Block alt = (preferredBlock == Blocks.CHEST) ? Blocks.BARREL : Blocks.CHEST;
+                        replacement = solveAccessibleStationSlot(level, newSite, alt, null, 1, 1);
+                    }
+                    if (replacement != null) {
+                        task.dstPos = new PosDto(replacement);
+                        saveAsync();
+                        return true;
+                    }
+                    if (tryPlanInPlaceExpansion(bot)) {
+                        return true;
+                    }
+                    // Cannot place target safely right now; abort cleanly without touching srcPos!
+                    DATA.activeContainerMigration = null;
+                    saveAsync();
+                    return false;
+                }
+
+                // Clear replaceable/non-protected obstacle at dstPos first
+                if (!dstState.isAir() && !dstState.canBeReplaced()) {
+                    moveExec.tickProgressiveMineBlock(bot, level, bot.getController().getGaze(), dstPos, arbiter, "migration_clear_dst", true, true);
+                    lastBuildStepMadeRealProgress = true;
+                    return true;
+                }
+
+                // Place equivalent storage block at dstPos (prefer matching blockId, fallback to other storage block)
+                int placeSlot = "chest".equals(task.blockId)
+                    ? findItemInInventory(inv, s -> s.is(Items.CHEST))
+                    : findItemInInventory(inv, s -> s.is(Items.BARREL));
+                if (placeSlot < 0) {
+                    placeSlot = findItemInInventory(inv, s -> s.is(Items.BARREL) || s.is(Items.CHEST));
+                }
+                if (placeSlot < 0) {
+                    if (!TechTreePlanner.tryQuickCraftChestOrPlanks(level, bot)) {
+                        bot.getController().getAutonomyEngine().tickSustainableWoodHarvestExternal(
+                            level, bot, moveExec, fallMit, bot.getController().getGaze(), arbiter
+                        );
+                    }
+                    return true;
+                }
+                placeContainerAt(bot, newSite, dstPos, placeSlot, newSite.outwardDir().getCounterClockWise(), moveExec, fallMit, arbiter);
+                return true;
+            }
+
+            // Target container exists & is openable! If backpack has cargo/low free slots, unload into dstPos (or overflow sibling)!
+            if (freeSlots <= 2 || hasValuableSurplusWorthStoring(bot)) {
+                BlockPos sinkPos = dstPos;
+                HomesteadLayout.ContainerBelief dstBelief = DATA.containerBeliefs.get(HomesteadLayout.posKey(dstPos));
+                if (dstBelief != null && dstBelief.freeSlots() <= 0) {
+                    BlockPos overflow = selectBestDepositStoragePos(Set.of(dstPos));
+                    if (overflow != null) {
+                        sinkPos = overflow;
+                    } else if (tryPlanInPlaceExpansion(bot)) {
+                        return true;
+                    }
+                }
+                final BlockPos activeSink = sinkPos;
+                WorkstationSession ws = bot.getController().getWorkstationSession();
+                double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
+                WorkstationSession.Status wsSt = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(activeSink)) <= reachSq
+                    ? ws.tickMenuInteraction(
+                        level, bot, activeSink, bot.getController().getGaze(), arbiter, "migration_unload_dst",
+                        WorkstationSession.computeDwellTicks(3),
+                        () -> {
+                            Container c = openAndAuditOwnedStorage(bot, activeSink);
+                            if (c == null) return false;
+                            depositSurplusIntoOpenedStorage(bot, activeSink, c);
+                            return true;
+                        }
+                    )
+                    : WorkstationSession.Status.NEED_APPROACH;
+                if (wsSt == WorkstationSession.Status.NEED_APPROACH) {
+                    BlockPos nav = findAccessibleStandPosFor(level, activeSink, bot.blockPosition());
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(activeSink, nav),
+                        false, true, true, 0.90, true, fallMit, arbiter);
+                    return true;
+                }
+                if (wsSt == WorkstationSession.Status.IN_PROGRESS || wsSt == WorkstationSession.Status.COMPLETED) {
+                    lastBuildStepMadeRealProgress = true;
+                    // If still full after attempting unload into activeSink, redirect dstPos or expand!
+                    if (wsSt == WorkstationSession.Status.COMPLETED && countEmptyMainSlots(inv) <= 2) {
+                        BlockPos altSink = selectBestDepositStoragePos(Set.of(activeSink));
+                        if (altSink != null) {
+                            task.dstPos = new PosDto(altSink);
+                            saveAsync();
+                        } else {
+                            tryPlanInPlaceExpansion(bot);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // Step B: Approach srcPos under strict Loaded-Chunk & Proximity Gate (<=16m & hasChunkAt)
+        boolean srcLoadedAndNear = level.hasChunkAt(srcPos) && bot.blockPosition().distSqr(srcPos) <= 16.0 * 16.0;
+        if (!srcLoadedAndNear) {
+            BlockPos nav = findAccessibleStandPosFor(level, srcPos, bot.blockPosition());
+            moveExec.tickNavigate(bot, nav != null ? nav : srcPos, 2.0, false, true, true, 0.92, true, fallMit, arbiter);
+            if (bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) lastBuildStepMadeRealProgress = true;
+            return true;
+        }
+
+        // Step C: Inspect srcPos live once within visual proximity
+        BlockState srcState = level.getBlockState(srcPos);
+        if (!(srcState.getBlock() instanceof ChestBlock || srcState.getBlock() instanceof BarrelBlock)) {
+            // External destruction while away (creeper/player): salvage any surviving drops and close cleanly!
+            pickupNearbyDropsImmediate(level, bot, srcPos);
+            SiteSnapshot ownerSite = task.fromOldSite ? DATA.oldSiteToMigrate : DATA.activeSite;
+            if (ownerSite != null) {
+                ownerSite.removeStationAt(srcPos);
+                removePlacedRecord(ownerSite, srcPos);
+            }
+            DATA.containerBeliefs.remove(HomesteadLayout.posKey(srcPos));
+            rebuildAggregateBelievedStock();
+            DATA.activeContainerMigration = null;
+            saveAsync();
+            AgentTelemetryProbe.record("HOMESTEAD", "CONTAINER_MIGRATION_SRC_GONE", 0L, "src=" + srcPos.toShortString());
+            return true;
+        }
+
+        Container srcCont = resolveAccessibleOwnedContainer(level, srcPos);
+        boolean hasItemsInSrc = false;
+        if (srcCont != null) {
+            for (int s = 0; s < srcCont.getContainerSize(); s++) {
+                if (!srcCont.getItem(s).isEmpty()) {
+                    hasItemsInSrc = true;
+                    break;
+                }
+            }
+        }
+
+        // Phase 2: Pull batch from srcPos via real vanilla WorkstationSession
+        if (hasItemsInSrc) {
+            WorkstationSession ws = bot.getController().getWorkstationSession();
+            double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
+            WorkstationSession.Status wsSt = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(srcPos)) <= reachSq
+                ? ws.tickMenuInteraction(
+                    level, bot, srcPos, bot.getController().getGaze(), arbiter, "migration_pull_src",
+                    WorkstationSession.computeDwellTicks(3),
+                    () -> {
+                        Container c = resolveAccessibleOwnedContainer(level, srcPos);
+                        if (c == null) return false;
+                        for (int s = 0; s < c.getContainerSize(); s++) {
+                            ItemStack st = c.getItem(s);
+                            if (st.isEmpty()) continue;
+                            if (countEmptyMainSlots(inv) <= 1) break;
+                            ItemStack copy = st.copy();
+                            if (inv.add(copy)) {
+                                c.setItem(s, ItemStack.EMPTY);
+                            } else {
+                                c.setItem(s, copy);
+                                break;
+                            }
+                        }
+                        c.setChanged();
+                        updateContainerBeliefAndAggregate(srcPos, c, snapshotContainerCounts(c));
+                        return true;
+                    }
+                )
+                : WorkstationSession.Status.NEED_APPROACH;
+            if (wsSt == WorkstationSession.Status.NEED_APPROACH) {
+                BlockPos nav = findAccessibleStandPosFor(level, srcPos, bot.blockPosition());
+                moveExec.tickNavigate(bot, nav != null ? nav : srcPos, nav != null ? 0.45 : 1.5,
+                    false, true, true, 0.92, true, fallMit, arbiter);
+                return true;
+            }
+            if (wsSt == WorkstationSession.Status.IN_PROGRESS || wsSt == WorkstationSession.Status.COMPLETED) {
+                lastBuildStepMadeRealProgress = true;
+            }
+            return true;
+        }
+
+        // Phase 3: srcPos is verified 100% empty -> progressively mine & reclaim the source storage block!
+        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(srcPos)) > 3.8) {
+            BlockPos nav = findAccessibleStandPosFor(level, srcPos, bot.blockPosition());
+            moveExec.tickNavigate(bot, nav != null ? nav : srcPos, nav != null ? 0.45 : 1.5,
+                false, true, true, 0.90, true, fallMit, arbiter);
+            return true;
+        }
+        moveExec.tickProgressiveMineBlock(
+            bot, level, bot.getController().getGaze(), srcPos, arbiter, "migration_reclaim_src", false, true
+        );
+        lastBuildStepMadeRealProgress = true;
+        if (level.getBlockState(srcPos).isAir()) {
+            pickupNearbyDropsImmediate(level, bot, srcPos);
+            SiteSnapshot ownerSite = task.fromOldSite ? DATA.oldSiteToMigrate : DATA.activeSite;
+            if (ownerSite != null) {
+                ownerSite.removeStationAt(srcPos);
+                removePlacedRecord(ownerSite, srcPos);
+            }
+            DATA.containerBeliefs.remove(HomesteadLayout.posKey(srcPos));
+            rebuildAggregateBelievedStock();
+            DATA.activeContainerMigration = null;
+            saveAsync();
+            AgentTelemetryProbe.record("HOMESTEAD", "CONTAINER_MIGRATION_DONE", 0L,
+                "src=" + srcPos.toShortString() + " dst=" + dstPos.toShortString());
+        }
+        return true;
+    }
+
     private boolean tickShuttleTransfer(
         AgentPlayer bot, ServerLevel level, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
+        // 1. If a persisted storage container migration is active, drive it cleanly to completion first!
+        if (hasPendingContainerMigration()) {
+            return tickContainerMigration(bot, moveExec, fallMit, arbiter);
+        }
+
         SiteSnapshot oldSite = DATA.oldSiteToMigrate;
         SiteSnapshot newSite = DATA.activeSite;
         Inventory inv = bot.getInventory();
         int freeSlots = countEmptyMainSlots(inv);
 
+        // 1b. Guard against old site being sealed behind unbreakable/prohibitive barriers during relocation!
+        long nowMs = System.currentTimeMillis();
+        if (oldSite != null && oldSite.anchorPos() != null && level.hasChunkAt(oldSite.anchorPos())
+            && bot.blockPosition().distSqr(oldSite.anchorPos()) <= 16.0 * 16.0
+            && nowMs - lastOldSiteAuditMs >= 3_000L) {
+            lastOldSiteAuditMs = nowMs;
+            HomesteadTopology.BreakCostEvaluator eval = HomesteadTopology.liveEvaluator(level, bot, this, true);
+            HomesteadTopology.BreachPlan oldPlan = HomesteadTopology.solveEntryIntoHomestead(
+                level, bot.blockPosition(), oldSite.envelope(), oldSite.anchorPos(), oldSite.outwardDir(),
+                eval, LogicalRoleCatalog.findBestTerrainBlockSlot(inv) >= 0
+            );
+            if (oldPlan.outcome() == HomesteadTopology.BreachOutcome.SEALED_UNBREAKABLE
+                || oldPlan.outcome() == HomesteadTopology.BreachOutcome.TOOL_INSUFFICIENT) {
+                BridgeServer.emitActionEvent(bot, "homestead_compromised",
+                    "Old homestead at " + oldSite.anchorPos().toShortString()
+                        + " is sealed (" + oldPlan.outcome().name().toLowerCase()
+                        + ", barrier=" + oldPlan.dominantBarrierBlockId() + "); completing relocation to new base.");
+                DATA.activeContainerMigration = null;
+                finishRelocation(bot);
+                return false;
+            }
+        }
+
+        // 2. Check if any old STORAGE station remains -> launch unified atomic ContainerMigrationTask!
+        HomesteadLayout.StationRecord nextOldStorage = pickNextOldStorageRecord(level, oldSite);
+        if (nextOldStorage != null && nextOldStorage.pos != null) {
+            BlockPos srcPos = nextOldStorage.pos.toPos();
+            BlockPos dstPos = selectBestDepositStoragePos(Set.of());
+            if (dstPos == null) {
+                Block prefBlock = "chest".equals(nextOldStorage.blockId) ? Blocks.CHEST : Blocks.BARREL;
+                dstPos = solveAccessibleStationSlot(level, newSite, prefBlock, null, 1, 1);
+            }
+            if (dstPos != null) {
+                startContainerMigration(srcPos, dstPos, nextOldStorage.blockId, true);
+                return tickContainerMigration(bot, moveExec, fallMit, arbiter);
+            }
+        }
+
         boolean carryingTransferredStations = findItemInInventory(inv,
             s -> s.is(Items.CHEST) || s.is(Items.BARREL) || s.is(Items.FURNACE)
                 || s.is(Items.CRAFTING_TABLE) || s.getItem() instanceof BedItem) >= 0;
 
-        // If backpack is nearly full (<= 2 free slots) OR old functional stations/loot are all picked up -> deliver to newSite!
-        boolean oldHasRemainingStationsOrChest = hasRemainingOldStations(level, oldSite);
-        if (freeSlots <= 2 || (!oldHasRemainingStationsOrChest && (carryingTransferredStations || freeSlots < 26))) {
+        // 3. Deliver hauled non-storage stations / cargo to newSite when backpack is full or old stations done!
+        boolean oldHasRemainingStations = hasRemainingOldStations(level, oldSite);
+        if (freeSlots <= 2 || (!oldHasRemainingStations && (carryingTransferredStations || freeSlots < 26))) {
             BlockPos newCenter = newSite.anchorPos();
             if (bot.position().distanceTo(Vec3.atBottomCenterOf(newCenter)) > 3.6) {
                 moveExec.tickNavigate(bot, newCenter, 2.2, false, false, false, 0.92, true, fallMit, arbiter);
                 return true;
             }
-            // Install any carried functional stations (chest, bed, furnace, table) at newSite first!
-            if (tickBuildSiteStep(bot, newSite, moveExec, fallMit, arbiter, true)) {
+            if (tickBuildSiteStep(bot, newSite, moveExec, fallMit, arbiter, false)) {
                 return true;
             }
-            // Deposit hauled cargo into new chest
-            if (newSite.chestPos != null) {
-                Container newChest = resolveAccessibleOwnedContainer(level, newSite.chestPos.toPos());
-                if (newChest != null) {
-                    depositSurplusIntoOpenedChest(bot, newChest);
+            BlockPos sink = selectBestDepositStoragePos(Set.of());
+            if (sink != null) {
+                WorkstationSession ws = bot.getController().getWorkstationSession();
+                double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
+                WorkstationSession.Status wsSt = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(sink)) <= reachSq
+                    ? ws.tickMenuInteraction(
+                        level, bot, sink, bot.getController().getGaze(), arbiter, "relocate_deposit_new",
+                        WorkstationSession.computeDwellTicks(2),
+                        () -> {
+                            Container newCont = openAndAuditOwnedStorage(bot, sink);
+                            if (newCont == null) return false;
+                            depositSurplusIntoOpenedStorage(bot, sink, newCont);
+                            return true;
+                        }
+                    )
+                    : WorkstationSession.Status.NEED_APPROACH;
+                if (wsSt == WorkstationSession.Status.NEED_APPROACH) {
+                    BlockPos nav = findAccessibleStandPosFor(level, sink, bot.blockPosition());
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(sink, nav),
+                        false, true, true, 0.90, true, fallMit, arbiter);
+                    return true;
                 }
+                if (wsSt == WorkstationSession.Status.IN_PROGRESS) return true;
             }
-            if (!oldHasRemainingStationsOrChest) {
+            if (!oldHasRemainingStations) {
                 DATA.relocatePhase = RelocatePhase.DISMANTLE_OLD_SHELL;
                 saveAsync();
             }
             return true;
         }
 
-        if (!oldHasRemainingStationsOrChest) {
+        if (!oldHasRemainingStations) {
             DATA.relocatePhase = RelocatePhase.DISMANTLE_OLD_SHELL;
             saveAsync();
             return true;
         }
 
-        // Walk to old site to collect furnace contents, chest contents, and functional blocks
+        // 4. Reclaim remaining non-storage old stations (furnace -> drain slots first, crafting table, bed, campfire)
         BlockPos oldTarget = pickNextOldStationPos(level, oldSite);
         if (oldTarget == null) {
             DATA.relocatePhase = RelocatePhase.DISMANTLE_OLD_SHELL;
             saveAsync();
             return true;
         }
-
-        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(oldTarget)) > 3.5) {
+        if (!level.hasChunkAt(oldTarget) || bot.getEyePosition().distanceTo(Vec3.atCenterOf(oldTarget)) > 3.5) {
             moveExec.tickNavigate(bot, oldTarget, 2.0, false, false, false, 0.92, true, fallMit, arbiter);
             return true;
         }
 
-        // 1. Empty furnace slots before breaking it!
-        if (oldSite.furnacePos != null && oldTarget.equals(oldSite.furnacePos.toPos())) {
-            BlockEntity be = level.getBlockEntity(oldTarget);
-            if (be instanceof AbstractFurnaceBlockEntity fbe) {
-                for (int s = 0; s < 3; s++) {
-                    ItemStack st = fbe.getItem(s);
-                    if (!st.isEmpty()) {
-                        if (inv.add(st.copy())) fbe.setItem(s, ItemStack.EMPTY);
+        BlockEntity be = level.getBlockEntity(oldTarget);
+        if (be instanceof AbstractFurnaceBlockEntity fbe) {
+            boolean hasItems = !fbe.getItem(0).isEmpty() || !fbe.getItem(1).isEmpty() || !fbe.getItem(2).isEmpty();
+            if (hasItems) {
+                WorkstationSession ws = bot.getController().getWorkstationSession();
+                WorkstationSession.Status wsStatus = ws.tickMenuInteraction(
+                    level, bot, oldTarget, bot.getController().getGaze(), arbiter, "relocate_empty_furnace",
+                    WorkstationSession.computeDwellTicks(2),
+                    () -> {
+                        BlockEntity curBe = level.getBlockEntity(oldTarget);
+                        if (!(curBe instanceof AbstractFurnaceBlockEntity curFbe)) return false;
+                        for (int s = 0; s < 3; s++) {
+                            ItemStack st = curFbe.getItem(s);
+                            if (!st.isEmpty() && inv.add(st.copy())) {
+                                curFbe.setItem(s, ItemStack.EMPTY);
+                            }
+                        }
+                        curFbe.setChanged();
+                        return true;
                     }
+                );
+                if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
+                    moveExec.tickNavigate(bot, oldTarget, 1.8, false, true, true, 0.92, true, fallMit, arbiter);
+                    return true;
                 }
-                fbe.setChanged();
+                if (wsStatus == WorkstationSession.Status.IN_PROGRESS || wsStatus == WorkstationSession.Status.COMPLETED) {
+                    return true;
+                }
             }
-            level.destroyBlock(oldTarget, true, bot);
-            pickupNearbyDropsImmediate(level, bot, oldTarget);
-            oldSite.furnacePos = null;
-            removePlacedRecord(oldSite, oldTarget);
-            saveAsync();
-            return true;
         }
 
-        // 2. Withdraw stacks from old chest first; only break old chest once empty!
-        if (oldSite.chestPos != null && oldTarget.equals(oldSite.chestPos.toPos())) {
-            Container oldChest = resolveAccessibleOwnedContainer(level, oldTarget);
-            if (oldChest != null) {
-                boolean anyLeft = false;
-                for (int s = 0; s < oldChest.getContainerSize(); s++) {
-                    ItemStack st = oldChest.getItem(s);
-                    if (st.isEmpty()) continue;
-                    if (countEmptyMainSlots(inv) <= 1) {
-                        anyLeft = true;
-                        break;
-                    }
-                    ItemStack copy = st.copy();
-                    if (inv.add(copy)) {
-                        oldChest.setItem(s, ItemStack.EMPTY);
-                    } else {
-                        oldChest.setItem(s, copy);
-                        anyLeft = true;
-                        break;
-                    }
-                }
-                oldChest.setChanged();
-                if (anyLeft) return true; // Backpack full -> next tick delivers this load to new base!
-            }
-            level.destroyBlock(oldTarget, true, bot);
+        moveExec.tickProgressiveMineBlock(
+            bot, level, bot.getController().getGaze(), oldTarget, arbiter, "homestead_reclaim_station", false, true
+        );
+        if (level.getBlockState(oldTarget).isAir()) {
             pickupNearbyDropsImmediate(level, bot, oldTarget);
-            oldSite.chestPos = null;
+            oldSite.removeStationAt(oldTarget);
             removePlacedRecord(oldSite, oldTarget);
             saveAsync();
-            return true;
         }
-
-        // 3. Reclaim bed, crafting table, or campfire
-        level.destroyBlock(oldTarget, true, bot);
-        pickupNearbyDropsImmediate(level, bot, oldTarget);
-        if (oldSite.bedHeadPos != null && (oldTarget.equals(oldSite.bedHeadPos.toPos()) || (oldSite.bedFootPos != null && oldTarget.equals(oldSite.bedFootPos.toPos())))) {
-            oldSite.bedHeadPos = null;
-            oldSite.bedFootPos = null;
-        }
-        if (oldSite.craftingTablePos != null && oldTarget.equals(oldSite.craftingTablePos.toPos())) {
-            oldSite.craftingTablePos = null;
-        }
-        if (oldSite.campfirePos != null && oldTarget.equals(oldSite.campfirePos.toPos())) {
-            oldSite.campfirePos = null;
-        }
-        removePlacedRecord(oldSite, oldTarget);
-        saveAsync();
         return true;
+    }
+
+    @Nullable
+    private static HomesteadLayout.StationRecord pickNextOldStorageRecord(ServerLevel level, SiteSnapshot old) {
+        old.ensureDefaultsAndMigrate();
+        for (HomesteadLayout.StationRecord sr : old.stations) {
+            if (sr != null && sr.pos != null && sr.capabilityEnum() == HomesteadLayout.StationCapability.STORAGE) {
+                BlockPos p = sr.pos.toPos();
+                if (!level.hasChunkAt(p) || !level.getBlockState(p).isAir()) {
+                    return sr;
+                }
+            }
+        }
+        return null;
     }
 
     private boolean tickDismantleOldShell(
@@ -1926,12 +3530,15 @@ public final class HomesteadManager {
             }
         }
 
-        level.destroyBlock(p, true, bot);
-        bot.swing(InteractionHand.MAIN_HAND, true);
-        pickupNearbyDropsImmediate(level, bot, p);
-        oldSite.placedBlocks.remove(0);
-        actionCooldownTicks = 4;
-        saveAsync();
+        moveExec.tickProgressiveMineBlock(
+            bot, level, bot.getController().getGaze(), p, arbiter, "homestead_dismantle", false, true
+        );
+        if (level.getBlockState(p).isAir()) {
+            pickupNearbyDropsImmediate(level, bot, p);
+            oldSite.placedBlocks.remove(0);
+            actionCooldownTicks = 2;
+            saveAsync();
+        }
         return true;
     }
 
@@ -1959,11 +3566,12 @@ public final class HomesteadManager {
 
     @Nullable
     private static BlockPos pickNextOldStationPos(ServerLevel level, SiteSnapshot old) {
-        if (old.furnacePos != null && !level.getBlockState(old.furnacePos.toPos()).isAir()) return old.furnacePos.toPos();
-        if (old.chestPos != null && !level.getBlockState(old.chestPos.toPos()).isAir()) return old.chestPos.toPos();
-        if (old.bedHeadPos != null && !level.getBlockState(old.bedHeadPos.toPos()).isAir()) return old.bedHeadPos.toPos();
-        if (old.craftingTablePos != null && !level.getBlockState(old.craftingTablePos.toPos()).isAir()) return old.craftingTablePos.toPos();
-        if (old.campfirePos != null && !level.getBlockState(old.campfirePos.toPos()).isAir()) return old.campfirePos.toPos();
+        old.ensureDefaultsAndMigrate();
+        for (HomesteadLayout.StationRecord sr : old.stations) {
+            if (sr != null && sr.pos != null && !level.getBlockState(sr.pos.toPos()).isAir()) {
+                return sr.pos.toPos();
+            }
+        }
         return null;
     }
 
@@ -2043,40 +3651,8 @@ public final class HomesteadManager {
             if (!(stack.getItem() instanceof BlockItem bi)) return;
             Block block = bi.getBlock();
 
-            // Prefer vanilla useItemOn against an adjacent solid support face (sneak-click if anchor is interactive!)
-            boolean placed = false;
-            boolean prevShift = bot.isShiftKeyDown();
-            try {
-                for (Direction d : Direction.values()) {
-                    BlockPos anchor = pos.relative(d);
-                    BlockState anchorState = level.getBlockState(anchor);
-                    if (!anchorState.getCollisionShape(level, anchor).isEmpty()) {
-                        boolean interactiveAnchor = anchorState.hasBlockEntity()
-                            || anchorState.getBlock() instanceof CraftingTableBlock
-                            || anchorState.getBlock() instanceof DoorBlock
-                            || anchorState.getBlock() instanceof BedBlock;
-                        bot.setShiftKeyDown(interactiveAnchor);
-                        Vec3 hitVec = Vec3.atCenterOf(anchor).add(Vec3.atLowerCornerOf(d.getOpposite().getUnitVec3i()).scale(0.5));
-                        BlockHitResult hit = new BlockHitResult(hitVec, d.getOpposite(), anchor, false);
-                        var res = bot.gameMode.useItemOn(bot, level, stack, InteractionHand.MAIN_HAND, hit);
-                        if (res.consumesAction() && !level.getBlockState(pos).isAir()) {
-                            placed = true;
-                            break;
-                        }
-                    }
-                }
-            } finally {
-                bot.setShiftKeyDown(prevShift);
-            }
-            if (!placed && level.getBlockState(pos).canBeReplaced()) {
-                BlockState state = block instanceof TorchBlock && !(block instanceof WallTorchBlock)
-                    ? Blocks.TORCH.defaultBlockState()
-                    : block.defaultBlockState();
-                if (block instanceof CampfireBlock) state = state.setValue(CampfireBlock.LIT, true);
-                level.setBlock(pos, state, 3);
-                stack.shrink(1);
-                placed = true;
-            }
+            // Strictly vanilla useItemOn against an adjacent solid support face (zero level.setBlock cheats!)
+            boolean placed = tryVanillaPlaceViaUseItemOn(bot, level, pos, stack, false);
             if (placed) {
                 bot.swing(InteractionHand.MAIN_HAND, true);
                 recordSitePlacement(site, pos, block, role);
@@ -2085,6 +3661,41 @@ public final class HomesteadManager {
             }
         });
         return true;
+    }
+
+    /**
+     * Pure vanilla block placement via {@code bot.gameMode.useItemOn}, checking floor support first
+     * and sneak-clicking interactive anchors so chests/tables/doors are never accidentally opened.
+     */
+    static boolean tryVanillaPlaceViaUseItemOn(
+        AgentPlayer bot, ServerLevel level, BlockPos targetPos, ItemStack stack, boolean forceSneak
+    ) {
+        if (!level.getBlockState(targetPos).canBeReplaced()) return false;
+        Direction[] order = {Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST, Direction.UP};
+        boolean prevShift = bot.isShiftKeyDown();
+        try {
+            for (Direction d : order) {
+                BlockPos anchor = targetPos.relative(d);
+                BlockState anchorState = level.getBlockState(anchor);
+                if (anchorState.getCollisionShape(level, anchor).isEmpty()) continue;
+                boolean interactiveAnchor = forceSneak
+                    || anchorState.hasBlockEntity()
+                    || anchorState.getBlock() instanceof CraftingTableBlock
+                    || anchorState.getBlock() instanceof DoorBlock
+                    || anchorState.getBlock() instanceof BedBlock;
+                bot.setShiftKeyDown(interactiveAnchor);
+                Vec3 hitVec = Vec3.atCenterOf(anchor)
+                    .add(Vec3.atLowerCornerOf(d.getOpposite().getUnitVec3i()).scale(0.5));
+                BlockHitResult hit = new BlockHitResult(hitVec, d.getOpposite(), anchor, false);
+                var res = bot.gameMode.useItemOn(bot, level, stack, InteractionHand.MAIN_HAND, hit);
+                if (res.consumesAction() && !level.getBlockState(targetPos).isAir()) {
+                    return true;
+                }
+            }
+        } finally {
+            bot.setShiftKeyDown(prevShift);
+        }
+        return false;
     }
 
     private boolean placeContainerAt(
@@ -2107,24 +3718,19 @@ public final class HomesteadManager {
             if (!(stack.getItem() instanceof BlockItem bi)) return;
 
             Block block = bi.getBlock();
-            BlockState state = block.defaultBlockState();
-            if (block instanceof ChestBlock) {
-                state = state.setValue(ChestBlock.FACING, facing).setValue(ChestBlock.TYPE, ChestType.SINGLE);
-            } else if (block instanceof BarrelBlock) {
-                state = state.setValue(BarrelBlock.FACING, facing);
-            }
-            level.setBlock(pos, state, 3);
-            if (block instanceof ChestBlock && ChestBlock.isChestBlockedAt(level, pos)) {
-                level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
-                return;
-            }
-            stack.shrink(1);
+            // Sneak-place via vanilla useItemOn so chests place cleanly as single chests without level.setBlock
+            if (!tryVanillaPlaceViaUseItemOn(bot, level, pos, stack, true)) return;
+            BlockState placedState = level.getBlockState(pos);
+            if (!(placedState.getBlock() instanceof ChestBlock || placedState.getBlock() instanceof BarrelBlock)) return;
             bot.swing(InteractionHand.MAIN_HAND, true);
-            site.chestPos = new PosDto(pos);
+            site.registerStation(pos, null, HomesteadLayout.StationCapability.STORAGE, placedState.getBlock());
+            DATA.containerBeliefs.put(HomesteadLayout.posKey(pos), new HomesteadLayout.ContainerBelief(Map.of(), 0, 27, System.currentTimeMillis()));
+            storageOverflowDetected = false;
             recordSitePlacement(site, pos, block, "FUNCTIONAL");
             actionCooldownTicks = 6;
             lastBuildStepMadeRealProgress = true;
-            AgentTelemetryProbe.record("HOMESTEAD", "PLACE_CONTAINER", 0L, "pos=" + pos.toShortString());
+            AgentTelemetryProbe.record("HOMESTEAD", "PLACE_CONTAINER", 0L,
+                "pos=" + pos.toShortString() + " totalStorage=" + getOwnedStoragePositions().size());
         });
         return true;
     }
@@ -2148,13 +3754,12 @@ public final class HomesteadManager {
             ItemStack stack = bot.getInventory().getItem(hot);
             if (!(stack.getItem() instanceof BlockItem bi)) return;
             Block block = bi.getBlock();
-            BlockState state = block.defaultBlockState();
-            if (state.hasProperty(AbstractFurnaceBlock.FACING)) {
-                state = state.setValue(AbstractFurnaceBlock.FACING, facing);
-            }
-            level.setBlock(pos, state, 3);
-            stack.shrink(1);
+            if (!tryVanillaPlaceViaUseItemOn(bot, level, pos, stack, false)) return;
             bot.swing(InteractionHand.MAIN_HAND, true);
+            HomesteadLayout.StationCapability cap = HomesteadLayout.classifyBlock(block);
+            if (cap != null) {
+                site.registerStation(pos, null, cap, block);
+            }
             recordSitePlacement(site, pos, block, "FUNCTIONAL");
             actionCooldownTicks = 6;
             lastBuildStepMadeRealProgress = true;
@@ -2167,49 +3772,48 @@ public final class HomesteadManager {
         MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
         if (!ensureReachOrStepAside(bot, footPos, moveExec, fallMit, arbiter)) return true;
+        if (!ensureReachOrStepAside(bot, headPos, moveExec, fallMit, arbiter)) return true;
         ServerLevel level = bot.serverLevel();
         if (!CompatBridge.canEditClaim(bot, footPos) || !CompatBridge.canEditClaim(bot, headPos)) return false;
 
-        Vec3 aimCenter = Vec3.atCenterOf(footPos);
+        // Stand on the foot-end side when possible so vanilla horizontal direction aligns bed FOOT -> HEAD cleanly
+        BlockPos standHint = footPos.relative(facing.getOpposite());
+        if (Pathfinder.isStandable(level, standHint, false)
+            && bot.position().distanceTo(Vec3.atBottomCenterOf(standHint)) > 1.2) {
+            moveExec.tickNavigate(bot, standHint, 0.9, false, false, false, 0.88, false, fallMit, arbiter);
+            return true;
+        }
+
+        Vec3 aimCenter = Vec3.atCenterOf(footPos.below()).add(0.0, 0.5, 0.0);
         GazeController gaze = bot.getController().getGaze();
         arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "homestead_bed_look",
             () -> gaze.trackPoint(bot, aimCenter, 0.95f, false));
         arbiter.submit(ChannelArbiter.Channel.MAINHAND, 62, 1, "homestead_bed_place", true, () -> {
-            if (!GazeController.isLookAligned(bot, aimCenter, 32.0f)) return;
+            if (!GazeController.isLookAligned(bot, aimCenter, 34.0f)) return;
             int hot = promoteToHotbar(bot.getInventory(), invSlot);
             bot.getInventory().selected = hot;
             ItemStack stack = bot.getInventory().getItem(hot);
             if (!(stack.getItem() instanceof BedItem bi)) return;
 
             Block bedBlock = bi.getBlock();
-            BlockState footState = bedBlock.defaultBlockState()
-                .setValue(BedBlock.FACING, facing)
-                .setValue(BedBlock.PART, BedPart.FOOT);
-            BlockState headState = bedBlock.defaultBlockState()
-                .setValue(BedBlock.FACING, facing)
-                .setValue(BedBlock.PART, BedPart.HEAD);
+            if (!tryVanillaPlaceViaUseItemOn(bot, level, footPos, stack, false)) return;
+            BlockState placedFoot = level.getBlockState(footPos);
+            if (!(placedFoot.getBlock() instanceof BedBlock)) return;
+            Direction actualFacing = placedFoot.getValue(BedBlock.FACING);
+            BlockPos actualHead = footPos.relative(actualFacing);
 
-            level.setBlock(footPos, footState, 3);
-            level.setBlock(headPos, headState, 3);
-
-            if (BedBlock.findStandUpPosition(EntityType.PLAYER, level, headPos, facing, 0.0f).isEmpty()) {
-                level.setBlock(headPos, Blocks.AIR.defaultBlockState(), 3);
-                level.setBlock(footPos, Blocks.AIR.defaultBlockState(), 3);
-                return;
-            }
-
-            stack.shrink(1);
             bot.swing(InteractionHand.MAIN_HAND, true);
-            site.bedFootPos = new PosDto(footPos);
-            site.bedHeadPos = new PosDto(headPos);
+            site.registerStation(footPos, actualHead, HomesteadLayout.StationCapability.SLEEP, bedBlock);
             recordSitePlacement(site, footPos, bedBlock, "FUNCTIONAL");
-            recordSitePlacement(site, headPos, bedBlock, "FUNCTIONAL");
+            recordSitePlacement(site, actualHead, bedBlock, "FUNCTIONAL");
 
-            bot.setRespawnPosition(level.dimension(), headPos, facing.toYRot(), false, false);
+            // Bind respawn via vanilla bed interaction when feasible (falls back cleanly if obstructed)
+            BlockHitResult bedClick = new BlockHitResult(Vec3.atCenterOf(actualHead), Direction.UP, actualHead, false);
+            bot.gameMode.useItemOn(bot, level, ItemStack.EMPTY, InteractionHand.MAIN_HAND, bedClick);
             HomeGravityField.upsert(HomeGravityField.primaryHomeDim(), "homestead", site.anchorPos(), 28.0, 1.8);
             actionCooldownTicks = 8;
             lastBuildStepMadeRealProgress = true;
-            AgentTelemetryProbe.record("HOMESTEAD", "PLACE_BED_AND_BIND_SPAWN", 0L, "head=" + headPos.toShortString());
+            AgentTelemetryProbe.record("HOMESTEAD", "PLACE_BED_AND_BIND_SPAWN", 0L, "head=" + actualHead.toShortString());
         });
         return true;
     }
@@ -2223,25 +3827,19 @@ public final class HomesteadManager {
         BlockPos upperPos = lowerPos.above();
         if (!isClearOrReplaceable(level, lowerPos) || !isClearOrReplaceable(level, upperPos)) return false;
 
-        Vec3 aimCenter = Vec3.atCenterOf(lowerPos);
+        Vec3 aimCenter = Vec3.atCenterOf(lowerPos.below()).add(0.0, 0.5, 0.0);
         GazeController gaze = bot.getController().getGaze();
         arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "homestead_door_look",
             () -> gaze.trackPoint(bot, aimCenter, 0.95f, false));
         arbiter.submit(ChannelArbiter.Channel.MAINHAND, 62, 1, "homestead_door_place", true, () -> {
-            if (!GazeController.isLookAligned(bot, aimCenter, 32.0f)) return;
+            if (!GazeController.isLookAligned(bot, aimCenter, 34.0f)) return;
             if (!isClearOrReplaceable(level, lowerPos) || !isClearOrReplaceable(level, upperPos)) return;
             int hot = promoteToHotbar(bot.getInventory(), invSlot);
             bot.getInventory().selected = hot;
             ItemStack stack = bot.getInventory().getItem(hot);
             if (!(stack.getItem() instanceof BlockItem bi) || !(bi.getBlock() instanceof DoorBlock doorBlock)) return;
-            BlockState lower = doorBlock.defaultBlockState()
-                .setValue(DoorBlock.FACING, outward.getOpposite())
-                .setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER)
-                .setValue(DoorBlock.OPEN, false);
-            BlockState upper = lower.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER);
-            level.setBlock(lowerPos, lower, 3);
-            level.setBlock(upperPos, upper, 3);
-            stack.shrink(1);
+            if (!tryVanillaPlaceViaUseItemOn(bot, level, lowerPos, stack, false)) return;
+            if (!(level.getBlockState(lowerPos).getBlock() instanceof DoorBlock)) return;
             bot.swing(InteractionHand.MAIN_HAND, true);
             site.doorPos = new PosDto(lowerPos);
             recordSitePlacement(site, lowerPos, doorBlock, "DOOR");
@@ -2263,6 +3861,7 @@ public final class HomesteadManager {
     }
 
     public synchronized void commitActiveSite(SiteSnapshot site) {
+        site.ensureDefaultsAndMigrate();
         DATA.activeSite = site;
         HomeGravityField.upsert(HomeGravityField.primaryHomeDim(), "homestead", site.anchorPos(), 28.0, 1.8);
         saveAsync();

@@ -387,6 +387,7 @@ public final class AgentLifecycleManager {
         saveState(bot);
         LOGGER.info("[LuminaAgent] Respawned {} in-place at {} ({}, {}, {})",
             bot.getGameProfile().getName(), targetLevel.dimension().location(), Math.round(rx), Math.round(ry), Math.round(rz));
+        BridgeServer.bumpLifeEpoch("respawned");
         BridgeServer.emitLifecycleEvent("respawned", "In-place respawn complete");
     }
 
