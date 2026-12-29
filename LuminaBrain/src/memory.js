@@ -29,8 +29,19 @@ function readJson(file, fallback) {
 }
 
 function writeJson(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const payload = JSON.stringify(data, null, 2);
+  const tmpFile = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpFile, payload, 'utf8');
+    fs.renameSync(tmpFile, file);
+  } catch (e) {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch (_) {}
+    throw e;
+  }
 }
 
 export class MemoryStore {

@@ -604,15 +604,19 @@ public final class AutonomyEngine {
             return;
         }
 
-        TechTreePlanner.autoEquipArmorUpgrades(bot);
+        // Armor upgrades & 2x2 durability merges run strictly inside LoadoutPrepPlanner's E-key GUI safe window!
         maybeRefillEmptyWaterBucketNearby(level, bot, gaze, arbiter);
 
         switch (activeProject.kind()) {
             case REPAIR_2X2 -> {
-                if (TechTreePlanner.tryRepairDamagedPair2x2(bot)) {
+                LoadoutPrepPlanner lp = bot.getController().getLoadoutPrep();
+                int res = lp.consume2x2RepairResult();
+                if (res > 0) {
                     completeCurrentProject(bot, 0.35);
-                } else {
+                } else if (res < 0 || !TechTreePlanner.hasRepairableDamagedPair(bot.getInventory())) {
                     abortCurrentProject(bot, "nothing_to_repair", false);
+                } else {
+                    lp.request2x2Repair();
                 }
             }
             case CRAFT_TARGET -> tickCraftTargetProject(level, bot, moveExec, fallMit, gaze, arbiter);
@@ -963,7 +967,6 @@ public final class AutonomyEngine {
 
         switch (step.kind()) {
             case ALREADY_HAVE -> {
-                TechTreePlanner.autoEquipArmorUpgrades(bot);
                 completeCurrentProject(bot, 0.45);
             }
             default -> executePlanStep(level, bot, step, moveExec, fallMit, gaze, arbiter);
@@ -1333,9 +1336,8 @@ public final class AutonomyEngine {
         double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
         WorkstationSession.Status wsStatus = (level.hasChunkAt(furnacePos)
             && bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(furnacePos)) <= reachSq)
-            ? ws.tickMenuInteraction(
-                level, bot, furnacePos, bot.getController().getGaze(), arbiter, "smelt_furnace",
-                WorkstationSession.computeDwellTicks(2),
+            ? ws.tickPacedMenuInteraction(
+                level, bot, furnacePos, bot.getController().getGaze(), arbiter, "smelt_furnace", 8,
                 () -> {
                     BlockEntity be = level.getBlockEntity(furnacePos);
                     if (!(be instanceof AbstractFurnaceBlockEntity fbe)) {
@@ -1351,7 +1353,7 @@ public final class AutonomyEngine {
                     }
 
                     Inventory inv = bot.getInventory();
-                    // 1. Collect smelted output from slot 2
+                    // Step 1 (1 slot op): Collect smelted output from slot 2
                     ItemStack out = fbe.getItem(2);
                     if (!out.isEmpty()) {
                         ItemStack copy = out.copy();
@@ -1361,17 +1363,18 @@ public final class AutonomyEngine {
                             markProgress();
                             AgentTelemetryProbe.record("AUTONOMY", "SMELT_COLLECT", 500L,
                                 "out=" + BuiltInRegistries.ITEM.getKey(out.getItem()).getPath() + "x" + out.getCount());
+                            return true;
                         }
                     }
 
-                    // 2. Insert ALL matching safe input up to full stack limit (strictly guarding enchanted/essential gear!)
+                    // Step 2 (1 slot op): Insert ONE matching safe input stack up to full stack limit
                     Set<Integer> essentialSlots = HomesteadManager.computeEssentialCarrySlots(bot);
                     for (int i = 0; i < 36; i++) {
                         ItemStack curIn = fbe.getItem(0);
                         ItemStack st = inv.getItem(i);
                         if (!st.isEmpty() && rule.inputIngredient().test(st)
                             && TechTreePlanner.isSafeConsumableIngredient(st, i, essentialSlots)) {
-                            int maxIn = curIn.isEmpty() ? st.getMaxStackSize() : curIn.getMaxStackSize();
+                            int maxIn = st.getMaxStackSize();
                             if (curIn.isEmpty() || (ItemStack.isSameItemSameComponents(curIn, st) && curIn.getCount() < maxIn)) {
                                 int move = Math.min(st.getCount(), maxIn - curIn.getCount());
                                 if (move > 0) {
@@ -1380,12 +1383,13 @@ public final class AutonomyEngine {
                                     st.shrink(move);
                                     fbe.setChanged();
                                     markProgress();
+                                    return true;
                                 }
                             }
                         }
                     }
 
-                    // 3. Exact Thermodynamic Fuel Loading (top up in one go, 4x log->plank conversion, cap vs shortage!)
+                    // Step 3 (final op): Exact Thermodynamic Fuel Loading (4x log->plank DAG + cap vs shortage!)
                     boolean lit = level.getBlockState(furnacePos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
                     ItemStack curInput = fbe.getItem(0);
                     if (!curInput.isEmpty()) {
@@ -1400,7 +1404,6 @@ public final class AutonomyEngine {
                             estLitRemaining = 100;
                         }
 
-                        // Unified 4x log->plank conversion + thermodynamic fuel loading (shared with FoodProvisioner!)
                         ItemStack[] slot1Ref = {fbe.getItem(1)};
                         TechTreePlanner.FurnaceFuelAssessment assessment = TechTreePlanner.prepareAndLoadFurnaceFuel(
                             level, bot, curInput.getCount(), slot1Ref, estLitRemaining
@@ -1414,10 +1417,15 @@ public final class AutonomyEngine {
                             fuelShortageDeficit[0] = assessment.remainingDeficitTicks();
                         }
                     }
-                    // Look-and-Sync: update L3 belief whenever we physically open our own home furnace!
-                    hm.syncOpenedFurnaceBelief(furnacePos, fbe);
-                    furnaceActiveSmelting[0] = !fbe.getItem(0).isEmpty() && (lit || !fbe.getItem(1).isEmpty());
-                    return true;
+                    return false;
+                },
+                () -> {
+                    BlockEntity be = level.getBlockEntity(furnacePos);
+                    if (be instanceof AbstractFurnaceBlockEntity fbe) {
+                        boolean lit = level.getBlockState(furnacePos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
+                        hm.syncOpenedFurnaceBelief(furnacePos, fbe);
+                        furnaceActiveSmelting[0] = !fbe.getItem(0).isEmpty() && (lit || !fbe.getItem(1).isEmpty());
+                    }
                 }
             )
             : WorkstationSession.Status.NEED_APPROACH;
@@ -3269,15 +3277,17 @@ public final class AutonomyEngine {
         WorkstationSession ws = bot.getController().getWorkstationSession();
         double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
         WorkstationSession.Status wsStatus = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(cp)) <= reachSq
-            ? ws.tickMenuInteraction(
-                level, bot, cp, bot.getController().getGaze(), arbiter, "l3_deposit",
-                WorkstationSession.computeDwellTicks(3),
+            ? ws.tickPacedMenuInteraction(
+                level, bot, cp, bot.getController().getGaze(), arbiter, "l3_deposit", 27,
                 () -> {
                     Container c = hm.openAndAuditOwnedStorage(bot, cp);
                     if (c == null) return false;
-                    hm.depositSurplusIntoOpenedStorage(bot, cp, c);
+                    return hm.depositOneSurplusStackIntoOpenedStorage(bot, cp, c);
+                },
+                () -> {
+                    Container c = hm.openAndAuditOwnedStorage(bot, cp);
+                    if (c != null) hm.finishPacedStorageDepositSession(bot, cp, c);
                     moreToDeposit[0] = hm.hasValuableSurplusWorthStoring(bot);
-                    return true;
                 }
             )
             : WorkstationSession.Status.NEED_APPROACH;

@@ -39,6 +39,17 @@ public final class BlockScanner {
         int cap = Math.max(1, Math.min(maxResults, 12));
         String needle = query == null ? "" : query.trim().toLowerCase().replace("minecraft:", "");
         SubjectiveWorldView wv = bot != null ? bot.getController().getWorldView() : null;
+        if (bot == null || wv == null) {
+            // Fail-closed non-omniscience: NEVER silently degrade to raw level.getBlockState() when SubjectiveWorldView is absent!
+            JsonObject empty = new JsonObject();
+            empty.addProperty("query", needle);
+            empty.addProperty("radius", r);
+            empty.addProperty("exposedOnly", true);
+            empty.addProperty("totalFound", 0);
+            empty.addProperty("truncated", false);
+            empty.add("blocks", new JsonArray());
+            return empty;
+        }
 
         List<BlockPos> matches = new ArrayList<>();
         int totalFound = 0;
@@ -48,14 +59,14 @@ public final class BlockScanner {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
                     // Anti-X-Ray Gate 1 (MUST run BEFORE reading real level state!): observed sector, open sky, or LOS!
-                    if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
+                    if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
                         && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
                         continue;
                     }
                     // Anti-X-Ray Gate 2: Must be an exposed surface block using believed subjective state!
                     if (!isExposedSurface(level, wv, p)) continue;
 
-                    BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
+                    BlockState st = wv.getBelievedState(level, p);
                     if (st.isAir()) continue;
                     String path = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
                     if (path.equals(needle) || path.contains(needle)) {
@@ -73,7 +84,7 @@ public final class BlockScanner {
         JsonArray arr = new JsonArray();
         for (int i = 0; i < limit; i++) {
             BlockPos p = matches.get(i);
-            BlockState believed = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
+            BlockState believed = wv.getBelievedState(level, p);
             JsonObject o = new JsonObject();
             o.addProperty("block", BuiltInRegistries.BLOCK.getKey(believed.getBlock()).getPath());
             o.addProperty("x", p.getX());
@@ -106,6 +117,14 @@ public final class BlockScanner {
     ) {
         int r = Math.max(2, Math.min(radius, 10));
         SubjectiveWorldView wv = bot != null ? bot.getController().getWorldView() : null;
+        if (bot == null || wv == null) {
+            JsonObject empty = new JsonObject();
+            empty.addProperty("radius", r);
+            empty.addProperty("surfaceTypes", 0);
+            empty.addProperty("truncated", false);
+            empty.add("surface", new JsonArray());
+            return empty;
+        }
         Map<String, Integer> counts = new HashMap<>();
         Map<String, BlockPos> nearest = new HashMap<>();
 
@@ -113,10 +132,10 @@ public final class BlockScanner {
             for (int dy = -4; dy <= 5; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
-                    if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())) continue;
+                    if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())) continue;
                     if (!isExposedSurface(level, wv, p)) continue;
 
-                    BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
+                    BlockState st = wv.getBelievedState(level, p);
                     if (st.isAir()) continue;
 
                     String name = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
@@ -166,16 +185,19 @@ public final class BlockScanner {
         double bestDistSq = Double.MAX_VALUE;
         int r = Math.max(4, Math.min(radius, 32));
         SubjectiveWorldView wv = bot != null ? bot.getController().getWorldView() : null;
+        if (bot == null || wv == null) {
+            return null;
+        }
         for (int dx = -r; dx <= r; dx++) {
             for (int dy = -8; dy <= 8; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     BlockPos p = center.offset(dx, dy, dz);
-                    if (wv != null && !wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
+                    if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
                         && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
                         continue;
                     }
                     if (!isExposedSurface(level, wv, p)) continue;
-                    BlockState st = wv != null ? wv.getBelievedState(level, p) : level.getBlockState(p);
+                    BlockState st = wv.getBelievedState(level, p);
                     if (st.is(Blocks.NETHER_PORTAL) || st.is(Blocks.END_PORTAL)) {
                         double d = p.distSqr(center);
                         if (d < bestDistSq) {
@@ -190,13 +212,14 @@ public final class BlockScanner {
     }
 
     public static boolean isExposedSurface(ServerLevel level, BlockPos pos) {
-        return isExposedSurface(level, null, pos);
+        return false; // Fail-closed without SubjectiveWorldView
     }
 
     public static boolean isExposedSurface(ServerLevel level, @Nullable SubjectiveWorldView wv, BlockPos pos) {
+        if (wv == null || level == null || pos == null) return false;
         for (Direction d : Direction.values()) {
             BlockPos nb = pos.relative(d);
-            BlockState adj = wv != null ? wv.getBelievedState(level, nb) : level.getBlockState(nb);
+            BlockState adj = wv.getBelievedState(level, nb);
             if (adj.isAir() || adj.is(Blocks.WATER) || !adj.canOcclude()) {
                 return true;
             }

@@ -963,7 +963,7 @@ public final class TechTreePlanner {
         if (!inv.add(result)) {
             bot.drop(result, false);
         }
-        autoEquipArmorUpgrades(bot);
+        // Armor upgrades are equipped strictly through LoadoutPrepPlanner's E-key GUI safe window (never 0-tick WORLD!)
         AgentTelemetryProbe.record("AUTONOMY", "CRAFT_ITEM", 250L,
             "out=" + BuiltInRegistries.ITEM.getKey(rule.outputItem()).getPath() + "x" + rule.outputCount()
                 + " via=" + (rule.requires3x3Table() ? "3x3" : "2x2"));

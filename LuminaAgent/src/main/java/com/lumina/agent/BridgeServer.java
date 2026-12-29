@@ -151,11 +151,18 @@ public final class BridgeServer {
 
     private BridgeServer() {}
 
+    static final int MAX_LINE_CHARS = 65_536;
+    private static final int AUTH_TIMEOUT_MS = 10_000;
+
     public static void start(MinecraftServer server) {
         serverRef = server;
         if (running) return;
         running = true;
         AgentConfig cfg = AgentConfig.get();
+        boolean loopback = "127.0.0.1".equals(cfg.bridgeBind) || "localhost".equalsIgnoreCase(cfg.bridgeBind) || "::1".equals(cfg.bridgeBind);
+        if (!loopback && "lumina-deepseek-local-bridge".equals(cfg.bridgeToken)) {
+            LOGGER.warn("[LuminaAgent] SECURITY WARNING: BridgeServer bound to non-loopback '{}' with default bridgeToken! Change bridgeToken in config.json.", cfg.bridgeBind);
+        }
 
         acceptThread = new Thread(() -> {
             try {
@@ -196,53 +203,106 @@ public final class BridgeServer {
         return c;
     }
 
+    /** Bounded NDJSON line reader preventing unbounded memory growth from malformed/missing-newline streams. */
+    static @Nullable String readBoundedLine(BufferedReader in, int maxChars) throws IOException {
+        StringBuilder sb = new StringBuilder(256);
+        int ch;
+        while ((ch = in.read()) != -1) {
+            if (ch == '\n') {
+                if (sb.length() > 0 && sb.charAt(sb.length() - 1) == '\r') {
+                    sb.setLength(sb.length() - 1);
+                }
+                return sb.toString();
+            }
+            if (sb.length() >= maxChars) {
+                throw new IOException("Bridge line exceeded max length (" + maxChars + " chars)");
+            }
+            sb.append((char) ch);
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
+    /** Safely parses an NDJSON frame line; returns {@code null} for blank/non-object/malformed JSON. */
+    static @Nullable JsonObject parseBridgeFrame(@Nullable String line) {
+        if (line == null || line.isBlank()) return null;
+        try {
+            var parsed = JsonParser.parseString(line);
+            return parsed != null && parsed.isJsonObject() ? parsed.getAsJsonObject() : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private static void handleClient(Socket socket) {
         ClientSession session = null;
-        try (
-            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-            BufferedWriter out = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8))
-        ) {
-            session = new ClientSession(socket, out);
-            String line;
-            while (running && (line = in.readLine()) != null) {
-                if (line.isBlank()) continue;
-                JsonObject msg;
-                try {
-                    msg = JsonParser.parseString(line).getAsJsonObject();
-                } catch (Exception e) {
-                    continue;
-                }
-                String type = msg.has("type") ? msg.get("type").getAsString() : "";
-                if (!session.authed) {
-                    if ("auth".equals(type) && msg.has("token")
-                        && AgentConfig.get().bridgeToken.equals(msg.get("token").getAsString())) {
-                        session.authed = true;
-                        SESSIONS.add(session);
-                        JsonObject ok = new JsonObject();
-                        ok.addProperty("type", "auth_ok");
-                        ok.addProperty("botName", AgentConfig.get().botName);
-                        ok.addProperty("online", AgentLifecycleManager.isOnline());
-                        ok.addProperty("lifeEpoch", LIFE_EPOCH.get());
-                        ok.addProperty("stateSeq", STATE_SEQ.get());
-                        ok.add("directiveSchema", CompanionDirector.directiveSchemaJson());
-                        session.send(ok);
-                        LOGGER.info("[LuminaAgent] Brain Service authenticated from {}", socket.getRemoteSocketAddress());
-                    } else {
-                        socket.close();
-                        return;
+        try {
+            socket.setSoTimeout(AUTH_TIMEOUT_MS);
+            try (
+                BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+                BufferedWriter out = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8))
+            ) {
+                session = new ClientSession(socket, out);
+                String line;
+                while (running && (line = readBoundedLine(in, MAX_LINE_CHARS)) != null) {
+                    if (line.isBlank()) continue;
+                    JsonObject msg = parseBridgeFrame(line);
+                    if (msg == null) {
+                        if (!session.authed) {
+                            socket.close();
+                            return;
+                        }
+                        continue;
                     }
-                    continue;
-                }
+                    String type = getStr(msg, "type", "");
+                    if (!session.authed) {
+                        String token = getStr(msg, "token", "");
+                        if ("auth".equals(type) && !token.isEmpty()
+                            && AgentConfig.get().bridgeToken.equals(token)) {
+                            session.authed = true;
+                            socket.setSoTimeout(0); // Authenticated Brain remains connected across idle periods
+                            SESSIONS.add(session);
+                            JsonObject ok = new JsonObject();
+                            ok.addProperty("type", "auth_ok");
+                            ok.addProperty("botName", AgentConfig.get().botName);
+                            ok.addProperty("online", AgentLifecycleManager.isOnline());
+                            ok.addProperty("lifeEpoch", LIFE_EPOCH.get());
+                            ok.addProperty("stateSeq", STATE_SEQ.get());
+                            ok.add("directiveSchema", CompanionDirector.directiveSchemaJson());
+                            session.send(ok);
+                            LOGGER.info("[LuminaAgent] Brain Service authenticated from {}", socket.getRemoteSocketAddress());
+                        } else {
+                            LOGGER.warn("[LuminaAgent] Rejected bridge auth from {}", socket.getRemoteSocketAddress());
+                            socket.close();
+                            return;
+                        }
+                        continue;
+                    }
 
-                final ClientSession finalSession = session;
-                MinecraftServer srv = serverRef;
-                if (srv != null) {
-                    srv.execute(() -> handleCommand(srv, finalSession, type, msg));
+                    final ClientSession finalSession = session;
+                    final String finalType = type;
+                    final JsonObject finalMsg = msg;
+                    MinecraftServer srv = serverRef;
+                    if (srv != null) {
+                        srv.execute(() -> {
+                            try {
+                                handleCommand(srv, finalSession, finalType, finalMsg);
+                            } catch (Exception e) {
+                                LOGGER.warn("[LuminaAgent] Malformed bridge command '{}': {}", finalType, e.toString());
+                                sendCmdResult(finalSession, finalMsg, false, "malformed_command");
+                            }
+                        });
+                    }
                 }
             }
-        } catch (IOException ignored) {
+        } catch (Exception e) {
+            if (running) {
+                LOGGER.debug("[LuminaAgent] Bridge client disconnected ({}): {}", socket.getRemoteSocketAddress(), e.toString());
+            }
         } finally {
             if (session != null) session.closeQuietly();
+            else {
+                try { socket.close(); } catch (IOException ignored) {}
+            }
         }
     }
 
@@ -261,8 +321,7 @@ public final class BridgeServer {
         }
 
         // Strict S1 <- S2 lifeEpoch fence: reject in-flight stale control commands from before death/respawn/dim-change!
-        Long reqEpoch = (msg.has("lifeEpoch") && !msg.get("lifeEpoch").isJsonNull())
-            ? msg.get("lifeEpoch").getAsLong() : null;
+        Long reqEpoch = getLongOrNull(msg, "lifeEpoch");
         long curEpoch = LIFE_EPOCH.get();
         if (!isCommandEpochValid(type, reqEpoch, curEpoch)) {
             sendCmdResult(session, msg, false, "stale_epoch: expected=" + curEpoch + " got=" + reqEpoch);
@@ -590,14 +649,21 @@ public final class BridgeServer {
                     sendCmdResult(session, msg, false, "DENIED: non-admin context cannot execute commands");
                     return;
                 }
-                if (cmd.startsWith("/")) cmd = cmd.substring(1);
+                if (cmd.startsWith("/")) cmd = cmd.substring(1).trim();
                 if (cmd.isBlank()) {
                     sendCmdResult(session, msg, false, "empty_command");
                     return;
                 }
+                if (!isAllowedAdminCommand(cmd, AgentConfig.get().allowedAdminCommands)) {
+                    LOGGER.warn("[LuminaAgent] BLOCKED disallowed run_command outside allowlist: '/{}'", cmd);
+                    sendCmdResult(session, msg, false, "DENIED: command root not in allowedAdminCommands");
+                    return;
+                }
                 try {
+                    // Least-privilege isolation: game-master level 2 (never level-4 server console OP!)
                     server.getCommands().performPrefixedCommand(
                         server.createCommandSourceStack()
+                            .withPermission(2)
                             .withLevel(bot.serverLevel())
                             .withEntity(bot)
                             .withPosition(bot.position())
@@ -1273,12 +1339,65 @@ public final class BridgeServer {
         return BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
     }
 
-    private static String getStr(JsonObject obj, String key, String def) {
-        return obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsString() : def;
+    /**
+     * Least-privilege admin command allowlist validator:
+     * Strips leading '/' and optional 'minecraft:' namespace, rejects control chars & command-chaining roots
+     * like 'execute'/'function', and requires an exact root match against {@code allowedRoots}.
+     */
+    static boolean isAllowedAdminCommand(@Nullable String rawCmd, @Nullable java.util.Collection<String> allowedRoots) {
+        if (rawCmd == null || allowedRoots == null || allowedRoots.isEmpty()) return false;
+        String trimmed = rawCmd.trim();
+        if (trimmed.startsWith("/")) trimmed = trimmed.substring(1).trim();
+        if (trimmed.isEmpty()) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') return false;
+        }
+        int sp = trimmed.indexOf(' ');
+        String root = (sp >= 0 ? trimmed.substring(0, sp) : trimmed).toLowerCase(java.util.Locale.ROOT);
+        if (root.startsWith("minecraft:")) {
+            root = root.substring("minecraft:".length());
+        }
+        if (root.isEmpty() || "execute".equals(root) || "function".equals(root)) return false;
+        for (String allowed : allowedRoots) {
+            if (allowed != null && root.equals(allowed.trim().toLowerCase(java.util.Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    private static int getInt(JsonObject obj, String key, int def) {
-        return obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsInt() : def;
+    static String getStr(JsonObject obj, String key, String def) {
+        if (obj == null || !obj.has(key)) return def;
+        var el = obj.get(key);
+        if (el == null || !el.isJsonPrimitive()) return def;
+        try {
+            return el.getAsString();
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    static int getInt(JsonObject obj, String key, int def) {
+        if (obj == null || !obj.has(key)) return def;
+        var el = obj.get(key);
+        if (el == null || !el.isJsonPrimitive()) return def;
+        try {
+            return el.getAsInt();
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    static @Nullable Long getLongOrNull(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key)) return null;
+        var el = obj.get(key);
+        if (el == null || !el.isJsonPrimitive()) return null;
+        try {
+            return el.getAsLong();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static double clampWeight(double v) {

@@ -11,6 +11,7 @@ import net.minecraft.world.item.BoatItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
@@ -19,6 +20,7 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
@@ -46,6 +48,105 @@ public final class FallMitigation {
         public boolean isViable() {
             return strategy != Strategy.NONE;
         }
+    }
+
+    /** Exact discrete drag-gravity 3D ballistic landing prediction (unifies vertical drops & sprint/knockback arcs). */
+    public record BallisticImpact(
+        BlockPos groundBlock,
+        BlockPos landingAir,
+        Vec3 hitVec,
+        double ticksToImpact,
+        double verticalDrop
+    ) {}
+
+    /**
+     * Integrates vanilla Minecraft air kinematics (p_{k+1} = p_k + v_k; v_{y,k+1} = (v_{y,k} - 0.08) * 0.98;
+     * v_{xz,k+1} = v_{xz,k} * 0.91) along piecewise tick chords to locate the 3D landing surface and exact
+     * time-to-impact in ticks. Reduces identically to a vertical ray when horizontal speed is zero.
+     */
+    @Nullable
+    public static BallisticImpact predictBallisticImpact(
+        BlockGetter level,
+        Vec3 feetPos,
+        Vec3 velocity,
+        int maxTicks,
+        CollisionContext collisionContext
+    ) {
+        if (level == null || feetPos == null || velocity == null) return null;
+        int steps = Math.max(1, Math.min(maxTicks, 32));
+        Vec3 cur = feetPos;
+        double vx = velocity.x;
+        double vy = velocity.y;
+        double vz = velocity.z;
+
+        for (int k = 0; k < steps; k++) {
+            Vec3 next = new Vec3(cur.x + vx, cur.y + vy, cur.z + vz);
+            if (cur.distanceToSqr(next) > 1e-8) {
+                BlockHitResult hit = level.clip(new ClipContext(
+                    cur, next, ClipContext.Block.COLLIDER, ClipContext.Fluid.ANY, collisionContext
+                ));
+                if (hit.getType() == HitResult.Type.BLOCK) {
+                    double segLen = cur.distanceTo(next);
+                    double hitDist = cur.distanceTo(hit.getLocation());
+                    double frac = segLen > 1e-6 ? Math.max(0.0, Math.min(1.0, hitDist / segLen)) : 0.0;
+                    double ticksToImpact = k + frac;
+                    double verticalDrop = Math.max(0.0, feetPos.y - hit.getLocation().y);
+                    BlockPos ground = hit.getBlockPos();
+                    BlockPos landingAir = ground.above();
+                    Vec3 hitVec = new Vec3(ground.getX() + 0.5, ground.getY() + 1.0, ground.getZ() + 0.5);
+                    return new BallisticImpact(ground, landingAir, hitVec, ticksToImpact, verticalDrop);
+                }
+            }
+            cur = next;
+            vx *= 0.91;
+            vz *= 0.91;
+            vy = (vy - 0.08) * 0.98;
+        }
+        return null;
+    }
+
+    /** True if {@code pos} currently holds a scoopable water source or powder snow block. */
+    public static boolean isFluidSourcePresent(ServerLevel level, BlockPos pos) {
+        BlockState state = level.getBlockState(pos);
+        return (state.is(Blocks.WATER) && state.getFluidState().isSource()) || state.is(Blocks.POWDER_SNOW);
+    }
+
+    /**
+     * Unified Verified Fluid Scoop Primitive (shared by MLG recovery, fire-douse pickup, and ephemeral cleanup):
+     * Enforces eye-position reach, physical gaze alignment, fluid-appropriate vanilla interaction, and
+     * post-condition world-state verification (never reports success if interaction was swallowed or missed!).
+     */
+    public static boolean tryScoopFluidSource(
+        AgentPlayer bot,
+        ServerLevel level,
+        BlockPos target,
+        int emptyBucketHotbarSlot
+    ) {
+        if (emptyBucketHotbarSlot < 0 || emptyBucketHotbarSlot >= 9) return false;
+        if (!bot.getInventory().getItem(emptyBucketHotbarSlot).is(Items.BUCKET)) return false;
+        Vec3 targetCenter = Vec3.atCenterOf(target);
+        double reachSq = MovementPhysics.BLOCK_INTERACT_REACH * MovementPhysics.BLOCK_INTERACT_REACH;
+        if (bot.getEyePosition().distanceToSqr(targetCenter) > reachSq) return false;
+        if (!GazeController.isLookAligned(bot, targetCenter, 28.0f)) return false;
+
+        BlockState before = level.getBlockState(target);
+        boolean isWaterSource = before.is(Blocks.WATER) && before.getFluidState().isSource();
+        boolean isPowderSnow = before.is(Blocks.POWDER_SNOW);
+        if (!isWaterSource && !isPowderSnow) {
+            return true; // Already vanished externally
+        }
+
+        bot.getInventory().selected = emptyBucketHotbarSlot;
+        if (isWaterSource) {
+            bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
+        } else {
+            BlockHitResult hit = new BlockHitResult(targetCenter, Direction.UP, target, false);
+            bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
+        }
+        bot.swing(InteractionHand.MAIN_HAND, true);
+
+        // Strict post-condition verification: only succeed if the fluid source was genuinely removed!
+        return !isFluidSourcePresent(level, target);
     }
 
     private Strategy activeStrategy = Strategy.NONE;
@@ -189,40 +290,32 @@ public final class FallMitigation {
             }
         }
 
-        // Phase B: Immediate post-landing Water / Powder Snow bucket recovery
+        // Phase B: Immediate post-landing Water / Powder Snow bucket recovery (eye-reach + verified post-condition!)
         if (placedBlockPos != null) {
             if (pickupWaitTicks > 0) {
                 pickupWaitTicks--;
                 return false;
             }
             if (bot.onGround() || bot.isInWater() || bot.isInPowderSnow) {
-                BlockState state = level.getBlockState(placedBlockPos);
-                boolean isRecoverable = state.is(Blocks.WATER) || state.is(Blocks.POWDER_SNOW);
-                double distSq = bot.position().distanceToSqr(Vec3.atCenterOf(placedBlockPos));
+                BlockPos target = placedBlockPos;
+                boolean isRecoverable = isFluidSourcePresent(level, target);
+                double eyeDistSq = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(target));
                 double reachSq = MovementPhysics.BLOCK_INTERACT_REACH * MovementPhysics.BLOCK_INTERACT_REACH;
-                if (isRecoverable && distSq <= reachSq) {
+                if (isRecoverable && eyeDistSq <= reachSq) {
                     int emptySlot = findHotbarItem(bot.getInventory(), Items.BUCKET);
                     if (emptySlot >= 0) {
-                        BlockPos target = placedBlockPos;
                         arbiter.submit(ChannelArbiter.Channel.LOOK, 92, 2, "mlg_pickup",
                             () -> gaze.trackPoint(bot, Vec3.atCenterOf(target), 1.45f, false));
                         arbiter.submit(ChannelArbiter.Channel.MAINHAND, 92, 2, "mlg_pickup", true, () -> {
-                            if (!GazeController.isLookAligned(bot, Vec3.atCenterOf(target), 28.0f)) {
-                                return;
+                            if (tryScoopFluidSource(bot, level, target, emptySlot)) {
+                                EphemeralBlockTracker.markRemoved(level, target);
+                                placedBlockPos = null;
+                                recoveryElapsedTicks = 0;
+                                activeStrategy = Strategy.NONE;
                             }
-                            bot.getInventory().selected = emptySlot;
-                            if (state.is(Blocks.WATER)) {
-                                bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
-                            } else {
-                                BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(target), Direction.UP, target, false);
-                                bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
-                            }
-                            EphemeralBlockTracker.markRemoved(level, target);
-                            placedBlockPos = null;
-                            recoveryElapsedTicks = 0;
-                            activeStrategy = Strategy.NONE;
                         });
                         if (++recoveryElapsedTicks > 25) {
+                            // Do NOT markRemoved on timeout if fluid is still in world — Leave-No-Trace retains it!
                             placedBlockPos = null;
                             recoveryElapsedTicks = 0;
                             activeStrategy = Strategy.NONE;
@@ -230,8 +323,13 @@ public final class FallMitigation {
                         return true;
                     }
                 }
-                // Eliminates 4.4m..5.0m soft-deadlock band: abandon immediately when outside reach or timed out
-                if (!isRecoverable || distSq > reachSq || ++recoveryElapsedTicks > 25) {
+                if (!isRecoverable) {
+                    EphemeralBlockTracker.markRemoved(level, target);
+                    placedBlockPos = null;
+                    recoveryElapsedTicks = 0;
+                    activeStrategy = Strategy.NONE;
+                } else if (eyeDistSq > reachSq || ++recoveryElapsedTicks > 25) {
+                    // Outside eye reach or timed out: release immediate clutch loop, keep EphemeralBlockTracker intact!
                     placedBlockPos = null;
                     recoveryElapsedTicks = 0;
                     activeStrategy = Strategy.NONE;
@@ -240,35 +338,30 @@ public final class FallMitigation {
             return false;
         }
 
-        // Phase C: Midair Fall Detection & Pre-Aiming + Clutch Execution
+        // Phase C: Midair 3D Ballistic Fall Prediction & Pre-Aiming + Clutch Execution
         if (bot.gameMode.getGameModeForPlayer() == GameType.CREATIVE) return false;
         if (bot.onGround() || bot.isInWater() || bot.isPassenger() || bot.isFallFlying() || bot.isNoGravity()) {
             return false;
         }
-        double vy = bot.getDeltaMovement().y;
-        if (vy >= -0.35) return false;
+        Vec3 vel = bot.getDeltaMovement();
+        if (vel.y >= -0.35) return false;
 
-        double leadDist = MovementPhysics.mlgTriggerLeadDistance(vy);
-        // Pre-orient gaze downward 2-3 ticks early while falling fast so no 1-tick teleport snap is needed!
-        Vec3 eyePos = bot.getEyePosition();
-        Vec3 endPos = eyePos.add(0.0, -(bot.getEyeHeight() + leadDist + 4.5), 0.0);
-        BlockHitResult ray = level.clip(new ClipContext(eyePos, endPos, ClipContext.Block.COLLIDER, ClipContext.Fluid.ANY, bot));
-        if (ray.getType() != HitResult.Type.BLOCK) return false;
+        BallisticImpact impact = predictBallisticImpact(level, bot.position(), vel, 16, CollisionContext.of(bot));
+        if (impact == null) return false;
 
-        double distFeetToGround = bot.getY() - ray.getLocation().y;
-        if (distFeetToGround < 0.0) return false;
-
+        double distFeetToGround = impact.verticalDrop();
         double projectedFall = bot.fallDistance + distFeetToGround;
-        BlockPos groundBlock = ray.getBlockPos();
-        BlockPos landingAir = groundBlock.above();
+        BlockPos groundBlock = impact.groundBlock();
+        BlockPos landingAir = impact.landingAir();
         Plan plan = selectBestPlan(level, bot, projectedFall, landingAir, 2.0, true);
         if (!plan.isViable() || plan.strategy() == Strategy.NATURAL_SAFE) {
             return false;
         }
 
-        Vec3 hitVec = new Vec3(groundBlock.getX() + 0.5, groundBlock.getY() + 1.0, groundBlock.getZ() + 0.5);
-        if (distFeetToGround > leadDist) {
-            // Early pre-aim phase during descent: smoothly pitch down toward landing spot!
+        Vec3 hitVec = impact.hitVec();
+        double leadDist = MovementPhysics.mlgTriggerLeadDistance(vel.y);
+        if (impact.ticksToImpact() > 2.6 && distFeetToGround > leadDist) {
+            // Early 3D ballistic pre-aim during descent: smoothly track predicted landing spot!
             arbiter.submit(ChannelArbiter.Channel.LOOK, 91, 1, "mlg_preaim",
                 () -> gaze.trackPoint(bot, hitVec, 1.45f, false));
             return false;
@@ -297,10 +390,10 @@ public final class FallMitigation {
 
         switch (plan.strategy()) {
             case WATER_BUCKET, POWDER_SNOW_BUCKET, SOFT_BLOCK_CLUTCH -> {
-                arbiter.submit(ChannelArbiter.Channel.LOOK, 96, 2, "mlg_catch", () -> {
-                    gaze.trackPoint(bot, hitVec, 1.60f, false);
-                    bot.setSprinting(false);
-                });
+                arbiter.submit(ChannelArbiter.Channel.LOOK, 96, 2, "mlg_catch",
+                    () -> gaze.trackPoint(bot, hitVec, 1.60f, false));
+                arbiter.submit(ChannelArbiter.Channel.MOVE, 94, 2, "mlg_catch_posture",
+                    () -> bot.setSprinting(false));
                 arbiter.submit(ChannelArbiter.Channel.MAINHAND, 96, 2, "mlg_catch", true, () -> {
                     if (!GazeController.isLookAligned(bot, hitVec, 28.0f)) {
                         return; // Physical gaze gate: must pitch down onto landing spot before placing MLG block/water

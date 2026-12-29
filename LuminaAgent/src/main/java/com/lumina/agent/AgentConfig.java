@@ -26,6 +26,11 @@ public final class AgentConfig {
         t.setDaemon(true);
         return t;
     });
+    public static final List<String> DEFAULT_ALLOWED_ADMIN_COMMANDS = List.of(
+        "tp", "gamemode", "time", "weather", "gamerule", "give", "effect", "clear",
+        "summon", "locate", "seed", "tell", "msg", "say", "lumina", "lmodels", "mv"
+    );
+
     private static AgentConfig INSTANCE = new AgentConfig();
 
     public String botName = "Deepseek";
@@ -44,6 +49,7 @@ public final class AgentConfig {
     public String bridgeBind = "127.0.0.1";
     public int bridgePort = 25590;
     public String bridgeToken = "lumina-deepseek-local-bridge";
+    public List<String> allowedAdminCommands = new ArrayList<>(DEFAULT_ALLOWED_ADMIN_COMMANDS);
     public List<String> extraAdminUuids = new ArrayList<>();
     public Map<String, List<HomeNode>> dimensionHomes = new LinkedHashMap<>();
     public SavedState lastState = null;
@@ -90,6 +96,9 @@ public final class AgentConfig {
                     INSTANCE = parsed;
                     if (INSTANCE.extraAdminUuids == null) {
                         INSTANCE.extraAdminUuids = new ArrayList<>();
+                    }
+                    if (INSTANCE.allowedAdminCommands == null) {
+                        INSTANCE.allowedAdminCommands = new ArrayList<>(DEFAULT_ALLOWED_ADMIN_COMMANDS);
                     }
                     if (INSTANCE.botAliases == null) {
                         INSTANCE.botAliases = new ArrayList<>(List.of("肥鱼", "小鱼", "大肥鱼"));

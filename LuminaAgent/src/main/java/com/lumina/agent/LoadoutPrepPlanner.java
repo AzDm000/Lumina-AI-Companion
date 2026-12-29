@@ -42,14 +42,15 @@ import java.util.Set;
  */
 public final class LoadoutPrepPlanner {
 
-    private static final int GUI_BASE_OPEN_TICKS = 8;
-    private static final int GUI_PER_SWAP_TICKS = 4;
-
     private record SlotAction(int fromSlot, int toHotbarOrSpecial) {} // toSlot: 0..8 hotbar, 40 = offhand, 100..103 = armor
 
     private int guiBusyTicksRemaining = 0;
     private final List<SlotAction> pendingBatch = new ArrayList<>();
     private boolean consolidateL2OnFinish = false;
+    private boolean executeRepair2x2OnFinish = false;
+    private boolean repair2x2Requested = false;
+    private long repair2x2ExpireMs = 0L;
+    private int repair2x2Result = 0; // 0 = pending/idle, 1 = merged, -1 = nothing_to_repair
     private int scanCooldown = 0;
     /** Generic L2->L1 slot fetch request (e.g., Pickaxe/Axe/Shovel from tickProgressiveMineBlock) honoring E-key safe window. */
     private int requestedL2FetchSlot = -1;
@@ -61,6 +62,21 @@ public final class LoadoutPrepPlanner {
 
     public boolean isGuiOpen() {
         return guiBusyTicksRemaining > 0;
+    }
+
+    /** Queues a vanilla E-key 2x2 durability repair inside the unified KLM-GOMS safe-window inventory session. */
+    public void request2x2Repair() {
+        this.repair2x2Requested = true;
+        this.repair2x2ExpireMs = System.currentTimeMillis() + 12_000L;
+        this.repair2x2Result = 0;
+        this.scanCooldown = 0;
+    }
+
+    /** Consumes the outcome of a queued E-key 2x2 repair (1 = succeeded, -1 = nothing to repair, 0 = pending). */
+    public int consume2x2RepairResult() {
+        int r = this.repair2x2Result;
+        this.repair2x2Result = 0;
+        return r;
     }
 
     /** Requests a safe-window E-key L2->L1 promotion for {@code l2Slot} (9..35), replacing 0-tick WORLD swaps! */
@@ -85,6 +101,7 @@ public final class LoadoutPrepPlanner {
             guiBusyTicksRemaining = 0;
             pendingBatch.clear();
             consolidateL2OnFinish = false;
+            executeRepair2x2OnFinish = false;
         }
     }
 
@@ -191,23 +208,37 @@ public final class LoadoutPrepPlanner {
             crossbowDrawTicks = 0;
         }
 
-        // 4. Periodically evaluate desired L1 working-set delta dx (including combat/work L2 demand fetch!)
+        // 4. Periodically evaluate desired L1 working-set delta dx (including combat/work L2 demand fetch & 2x2 repair!)
+        long nowMs = System.currentTimeMillis();
+        if (repair2x2Requested && nowMs > repair2x2ExpireMs) {
+            repair2x2Requested = false;
+        }
+        boolean wantRepair2x2 = false;
+        if (repair2x2Requested) {
+            if (TechTreePlanner.hasRepairableDamagedPair(bot.getInventory())) {
+                wantRepair2x2 = true;
+            } else {
+                repair2x2Requested = false;
+                repair2x2Result = -1;
+            }
+        }
         int weaponDemandSlot = arsenal.peekDemandFetchSlot();
         int toolDemandSlot = peekRequestedL2FetchSlot();
         int demandSlot = weaponDemandSlot >= 9 ? weaponDemandSlot : toolDemandSlot;
-        if (demandSlot < 9 && --scanCooldown > 0) return false;
-        scanCooldown = demandSlot >= 9 ? 2 : 16;
+        if (demandSlot < 9 && !wantRepair2x2 && --scanCooldown > 0) return false;
+        scanCooldown = (demandSlot >= 9 || wantRepair2x2) ? 2 : 16;
 
         List<SlotAction> desired = planAdaptiveSwaps(bot, arsenal, demandSlot);
         boolean needConsolidate = safeTicks >= 60 && hasConsolidatablePartialStacksInL2(bot.getInventory());
-        if (desired.isEmpty() && !needConsolidate) {
+        if (desired.isEmpty() && !needConsolidate && !wantRepair2x2) {
             requestedL2FetchSlot = -1;
             return false;
         }
 
-        int costTicks = GUI_BASE_OPEN_TICKS + GUI_PER_SWAP_TICKS * Math.max(1, desired.size());
+        int totalOps = desired.size() + (wantRepair2x2 ? 3 : 0) + (needConsolidate ? 1 : 0);
+        int costTicks = WorkstationSession.computeKlmGuiTicks(Math.max(1, totalOps));
         // Demand-driven weapon/tool fetch uses tighter safe margin so mining/ranged prep feels crisp & responsive
-        int minSafeNeeded = demandSlot >= 9 ? (costTicks + 3) : Math.max(34, costTicks + 12);
+        int minSafeNeeded = demandSlot >= 9 ? (costTicks + 3) : Math.max(30, costTicks + 10);
         if (bot.hurtTime == 0 && safeTicks >= minSafeNeeded) {
             if (screenSession != null && !screenSession.tryRenewPlayerInventoryLease("loadout_prep_gui")) {
                 return false;
@@ -215,6 +246,7 @@ public final class LoadoutPrepPlanner {
             pendingBatch.clear();
             pendingBatch.addAll(desired);
             consolidateL2OnFinish = needConsolidate;
+            executeRepair2x2OnFinish = wantRepair2x2;
             guiBusyTicksRemaining = costTicks;
             return true;
         }
@@ -290,15 +322,25 @@ public final class LoadoutPrepPlanner {
         Inventory inv = bot.getInventory();
         List<SlotAction> plan = new ArrayList<>(6);
 
-        // A. Empty armor slots filled from inventory
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && st.getItem() instanceof ArmorItem) {
-                EquipmentSlot eq = bot.getEquipmentSlotForItem(st);
-                if (eq.isArmor() && bot.getItemBySlot(eq).isEmpty()) {
-                    plan.add(new SlotAction(i, 100 + eq.getIndex()));
-                    if (plan.size() >= 4) return plan;
+        // A. Equip empty armor slots OR strictly higher-tier armor upgrades inside E-key GUI (zero 0-tick WORLD swaps!)
+        for (EquipmentSlot eq : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
+            int curScore = TechTreePlanner.armorTierScore(bot.getItemBySlot(eq));
+            int bestSlot = -1;
+            int bestScore = curScore;
+            for (int i = 0; i < 36; i++) {
+                ItemStack st = inv.getItem(i);
+                if (st.isEmpty()) continue;
+                var eqComp = st.get(DataComponents.EQUIPPABLE);
+                if (eqComp == null || eqComp.slot() != eq) continue;
+                int sc = TechTreePlanner.armorTierScore(st);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestSlot = i;
                 }
+            }
+            if (bestSlot >= 0) {
+                plan.add(new SlotAction(bestSlot, 100 + eq.getIndex()));
+                if (plan.size() >= 4) return plan;
             }
         }
 
@@ -527,16 +569,34 @@ public final class LoadoutPrepPlanner {
                 bot.setItemSlot(EquipmentSlot.OFFHAND, src.copy());
                 inv.setItem(act.fromSlot, prevOff);
             } else if (act.toHotbarOrSpecial >= 100) {
-                EquipmentSlot eq = bot.getEquipmentSlotForItem(src);
-                if (eq.isArmor() && bot.getItemBySlot(eq).isEmpty()) {
-                    bot.setItemSlot(eq, src.copy());
-                    inv.setItem(act.fromSlot, ItemStack.EMPTY);
+                var eqComp = src.get(DataComponents.EQUIPPABLE);
+                if (eqComp != null && eqComp.slot().isArmor()) {
+                    EquipmentSlot eq = eqComp.slot();
+                    ItemStack cur = bot.getItemBySlot(eq);
+                    if (TechTreePlanner.armorTierScore(src) > TechTreePlanner.armorTierScore(cur)) {
+                        ItemStack prev = cur.copy();
+                        bot.setItemSlot(eq, src.copyWithCount(1));
+                        src.shrink(1);
+                        if (src.isEmpty()) {
+                            inv.setItem(act.fromSlot, prev);
+                        } else if (!prev.isEmpty() && !inv.add(prev)) {
+                            bot.drop(prev, false);
+                        }
+                        AgentTelemetryProbe.record("AUTONOMY", "EQUIP_ARMOR", 0L,
+                            "slot=" + eq.getName() + " item=" + net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(bot.getItemBySlot(eq).getItem()).getPath());
+                    }
                 }
             } else if (act.toHotbarOrSpecial >= 0 && act.toHotbarOrSpecial < 9 && act.fromSlot != act.toHotbarOrSpecial) {
                 ItemStack tmp = inv.getItem(act.toHotbarOrSpecial).copy();
                 inv.setItem(act.toHotbarOrSpecial, src.copy());
                 inv.setItem(act.fromSlot, tmp);
             }
+        }
+        if (executeRepair2x2OnFinish) {
+            boolean repaired = TechTreePlanner.tryRepairDamagedPair2x2(bot);
+            repair2x2Result = repaired ? 1 : -1;
+            repair2x2Requested = false;
+            executeRepair2x2OnFinish = false;
         }
         if (consolidateL2OnFinish) {
             consolidatePartialStacksInL2(inv);

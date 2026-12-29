@@ -92,6 +92,10 @@ try {
   mem2.adjustAffinity('Tester', 25, '挖矿好搭子');
   assert.equal(mem2.getAffinity('Tester'), 25, 'getAffinity should return persisted affinity');
   assert.ok(fs.existsSync(path.join(tmpDir, 'players.json')), 'players.json must be persisted');
+  const strayTmp = fs.readdirSync(tmpDir).filter(f => f.endsWith('.tmp'));
+  assert.equal(strayTmp.length, 0, 'Atomic writeJson must leave zero stray .tmp files');
+  const memReloaded = new MemoryStore();
+  assert.equal(memReloaded.getAffinity('Tester'), 25, 'Reloaded MemoryStore must recover atomically persisted state');
 } finally {
   CONFIG.dataDir = originalDataDir;
   fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -298,6 +298,11 @@ public final class EphemeralBlockTracker {
                 continue;
             }
 
+            // Never select an unscoopable fluid source if carrying zero empty buckets (defer cleanly, NEVER erase!).
+            if (e.isFluidSource && !hasAnyEmptyBucket(bot)) {
+                continue;
+            }
+
             // Never break a temporary block directly underneath our own feet if it would drop us into a pit!
             if (p.equals(bot.blockPosition().below())) {
                 if (isUnsafeDropBelow(level, p)) {
@@ -346,6 +351,14 @@ public final class EphemeralBlockTracker {
             }
         }
         return blockedSides >= 4;
+    }
+
+    private static boolean hasAnyEmptyBucket(AgentPlayer bot) {
+        var inv = bot.getInventory();
+        for (int i = 0; i < 36; i++) {
+            if (inv.getItem(i).is(net.minecraft.world.item.Items.BUCKET)) return true;
+        }
+        return false;
     }
 
     public static boolean isTrackedAt(String dim, BlockPos pos) {

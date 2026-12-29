@@ -367,9 +367,11 @@ public final class CombatBehavior {
             return;
         }
         int mainPri = urgent ? 91 : 88;
+        if (!arbiter.hasIntent(ChannelArbiter.Channel.MOVE)) {
+            arbiter.submit(ChannelArbiter.Channel.MOVE, 55, 1, "eat_posture", () -> bot.setSprinting(false));
+        }
         arbiter.submit(ChannelArbiter.Channel.MAINHAND, mainPri, 6, "eat", true, () -> {
             bot.getInventory().selected = slot;
-            bot.setSprinting(false);
             if (bot.isUsingItem() && bot.getUsedItemHand() == InteractionHand.OFF_HAND) {
                 ctrl.getTacticalCombat().stopBlocking(bot);
             }

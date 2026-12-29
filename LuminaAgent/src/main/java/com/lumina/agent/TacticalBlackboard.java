@@ -790,7 +790,8 @@ public final class TacticalBlackboard {
         }
 
         UUID followUuid = bot.getController().getBlackboard().followTargetUuid;
-        double scanRadius = (followUuid != null || explicitAttackUuid != null) ? COMPANION_TETHER_RANGE : 64.0;
+        // Converged strictly to the vanilla 64m visual/nametag perception ceiling (eliminates redundant 112m AABB scan!)
+        double scanRadius = 64.0;
         List<LivingEntity> nearby = level.getEntitiesOfClass(
             LivingEntity.class, bot.getBoundingBox().inflate(scanRadius, 24.0, scanRadius),
             e -> e.isAlive() && e != bot
@@ -826,37 +827,52 @@ public final class TacticalBlackboard {
             // Perception strictly flows from direct visual sight, vanilla 64m translucent nametag, or same-floor acoustic clue.
             if (!canSee && !nametagSeen && !audioClue) continue;
 
-            EntityBelief b = getOrCreateBelief(bot, le, now);
+            boolean faintParticleOnly = canSee && le.hasEffect(MobEffects.INVISIBILITY) && visionTier == 1;
+            double particleSigma = faintParticleOnly ? (level.isRaining() ? 2.4 : 1.1) : 0.0;
+            Vec3 observedPos = faintParticleOnly
+                ? perturbParticleObservation(le.position(), le.getUUID(), now, particleSigma)
+                : le.position();
+
+            EntityBelief b = getOrCreateBelief(bot, le, now, observedPos, faintParticleOnly);
             boolean wasVis = Boolean.TRUE.equals(prevVisible.get(b.uuid));
             boolean frontal = (visionTier == 2);
 
             if (canSee) {
                 b.visibleNow = true;
-                if (isPlayer) {
+                if (isPlayer && !faintParticleOnly) {
                     witnessedPlayersMs.put(b.uuid, now);
                     if (homesteadManager != null) homesteadManager.recordWitnessedVisitorIfNearBase((ServerPlayer) le);
                 }
 
-                boolean faintParticleOnly = le.hasEffect(MobEffects.INVISIBILITY) && visionTier == 1;
-                b.lastKnownPos = le.position();
-                b.velocityHint = le.getDeltaMovement();
+                // Continuous signal-fidelity observation model:
+                // faintParticleOnly (invisible naked swirls) observes a noisy particle cloud centroid with zero gear/item leaks!
+                Vec3 observedVel = faintParticleOnly ? Vec3.ZERO : le.getDeltaMovement();
+                b.lastKnownPos = observedPos;
+                b.velocityHint = observedVel;
                 // Perceptual kinematic lag (~150ms EMA filter): human eyes cannot read instantaneous 1-tick A/D velocity reversals!
-                double kAlpha = frontal ? 0.42 : 0.24;
-                b.laggedPos = b.laggedPos.scale(1.0 - kAlpha).add(le.position().scale(kAlpha));
-                b.laggedVel = b.laggedVel.scale(1.0 - kAlpha).add(le.getDeltaMovement().scale(kAlpha));
+                double kAlpha = faintParticleOnly ? 0.16 : (frontal ? 0.42 : 0.24);
+                b.laggedPos = b.laggedPos.scale(1.0 - kAlpha).add(observedPos.scale(kAlpha));
+                b.laggedVel = b.laggedVel.scale(1.0 - kAlpha).add(observedVel.scale(kAlpha));
 
                 b.lastVisiblePos = b.laggedPos;
                 b.lastVisibleVel = b.laggedVel;
                 b.lastVisibleMs = now;
-                b.uncertaintyRadius = faintParticleOnly ? (level.isRaining() ? 2.4 : 1.1) : 0.0;
+                b.uncertaintyRadius = particleSigma;
                 b.lastObservedMs = now;
                 b.profile = ThreatProfile.infer(le);
                 b.baseArchetype = isPlayer ? 2.2 : b.profile.basePowerRating();
-                b.gearScore = estimateObservableGearScore(le);
-                b.observedArmorTier = estimateObservableArmorTier(le);
-                ItemStack main = le.getMainHandItem();
-                b.observedHeldItem = main.isEmpty() ? "" : BuiltInRegistries.ITEM.getKey(main.getItem()).getPath();
-                b.observedRanged = b.profile.hasRanged();
+                ItemStack main = faintParticleOnly ? ItemStack.EMPTY : le.getMainHandItem();
+                if (faintParticleOnly) {
+                    b.gearScore = 1.0;
+                    b.observedArmorTier = 0;
+                    b.observedHeldItem = "";
+                    b.observedRanged = false;
+                } else {
+                    b.gearScore = estimateObservableGearScore(le);
+                    b.observedArmorTier = estimateObservableArmorTier(le);
+                    b.observedHeldItem = main.isEmpty() ? "" : BuiltInRegistries.ITEM.getKey(main.getItem()).getPath();
+                    b.observedRanged = b.profile.hasRanged();
+                }
 
                 if (le.hurtTime > 0 && b.prevHurtTime == 0) {
                     if (b.pendingShotVerifyUntilMs > 0L && now <= b.pendingShotVerifyUntilMs) {
@@ -869,7 +885,7 @@ public final class TacticalBlackboard {
                 }
                 b.prevHurtTime = le.hurtTime;
 
-                if (le.isUsingItem() && le.getUseItem().has(DataComponents.FOOD)) {
+                if (!faintParticleOnly && le.isUsingItem() && le.getUseItem().has(DataComponents.FOOD)) {
                     b.observedDamageTaken = Math.max(0.0, b.observedDamageTaken - 0.15);
                     if (le.getUseItem().is(net.minecraft.world.item.Items.GOLDEN_APPLE)
                         || le.getUseItem().is(net.minecraft.world.item.Items.ENCHANTED_GOLDEN_APPLE)) {
@@ -880,14 +896,15 @@ public final class TacticalBlackboard {
                 }
 
                 if (!wasVis) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_ENTER_LOS, b.uuid, le.position(), frontal, 1.0f, now);
+                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_ENTER_LOS, b.uuid, observedPos, frontal, faintParticleOnly ? 0.5f : 1.0f, now);
                     b.habits.lastEnterLosMs = now;
                 }
-                boolean aimingRanged = isAimingRanged(le);
-                boolean holdingAxe = main.getItem() instanceof AxeItem;
-                boolean raisingShield = le.isBlocking() || (le.isUsingItem() && le.getUseItem().getItem() instanceof ShieldItem);
-                b.observedHasOffhandShield = le.getOffhandItem().getItem() instanceof ShieldItem
-                    || main.getItem() instanceof ShieldItem;
+                boolean aimingRanged = !faintParticleOnly && isAimingRanged(le);
+                boolean holdingAxe = !faintParticleOnly && main.getItem() instanceof AxeItem;
+                boolean raisingShield = !faintParticleOnly
+                    && (le.isBlocking() || (le.isUsingItem() && le.getUseItem().getItem() instanceof ShieldItem));
+                b.observedHasOffhandShield = !faintParticleOnly
+                    && (le.getOffhandItem().getItem() instanceof ShieldItem || main.getItem() instanceof ShieldItem);
                 if (raisingShield) {
                     b.lastShieldRaisedMs = now;
                     // If opponent visibly raised shield again, disable window clearly ended
@@ -895,7 +912,7 @@ public final class TacticalBlackboard {
                 }
 
                 // Track opponent bow draw phase for timed pre-release dodge/shield flash!
-                if (main.getItem() instanceof BowItem && le.isUsingItem()) {
+                if (!faintParticleOnly && main.getItem() instanceof BowItem && le.isUsingItem()) {
                     b.habits.estimatedBowDrawTicks = Math.min(40, b.habits.estimatedBowDrawTicks + 2);
                 } else {
                     b.habits.estimatedBowDrawTicks = 0;
@@ -903,20 +920,20 @@ public final class TacticalBlackboard {
 
                 if (aimingRanged) {
                     if (!b.habits.prevAimingRanged || now - b.habits.lastAimEventMs >= CUE_KEEPALIVE_MS) {
-                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_AIM_RANGED, b.uuid, le.position(), frontal, 1.0f, now);
+                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_AIM_RANGED, b.uuid, observedPos, frontal, 1.0f, now);
                         b.habits.lastAimEventMs = now;
                     }
                 } else if (b.habits.prevAimingRanged) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_STOP_RANGED, b.uuid, le.position(), frontal, 0.0f, now);
+                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_STOP_RANGED, b.uuid, observedPos, frontal, 0.0f, now);
                     b.habits.lastAimEventMs = now;
                 }
                 if (holdingAxe) {
                     if (!b.habits.prevHeldAxe || now - b.habits.lastAxeEventMs >= CUE_KEEPALIVE_MS) {
-                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_HOLD_AXE, b.uuid, le.position(), frontal, 1.0f, now);
+                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_HOLD_AXE, b.uuid, observedPos, frontal, 1.0f, now);
                         b.habits.lastAxeEventMs = now;
                     }
                 } else if (b.habits.prevHeldAxe) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_UNHOLD_AXE, b.uuid, le.position(), frontal, 0.0f, now);
+                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_UNHOLD_AXE, b.uuid, observedPos, frontal, 0.0f, now);
                     b.habits.lastAxeEventMs = now;
                 }
                 if (raisingShield) {
@@ -1155,11 +1172,38 @@ public final class TacticalBlackboard {
         return false;
     }
 
+    /**
+     * Deterministic time-bucketed particle-cloud observation jitter for faint-particle-only invisible entities:
+     * prevents leaking exact sub-block coordinates while drifting smoothly (~0.45s coherence) within radius {@code sigma}.
+     */
+    static Vec3 perturbParticleObservation(Vec3 truePos, UUID uuid, long nowMs, double sigma) {
+        if (sigma <= 1e-6) return truePos;
+        long bucket = nowMs / 450L;
+        long h1 = uuid.getMostSignificantBits() ^ (bucket * 0x9E3779B97F4A7C15L);
+        h1 = (h1 ^ (h1 >>> 30)) * 0xBF58476D1CE4E5B9L;
+        long h2 = uuid.getLeastSignificantBits() ^ (bucket * 0xC2B2AE3D27D4EB4FL);
+        h2 = (h2 ^ (h2 >>> 27)) * 0x94D049BB133111EBL;
+        double angle = ((h1 & 0xFFFFL) / 65536.0) * Math.PI * 2.0;
+        double rad = Math.sqrt(((h2 & 0xFFFFL) / 65536.0)) * sigma;
+        double dy = ((((h2 >>> 16) & 0xFFFFL) / 65536.0) - 0.5) * 0.5 * sigma;
+        return new Vec3(
+            truePos.x + Math.cos(angle) * rad,
+            truePos.y + dy,
+            truePos.z + Math.sin(angle) * rad
+        );
+    }
+
     private EntityBelief getOrCreateBelief(AgentPlayer bot, LivingEntity le, long now) {
+        return getOrCreateBelief(bot, le, now, le.position(), false);
+    }
+
+    private EntityBelief getOrCreateBelief(
+        AgentPlayer bot, LivingEntity le, long now, Vec3 initialPos, boolean faintParticleOnly
+    ) {
         return beliefs.computeIfAbsent(le.getUUID(), id -> {
             String arch = BuiltInRegistries.ENTITY_TYPE.getKey(le.getType()).getPath();
             boolean isPlayer = le instanceof ServerPlayer;
-            EntityBelief b = new EntityBelief(id, le.getName().getString(), arch, isPlayer, le.position());
+            EntityBelief b = new EntityBelief(id, le.getName().getString(), arch, isPlayer, initialPos);
             b.lastObservedMs = now;
             b.profile = ThreatProfile.infer(le);
             if (isPlayer) {
@@ -1178,8 +1222,13 @@ public final class TacticalBlackboard {
                     b.hostility = 0.0;
                 }
             }
-            b.gearScore = estimateObservableGearScore(le);
-            b.observedArmorTier = estimateObservableArmorTier(le);
+            if (faintParticleOnly) {
+                b.gearScore = 1.0;
+                b.observedArmorTier = 0;
+            } else {
+                b.gearScore = estimateObservableGearScore(le);
+                b.observedArmorTier = estimateObservableArmorTier(le);
+            }
             return b;
         });
     }

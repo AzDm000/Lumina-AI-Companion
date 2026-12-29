@@ -433,4 +433,114 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(TacticalCombatSystem.computePvpStalemateFatigue(420) > 0.45);
         assertEquals(1.0, TacticalCombatSystem.computePvpStalemateFatigue(650), 1e-6);
     }
+
+    @Test
+    void ballisticMlgPredictsHorizontalArcAndFailClosedBlockScannerAndSecurityGates() throws Exception {
+        // 1. 3D Ballistic MLG Impact Solver: unifies vertical drop & horizontal sprint/knockback arc
+        SimpleMapWorld floor = new SimpleMapWorld();
+        for (int x = -2; x <= 6; x++) {
+            for (int z = -2; z <= 2; z++) {
+                floor.set(new BlockPos(x, 60, z), Blocks.STONE.defaultBlockState());
+            }
+        }
+        // Vertical fall directly above (0.5, 68, 0.5)
+        FallMitigation.BallisticImpact vert = FallMitigation.predictBallisticImpact(
+            floor,
+            new net.minecraft.world.phys.Vec3(0.5, 68.0, 0.5),
+            new net.minecraft.world.phys.Vec3(0.0, -0.5, 0.0),
+            16,
+            net.minecraft.world.phys.shapes.CollisionContext.empty()
+        );
+        assertNotNull(vert);
+        assertEquals(new BlockPos(0, 60, 0), vert.groundBlock());
+        assertEquals(new BlockPos(0, 61, 0), vert.landingAir());
+        assertTrue(vert.ticksToImpact() > 1.0 && vert.ticksToImpact() < 12.0);
+        assertEquals(7.0, vert.verticalDrop(), 0.25);
+
+        // Oblique sprint/knockback cliff jump (vx = 0.55) lands several blocks forward in +X!
+        FallMitigation.BallisticImpact oblique = FallMitigation.predictBallisticImpact(
+            floor,
+            new net.minecraft.world.phys.Vec3(0.5, 68.0, 0.5),
+            new net.minecraft.world.phys.Vec3(0.55, -0.25, 0.0),
+            16,
+            net.minecraft.world.phys.shapes.CollisionContext.empty()
+        );
+        assertNotNull(oblique);
+        assertTrue(oblique.groundBlock().getX() >= 2,
+            "Oblique fall must predict forward landing block rather than vertical X=0 (got x=" + oblique.groundBlock().getX() + ")");
+        assertEquals(60, oblique.groundBlock().getY());
+
+        // 2. BlockScanner fail-closed non-omniscience when SubjectiveWorldView / bot is null
+        JsonObject scanEmpty = BlockScanner.findBlocksByType(null, null, BlockPos.ZERO, "diamond_ore", 12, 5);
+        assertEquals(0, scanEmpty.get("totalFound").getAsInt());
+        assertEquals(0, scanEmpty.getAsJsonArray("blocks").size());
+        JsonObject surfEmpty = BlockScanner.scanSurfaceArea(null, null, BlockPos.ZERO, 8);
+        assertEquals(0, surfEmpty.get("surfaceTypes").getAsInt());
+        assertNull(BlockScanner.findNearestPortal(null, null, BlockPos.ZERO, 16));
+        assertFalse(BlockScanner.isExposedSurface(null, null, BlockPos.ZERO));
+
+        // 3. Faint-particle-only invisibility observation jitter stays bounded and time-coherent
+        java.util.UUID invId = java.util.UUID.fromString("12345678-1234-5678-1234-567812345678");
+        net.minecraft.world.phys.Vec3 truePos = new net.minecraft.world.phys.Vec3(10.0, 64.0, -5.0);
+        assertEquals(truePos, TacticalBlackboard.perturbParticleObservation(truePos, invId, 1000L, 0.0));
+        net.minecraft.world.phys.Vec3 noisyA = TacticalBlackboard.perturbParticleObservation(truePos, invId, 1000L, 1.1);
+        net.minecraft.world.phys.Vec3 noisyB = TacticalBlackboard.perturbParticleObservation(truePos, invId, 1050L, 1.1);
+        assertEquals(noisyA, noisyB, "Particle cloud centroid should remain coherent within the same 450ms bucket");
+        double errHoriz = Math.hypot(noisyA.x - truePos.x, noisyA.z - truePos.z);
+        assertTrue(errHoriz > 1e-4 && errHoriz <= 1.1 + 1e-6, "Horizontal particle jitter must stay within sigma=1.1");
+
+        // 4. Unified KLM-GOMS GUI motor-time law T(n) = 6 + 3*n + 4
+        assertEquals(10, WorkstationSession.computeKlmGuiTicks(0));
+        assertEquals(13, WorkstationSession.computeKlmGuiTicks(1));
+        assertEquals(40, WorkstationSession.computeKlmGuiTicks(10));
+        assertEquals(91, WorkstationSession.computeKlmGuiTicks(27));
+
+        // 5. ChannelArbiter runtime channel ownership guard
+        ChannelArbiter arbiter = new ChannelArbiter();
+        assertNull(arbiter.getActiveExecutingChannel());
+        assertFalse(arbiter.selectHotbarSlot(null, 0));
+        ChannelArbiter.Channel[] observedDuringMove = {null};
+        ChannelArbiter.Channel[] observedDuringMain = {null};
+        arbiter.beginTick();
+        arbiter.submit(ChannelArbiter.Channel.MOVE, 50, 0, "test_move",
+            () -> observedDuringMove[0] = arbiter.getActiveExecutingChannel());
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 50, 0, "test_main",
+            () -> observedDuringMain[0] = arbiter.getActiveExecutingChannel());
+        arbiter.commit();
+        assertEquals(ChannelArbiter.Channel.MOVE, observedDuringMove[0]);
+        assertEquals(ChannelArbiter.Channel.MAINHAND, observedDuringMain[0]);
+        assertNull(arbiter.getActiveExecutingChannel());
+
+        // 6. BridgeServer safe JSON primitive parsing & bounded line reader
+        JsonObject hostile = BridgeServer.parseBridgeFrame("{\"type\":{\"nested\":1},\"token\":[\"a\"],\"lifeEpoch\":{\"bad\":true}}");
+        assertNotNull(hostile);
+        assertEquals("", BridgeServer.getStr(hostile, "type", ""));
+        assertEquals("", BridgeServer.getStr(hostile, "token", ""));
+        assertNull(BridgeServer.getLongOrNull(hostile, "lifeEpoch"));
+        assertNull(BridgeServer.parseBridgeFrame("[1,2,3]"));
+
+        try (var br = new java.io.BufferedReader(new java.io.StringReader("hello\r\nworld\n"))) {
+            assertEquals("hello", BridgeServer.readBoundedLine(br, 64));
+            assertEquals("world", BridgeServer.readBoundedLine(br, 64));
+            assertNull(BridgeServer.readBoundedLine(br, 64));
+        }
+        try (var br = new java.io.BufferedReader(new java.io.StringReader("0123456789ABCDEF\n"))) {
+            assertThrows(java.io.IOException.class, () -> BridgeServer.readBoundedLine(br, 8));
+        }
+
+        // 7. BridgeServer least-privilege admin command allowlist
+        List<String> allow = AgentConfig.DEFAULT_ALLOWED_ADMIN_COMMANDS;
+        assertTrue(BridgeServer.isAllowedAdminCommand("tp @s 0 64 0", allow));
+        assertTrue(BridgeServer.isAllowedAdminCommand("/time set day", allow));
+        assertTrue(BridgeServer.isAllowedAdminCommand("minecraft:weather clear", allow));
+        assertTrue(BridgeServer.isAllowedAdminCommand("lumina status", allow));
+        assertFalse(BridgeServer.isAllowedAdminCommand("stop", allow));
+        assertFalse(BridgeServer.isAllowedAdminCommand("/op EvilUser", allow));
+        assertFalse(BridgeServer.isAllowedAdminCommand("ban Player1", allow));
+        assertFalse(BridgeServer.isAllowedAdminCommand("execute as @a run stop", allow));
+        assertFalse(BridgeServer.isAllowedAdminCommand("function evil:exploit", allow));
+        assertFalse(BridgeServer.isAllowedAdminCommand("save-off", allow));
+        assertFalse(BridgeServer.isAllowedAdminCommand("tp 0 64 0\nstop", allow));
+        assertFalse(BridgeServer.isAllowedAdminCommand("   ", allow));
+    }
 }

@@ -1305,7 +1305,7 @@ public final class MovementExecutor {
         bot.zza = forwardInput;
         bot.xxa = strafeInput;
         bot.setShiftKeyDown(sneak);
-        bot.setSprinting(sprint && !sneak && forwardInput > 0.55f);
+        bot.setSprinting(sprint && !sneak && !bot.isUsingItem() && forwardInput > 0.55f);
     }
 
     private void dispatch(

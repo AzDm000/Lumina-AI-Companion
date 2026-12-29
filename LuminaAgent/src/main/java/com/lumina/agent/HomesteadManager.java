@@ -1504,6 +1504,80 @@ public final class HomesteadManager {
         container.setChanged();
     }
 
+    /**
+     * KLM-GOMS Single-Stack Paced Storage Deposit/Rescue Step (1 stack per 3-tick human Shift-click beat):
+     * Returns {@code true} if a stack was shifted and more surplus/valuables may remain; {@code false} when done.
+     */
+    public synchronized boolean depositOneSurplusStackIntoOpenedStorage(
+        AgentPlayer bot, @Nullable BlockPos cp, Container container
+    ) {
+        Inventory inv = bot.getInventory();
+        Set<Integer> keepSlots = computeEssentialCarrySlots(bot);
+        double fullness = CompanionDirector.computeInventoryFullnessPressure(bot);
+        double distrust = DATA.storageTrustDeficit;
+
+        for (int i = 0; i < 36; i++) {
+            if (keepSlots.contains(i)) continue;
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty()) continue;
+            if (evaluateDepositUtility(st, Math.max(0.55, fullness), distrust) <= 0.15) continue;
+            if (insertIntoContainer(container, st)) {
+                container.setChanged();
+                return true;
+            }
+        }
+        if (distrust >= 0.45) {
+            for (int s = 0; s < container.getContainerSize(); s++) {
+                ItemStack st = container.getItem(s);
+                if (st.isEmpty()) continue;
+                if (itemRarityValue(st) >= 2.5) {
+                    ItemStack copy = st.copy();
+                    int before = copy.getCount();
+                    if (inv.add(copy)) {
+                        container.setItem(s, ItemStack.EMPTY);
+                        container.setChanged();
+                        return true;
+                    } else if (copy.getCount() < before) {
+                        container.setItem(s, copy);
+                        container.setChanged();
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Finalizes a paced storage deposit session: syncs L3 belief ledger and overflow telemetry before closing menu. */
+    public synchronized void finishPacedStorageDepositSession(
+        AgentPlayer bot, @Nullable BlockPos cp, Container container
+    ) {
+        container.setChanged();
+        if (cp != null) {
+            syncOpenedStorageLedger(cp, container);
+        } else {
+            syncOpenedChestLedger(container);
+        }
+        boolean hitFullOnSurplus = hasValuableSurplusWorthStoring(bot)
+            && container.getContainerSize() > 0
+            && isContainerFull(container);
+        if (hitFullOnSurplus && selectBestDepositStoragePos(cp != null ? Set.of(cp) : Set.of()) == null) {
+            storageOverflowDetected = true;
+        } else if (!hitFullOnSurplus && getBelievedStorageOccupancy() < 0.78) {
+            storageOverflowDetected = false;
+        }
+        AgentTelemetryProbe.record("HOMESTEAD", "L3_DEPOSIT", 500L,
+            "occ=" + String.format("%.2f", getBelievedStorageOccupancy()) + " distrust=" + String.format("%.2f", DATA.storageTrustDeficit));
+    }
+
+    private static boolean isContainerFull(Container container) {
+        for (int s = 0; s < container.getContainerSize(); s++) {
+            if (container.getItem(s).isEmpty()) return false;
+        }
+        return true;
+    }
+
     public synchronized int depositSurplusIntoOpenedChest(AgentPlayer bot, Container container) {
         BlockPos cp = getOwnedChestPos();
         return depositSurplusIntoOpenedStorage(bot, cp, container);
@@ -2481,12 +2555,16 @@ public final class HomesteadManager {
                         return true;
                     }
                     if (botInside) {
-                        // Vanilla teleport escape check: Chorus Fruit!
+                        // Vanilla teleport escape check: Chorus Fruit (arbitrated via MAINHAND channel!)
                         int chorusSlot = findItemInInventory(bot.getInventory(), s -> s.is(Items.CHORUS_FRUIT));
                         if (chorusSlot >= 0) {
                             if (chorusSlot < 9) {
-                                bot.getInventory().selected = chorusSlot;
-                                bot.startUsingItem(InteractionHand.MAIN_HAND);
+                                final int useChorus = chorusSlot;
+                                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 88, 6, "chorus_escape", true, () -> {
+                                    if (arbiter.selectHotbarSlot(bot, useChorus)) {
+                                        bot.startUsingItem(InteractionHand.MAIN_HAND);
+                                    }
+                                });
                                 lastBuildStepMadeRealProgress = true;
                             } else {
                                 bot.getController().getLoadoutPrep().requestSlotFetch(chorusSlot);
@@ -3204,14 +3282,16 @@ public final class HomesteadManager {
                 WorkstationSession ws = bot.getController().getWorkstationSession();
                 double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
                 WorkstationSession.Status wsSt = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(activeSink)) <= reachSq
-                    ? ws.tickMenuInteraction(
-                        level, bot, activeSink, bot.getController().getGaze(), arbiter, "migration_unload_dst",
-                        WorkstationSession.computeDwellTicks(3),
+                    ? ws.tickPacedMenuInteraction(
+                        level, bot, activeSink, bot.getController().getGaze(), arbiter, "migration_unload_dst", 27,
                         () -> {
                             Container c = openAndAuditOwnedStorage(bot, activeSink);
                             if (c == null) return false;
-                            depositSurplusIntoOpenedStorage(bot, activeSink, c);
-                            return true;
+                            return depositOneSurplusStackIntoOpenedStorage(bot, activeSink, c);
+                        },
+                        () -> {
+                            Container c = openAndAuditOwnedStorage(bot, activeSink);
+                            if (c != null) finishPacedStorageDepositSession(bot, activeSink, c);
                         }
                     )
                     : WorkstationSession.Status.NEED_APPROACH;
@@ -3416,14 +3496,16 @@ public final class HomesteadManager {
                 WorkstationSession ws = bot.getController().getWorkstationSession();
                 double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
                 WorkstationSession.Status wsSt = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(sink)) <= reachSq
-                    ? ws.tickMenuInteraction(
-                        level, bot, sink, bot.getController().getGaze(), arbiter, "relocate_deposit_new",
-                        WorkstationSession.computeDwellTicks(2),
+                    ? ws.tickPacedMenuInteraction(
+                        level, bot, sink, bot.getController().getGaze(), arbiter, "relocate_deposit_new", 27,
                         () -> {
                             Container newCont = openAndAuditOwnedStorage(bot, sink);
                             if (newCont == null) return false;
-                            depositSurplusIntoOpenedStorage(bot, sink, newCont);
-                            return true;
+                            return depositOneSurplusStackIntoOpenedStorage(bot, sink, newCont);
+                        },
+                        () -> {
+                            Container newCont = openAndAuditOwnedStorage(bot, sink);
+                            if (newCont != null) finishPacedStorageDepositSession(bot, sink, newCont);
                         }
                     )
                     : WorkstationSession.Status.NEED_APPROACH;

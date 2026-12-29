@@ -1,5 +1,6 @@
 package com.lumina.agent;
 
+import net.minecraft.world.InteractionHand;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.EnumMap;
@@ -48,6 +49,7 @@ public final class ChannelArbiter {
     private final Map<Channel, Integer> executedPriority = new EnumMap<>(Channel.class);
     private final Map<Channel, String> executedOwner = new EnumMap<>(Channel.class);
     private boolean committing = false;
+    @Nullable private Channel activeExecutingChannel = null;
 
     public void beginTick() {
         pending.clear();
@@ -141,7 +143,47 @@ public final class ChannelArbiter {
             ls.priority = winner.basePriority;
             ls.remainingTicks = Math.max(ls.remainingTicks, winner.lockTicks);
         }
-        winner.action.run();
+        activeExecutingChannel = ch;
+        try {
+            winner.action.run();
+        } finally {
+            activeExecutingChannel = null;
+        }
+    }
+
+    /** Returns the channel currently executing inside {@link #commit()}, or {@code null} outside commit. */
+    @Nullable
+    public Channel getActiveExecutingChannel() {
+        return activeExecutingChannel;
+    }
+
+    /** Runtime channel-gated hotbar selector: only mutates {@code inv.selected} when MAINHAND/OFFHAND owns commit. */
+    public boolean selectHotbarSlot(AgentPlayer bot, int slot) {
+        if (bot == null || slot < 0 || slot >= 9) return false;
+        if (activeExecutingChannel != Channel.MAINHAND && activeExecutingChannel != Channel.OFFHAND) {
+            return false;
+        }
+        bot.getInventory().selected = slot;
+        return true;
+    }
+
+    /** Runtime channel-gated mainhand swing: only swings when MAINHAND owns commit. */
+    public boolean swingMainHand(AgentPlayer bot) {
+        if (bot == null || activeExecutingChannel != Channel.MAINHAND) {
+            return false;
+        }
+        bot.swing(InteractionHand.MAIN_HAND, true);
+        return true;
+    }
+
+    /** Runtime channel-gated movement posture actuator: only mutates sprint/sneak when MOVE owns commit. */
+    public boolean applyMovePosture(AgentPlayer bot, boolean sprint, boolean sneak) {
+        if (bot == null || activeExecutingChannel != Channel.MOVE) {
+            return false;
+        }
+        bot.setShiftKeyDown(sneak);
+        bot.setSprinting(sprint && !sneak && !bot.isUsingItem());
+        return true;
     }
 
     @Nullable

@@ -46,44 +46,42 @@ public final class InventoryManager {
     }
 
     /**
-     * Finds an item matching `query` across all 36 slots and promotes it into hotbar if needed.
-     * Returns hotbar slot (0..8), or -1 if not found.
+     * Pure read-only lookup for an item matching {@code query}: checks hotbar (0..8) first, then L2 (9..35).
+     * Never mutates {@code inv.selected}, sprint posture, or swaps L2 slots at 0-tick!
      */
-    public static int selectItemByKeyword(AgentPlayer bot, String query) {
-        if (query == null || query.isBlank()) return -1;
+    public static int findItemSlotByKeyword(Inventory inv, String query) {
+        if (inv == null || query == null || query.isBlank()) return -1;
         String q = query.trim().toLowerCase().replace("minecraft:", "");
-        Inventory inv = bot.getInventory();
         for (int i = 0; i < 9; i++) {
             ItemStack st = inv.getItem(i);
             if (!st.isEmpty()) {
                 String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath().toLowerCase();
-                if (id.equals(q) || id.contains(q)) {
-                    inv.selected = i;
-                    return i;
-                }
+                if (id.equals(q) || id.contains(q)) return i;
             }
-        }
-        var ctrl = bot.getController();
-        if (ctrl.getActiveBehavior() == AgentController.ActiveBehavior.COMBAT
-            && ctrl.getActiveCombatEntity() != null
-            && bot.distanceTo(ctrl.getActiveCombatEntity()) < 7.0f) {
-            return -1; // Cannot open backpack GUI in tight melee; LoadoutPrepPlanner handles safe windows
         }
         for (int i = 9; i < 36; i++) {
             ItemStack st = inv.getItem(i);
             if (!st.isEmpty()) {
                 String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath().toLowerCase();
-                if (id.equals(q) || id.contains(q)) {
-                    bot.setSprinting(false);
-                    bot.zza = 0.0f;
-                    bot.xxa = 0.0f;
-                    int hotbarSlot = findSpareHotbarSlot(inv, 5);
-                    swapSlots(inv, hotbarSlot, i);
-                    inv.selected = hotbarSlot;
-                    return hotbarSlot;
-                }
+                if (id.equals(q) || id.contains(q)) return i;
             }
         }
+        return -1;
+    }
+
+    /**
+     * Fair hotbar-only selector (intended to be called inside a ChannelArbiter MAINHAND callback).
+     * If the item is currently in L2 backpack (9..35), queues a safe-window E-key fetch via LoadoutPrepPlanner
+     * instead of performing a 0-tick WORLD swap or bypassing MOVE/MAINHAND arbitration!
+     */
+    public static int selectItemByKeyword(AgentPlayer bot, String query) {
+        int slot = findItemSlotByKeyword(bot.getInventory(), query);
+        if (slot < 0) return -1;
+        if (slot < 9) {
+            bot.getInventory().selected = slot;
+            return slot;
+        }
+        bot.getController().getLoadoutPrep().requestSlotFetch(slot);
         return -1;
     }
 

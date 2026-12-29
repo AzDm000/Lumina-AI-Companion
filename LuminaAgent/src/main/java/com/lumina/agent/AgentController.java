@@ -246,6 +246,9 @@ public final class AgentController {
     private int bucketRefillCooldown = 0;
     @Nullable private BlockPos fireWaterPickupPos = null;
     private int fireWaterPickupDelay = 0;
+    private int fireWaterPickupRetries = 0;
+    @Nullable private BlockPos drainSessionPos = null;
+    private int drainSessionStartFp = 0;
 
     @Nullable private BlockPos forageBerryPos = null;
     private int forageBerryTimeout = 0;
@@ -496,15 +499,18 @@ public final class AgentController {
     @Nullable private PendingUseItemAction pendingUseItemAction = null;
 
     /**
-     * Vanilla-fair item use: schedules eating or queues an arbitrated LOOK+MAINHAND use action inside tick()
-     * (never bypasses ChannelArbiter or gaze alignment from asynchronous Bridge RPC threads!).
+     * Vanilla-fair item use: purely schedules eating or queues an arbitrated LOOK+MAINHAND use action inside tick()
+     * (never mutates hotbar selection, sprint posture, or L2 slots from asynchronous Bridge RPC threads!).
      */
     public String useItemByKeyword(String itemQuery, @Nullable BlockPos targetPos, int count) {
-        int slot = InventoryManager.selectItemByKeyword(bot, itemQuery);
+        int slot = InventoryManager.findItemSlotByKeyword(bot.getInventory(), itemQuery);
         if (slot < 0) return "item_not_found:" + itemQuery;
+        if (slot >= 9) {
+            loadoutPrep.requestSlotFetch(slot);
+        }
 
         int repeat = Math.max(1, Math.min(count, 4));
-        ItemStack stack = bot.getMainHandItem();
+        ItemStack stack = bot.getInventory().getItem(slot);
 
         if (targetPos == null && stack.has(DataComponents.FOOD)) {
             if (bot.getFoodData().getFoodLevel() >= 20 && bot.getHealth() >= bot.getMaxHealth()) {
@@ -522,11 +528,11 @@ public final class AgentController {
             if (!CompatBridge.canInteractBlockInClaim(bot, targetPos)) {
                 return "denied_by_flan_claim";
             }
-            this.pendingUseItemAction = new PendingUseItemAction(itemQuery, targetPos.immutable(), repeat, 30);
+            this.pendingUseItemAction = new PendingUseItemAction(itemQuery, targetPos.immutable(), repeat, 60);
             return "queued_use_on_block_x" + repeat;
         }
 
-        this.pendingUseItemAction = new PendingUseItemAction(itemQuery, null, repeat, 30);
+        this.pendingUseItemAction = new PendingUseItemAction(itemQuery, null, repeat, 60);
         return "queued_use_x" + repeat;
     }
 
@@ -537,9 +543,19 @@ public final class AgentController {
             this.pendingUseItemAction = null;
             return;
         }
+        int foundSlot = InventoryManager.findItemSlotByKeyword(bot.getInventory(), act.itemQuery());
+        if (foundSlot < 0) {
+            this.pendingUseItemAction = null;
+            return;
+        }
         this.pendingUseItemAction = new PendingUseItemAction(
             act.itemQuery(), act.targetPos(), act.remainingUses(), act.ttlTicks() - 1
         );
+        if (foundSlot >= 9) {
+            // Wait for LoadoutPrepPlanner E-key safe-window promotion into L1 hotbar!
+            loadoutPrep.requestSlotFetch(foundSlot);
+            return;
+        }
         ServerLevel level = bot.serverLevel();
         BlockPos aimBlock = act.targetPos() != null
             ? act.targetPos()
@@ -548,16 +564,16 @@ public final class AgentController {
             ? Vec3.atCenterOf(aimBlock)
             : Vec3.atCenterOf(aimBlock.above());
 
+        final int hotSlot = foundSlot;
         arbiter.submit(ChannelArbiter.Channel.LOOK, 74, 1, "use_item_look",
             () -> gaze.trackPoint(bot, aimVec, 1.25f, false));
         arbiter.submit(ChannelArbiter.Channel.MAINHAND, 74, 1, "use_item_act", true, () -> {
             if (!GazeController.isLookAligned(bot, aimVec, 28.0f)) return;
-            int slot = InventoryManager.selectItemByKeyword(bot, act.itemQuery());
-            if (slot < 0 || bot.getMainHandItem().isEmpty()) {
+            if (!arbiter.selectHotbarSlot(bot, hotSlot) || bot.getMainHandItem().isEmpty()) {
                 this.pendingUseItemAction = null;
                 return;
             }
-            bot.swing(InteractionHand.MAIN_HAND, true);
+            arbiter.swingMainHand(bot);
             boolean consumed;
             if (act.targetPos() != null) {
                 BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(act.targetPos()).add(0, 0.5, 0), Direction.UP, act.targetPos(), false);
@@ -1395,19 +1411,26 @@ public final class AgentController {
             return;
         }
         if (target.isFluidSource) {
-            int emptySlot = InventoryManager.findEmptyBucketInHotbar(bot.getInventory());
-            if (emptySlot >= 0) {
-                arbiter.submit(ChannelArbiter.Channel.LOOK, 70, 1, "cleanup_fluid_look",
-                    () -> gaze.trackPoint(bot, Vec3.atCenterOf(pos), 1.0f, false));
-                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 70, 1, "cleanup_fluid", true, () -> {
-                    bot.getInventory().selected = emptySlot;
-                    bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
-                    bot.swing(InteractionHand.MAIN_HAND, true);
-                    EphemeralBlockTracker.markRemoved(level, pos);
-                });
+            if (!FallMitigation.isFluidSourcePresent(level, pos)) {
+                EphemeralBlockTracker.markRemoved(level, pos);
                 return;
             }
-            EphemeralBlockTracker.markRemoved(level, pos);
+            int emptySlot = InventoryManager.findEmptyBucketInHotbar(bot.getInventory());
+            if (emptySlot < 0) {
+                // Request E-key L2->L1 fetch if an empty bucket is in backpack; NEVER silently erase tracked fluid!
+                int l2Bucket = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.BUCKET));
+                if (l2Bucket >= 9) {
+                    loadoutPrep.requestSlotFetch(l2Bucket);
+                }
+                return;
+            }
+            arbiter.submit(ChannelArbiter.Channel.LOOK, 70, 1, "cleanup_fluid_look",
+                () -> gaze.trackPoint(bot, Vec3.atCenterOf(pos), 1.0f, false));
+            arbiter.submit(ChannelArbiter.Channel.MAINHAND, 70, 1, "cleanup_fluid", true, () -> {
+                if (FallMitigation.tryScoopFluidSource(bot, level, pos, emptySlot)) {
+                    EphemeralBlockTracker.markRemoved(level, pos);
+                }
+            });
             return;
         }
 
@@ -1466,15 +1489,17 @@ public final class AgentController {
         }
         if (!hasItems) return false;
 
-        final boolean[] movedAny = {false};
-        final boolean[] stillHasItems = {false};
-        WorkstationSession.Status wsStatus = workstationSession.tickMenuInteraction(
-            level, bot, pos, gaze, arbiter, owner,
-            WorkstationSession.computeDwellTicks(2),
+        if (!pos.equals(drainSessionPos)) {
+            drainSessionPos = pos.immutable();
+            drainSessionStartFp = invFp;
+        }
+        WorkstationSession.Status wsStatus = workstationSession.tickPacedMenuInteraction(
+            level, bot, pos, gaze, arbiter, owner, 27,
             () -> {
                 BlockEntity curBe = level.getBlockEntity(pos);
                 if (!(curBe instanceof Container c)) return false;
                 int nSlots = (curBe instanceof AbstractFurnaceBlockEntity) ? 3 : c.getContainerSize();
+                boolean movedOne = false;
                 for (int s = 0; s < nSlots; s++) {
                     ItemStack st = c.getItem(s);
                     if (st.isEmpty()) continue;
@@ -1483,24 +1508,32 @@ public final class AgentController {
                     ItemStack copy = st.copy();
                     if (bot.getInventory().add(copy)) {
                         c.setItem(s, ItemStack.EMPTY);
-                        movedAny[0] = true;
-                    } else {
+                        movedOne = true;
+                        break;
+                    } else if (copy.getCount() < beforeCount) {
                         c.setItem(s, copy);
-                        if (copy.getCount() < beforeCount) movedAny[0] = true;
-                        stillHasItems[0] = true;
+                        movedOne = true;
+                        break;
                     }
                 }
-                c.setChanged();
-
-                // Inherited PlayerInventoryOps inside open CONTAINER_MENU:
-                // Piggyback L2 -> L1 swap of the optimal mining tool (e.g. Pickaxe for Furnace) before closing!
+                if (movedOne) {
+                    c.setChanged();
+                }
+                if (!movedOne) return false;
+                // Check whether another non-empty slot remains to shift on the next 3-tick KLM step
+                for (int s = 0; s < nSlots; s++) {
+                    if (!c.getItem(s).isEmpty()) return true;
+                }
+                return false;
+            },
+            () -> {
+                // Inherited PlayerInventoryOps inside still-open CONTAINER_MENU:
+                // Piggyback L2 -> L1 swap of optimal mining tool (e.g. Pickaxe for Furnace) before closing!
                 BlockState targetState = level.getBlockState(pos);
                 MovementPhysics.MiningOption toolOpt = MovementPhysics.evaluateBestMiningTool(bot, level, pos, targetState);
                 if (toolOpt.bestToolSlot() >= 9) {
-                    int hotSlot = HomesteadManager.promoteToHotbar(bot.getInventory(), toolOpt.bestToolSlot());
-                    bot.getInventory().selected = hotSlot;
+                    HomesteadManager.promoteToHotbar(bot.getInventory(), toolOpt.bestToolSlot());
                 }
-                return true;
             }
         );
         if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
@@ -1512,11 +1545,24 @@ public final class AgentController {
         }
         if (wsStatus == WorkstationSession.Status.COMPLETED) {
             int postFp = computeInventoryFingerprint(bot.getInventory());
-            drainExhaustionGuard.recordCompletedPass(pos, movedAny[0], stillHasItems[0], postFp);
-            // If items moved AND more remain, allow another drain pass; if empty or genuinely full, proceed to mine!
-            return stillHasItems[0] && movedAny[0];
+            boolean movedAny = postFp != drainSessionStartFp;
+            boolean stillHasItems = false;
+            BlockEntity postBe = level.getBlockEntity(pos);
+            if (postBe instanceof Container postCont) {
+                int postSlots = (postBe instanceof AbstractFurnaceBlockEntity) ? 3 : postCont.getContainerSize();
+                for (int s = 0; s < postSlots; s++) {
+                    if (!postCont.getItem(s).isEmpty()) {
+                        stillHasItems = true;
+                        break;
+                    }
+                }
+            }
+            drainExhaustionGuard.recordCompletedPass(pos, movedAny, stillHasItems, postFp);
+            drainSessionPos = null;
+            return stillHasItems && movedAny;
         }
         // Status.FAILED (e.g. combat hurtTime interruption or pushed away): NEVER mark exhausted!
+        drainSessionPos = null;
         // Yield cleanly so combat/recovery runs and next resume re-opens & drains cleanly!
         return true;
     }
@@ -1898,8 +1944,13 @@ public final class AgentController {
                         BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(belowPos).add(0, 0.5, 0), Direction.UP, belowPos, false);
                         bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
                         bot.swing(InteractionHand.MAIN_HAND, true);
+                        BlockState afterWater = level.getBlockState(feetPos);
+                        if (FallMitigation.isFluidSourcePresent(level, feetPos)) {
+                            EphemeralBlockTracker.recordPlacedBlock(level, feetPos, afterWater, "fire_douse");
+                        }
                         fireWaterPickupPos = feetPos.immutable();
                         fireWaterPickupDelay = 8;
+                        fireWaterPickupRetries = 0;
                     });
                 }
             }
@@ -2012,10 +2063,18 @@ public final class AgentController {
         if (fireWaterPickupPos == null || --fireWaterPickupDelay > 0) return;
         ServerLevel level = bot.serverLevel();
         BlockPos pos = fireWaterPickupPos;
-        fireWaterPickupPos = null;
 
+        if (!FallMitigation.isFluidSourcePresent(level, pos)) {
+            EphemeralBlockTracker.markRemoved(level, pos);
+            fireWaterPickupPos = null;
+            fireWaterPickupRetries = 0;
+            return;
+        }
         double reach = MovementPhysics.BLOCK_INTERACT_REACH;
-        if (!Pathfinder.isWater(level, pos) || bot.position().distanceToSqr(Vec3.atCenterOf(pos)) > reach * reach) {
+        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos)) > reach * reach || ++fireWaterPickupRetries > 20) {
+            // Abandon immediate pickup loop but leave EphemeralBlockTracker intact for Leave-No-Trace!
+            fireWaterPickupPos = null;
+            fireWaterPickupRetries = 0;
             return;
         }
         int emptySlot = InventoryManager.findEmptyBucketInHotbar(bot.getInventory());
@@ -2024,9 +2083,11 @@ public final class AgentController {
         arbiter.submit(ChannelArbiter.Channel.LOOK, 91, 1, "fire_pickup_look",
             () -> gaze.trackPoint(bot, Vec3.atCenterOf(pos), 1.35f, false));
         arbiter.submit(ChannelArbiter.Channel.MAINHAND, 91, 1, "fire_pickup", true, () -> {
-            bot.getInventory().selected = emptySlot;
-            bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
-            bot.swing(InteractionHand.MAIN_HAND, true);
+            if (FallMitigation.tryScoopFluidSource(bot, level, pos, emptySlot)) {
+                EphemeralBlockTracker.markRemoved(level, pos);
+                fireWaterPickupPos = null;
+                fireWaterPickupRetries = 0;
+            }
         });
     }
 
@@ -2764,17 +2825,19 @@ public final class AgentController {
     private void tryOpenDoorOrGate(BlockPos pos) {
         ServerLevel level = bot.serverLevel();
         if (!CompatBridge.canUseDoorInClaim(bot, pos)) return;
-        if (arbiter.isChannelBlocked(ChannelArbiter.Channel.MAINHAND, 50, "move_door")) return;
         BlockState state = level.getBlockState(pos);
         boolean openable = (state.getBlock() instanceof DoorBlock door && door.type().canOpenByHand() && !state.getValue(DoorBlock.OPEN))
             || (state.getBlock() instanceof FenceGateBlock && !state.getValue(FenceGateBlock.OPEN))
             || (Pathfinder.isHandOpenableTrapdoor(state) && state.getValue(TrapDoorBlock.OPEN));
-        if (openable) {
-            if (!GazeController.isLookAligned(bot, Vec3.atCenterOf(pos), 55.0f)) return;
+        if (!openable) return;
+        final BlockPos doorPos = pos.immutable();
+        final Vec3 doorCenter = Vec3.atCenterOf(doorPos);
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 50, 1, "move_door", true, () -> {
+            if (!GazeController.isLookAligned(bot, doorCenter, 55.0f)) return;
             bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND,
-                new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false));
-            bot.swing(InteractionHand.MAIN_HAND, true);
-        }
+                new BlockHitResult(doorCenter, Direction.UP, doorPos, false));
+            arbiter.swingMainHand(bot);
+        });
     }
 
     void tryDeployBoatInWater(BlockPos dest) {
