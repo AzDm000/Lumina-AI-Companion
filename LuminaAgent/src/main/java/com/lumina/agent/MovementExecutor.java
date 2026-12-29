@@ -505,14 +505,21 @@ public final class MovementExecutor {
         AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
         ChannelArbiter arbiter, String owner, boolean autonomous
     ) {
-        return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, true, -1);
+        return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, true, -1, null);
     }
 
     public boolean tickProgressiveMineBlock(
         AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
         ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool
     ) {
-        return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, autoSelectBestTool, -1);
+        return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, autoSelectBestTool, -1, null);
+    }
+
+    public boolean tickProgressiveMineBlock(
+        AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
+        ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool, int forcedHotbarSlot
+    ) {
+        return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, autoSelectBestTool, forcedHotbarSlot, null);
     }
 
     /**
@@ -534,7 +541,8 @@ public final class MovementExecutor {
 
     public boolean tickProgressiveMineBlock(
         AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
-        ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool, int forcedHotbarSlot
+        ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool,
+        int forcedHotbarSlot, @Nullable Runnable onBreakCommitted
     ) {
         BlockState state = level.getBlockState(targetPos);
         if (state.isAir()) {
@@ -628,6 +636,9 @@ public final class MovementExecutor {
                     bot.getController().getWorldView().onObservedBlockMutated(level, targetPos);
                     if (autonomous && bot.getController().getWorldView().checkMiningIntrusion(level, targetPos)) {
                         tryImmediateIntrusionPatch(bot, level, targetPos, brokenBlock);
+                    }
+                    if (onBreakCommitted != null) {
+                        onBreakCommitted.run();
                     }
                 }
             }

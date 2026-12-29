@@ -966,5 +966,13 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(uFarChopped < 0.22, "Tree 60m away must expire cleanly (" + uFarChopped + ")");
         assertTrue(uStaleChopped < 0.22, "Tree paused for 4 minutes must expire cleanly (" + uStaleChopped + ")");
         assertTrue(uFarUntouched < 0.22, "Untouched tree 26m away after 45s should not force backtracking (" + uFarUntouched + ")");
+
+        // 4. Wall-pocket / eye-height ore drop collection reach (feet dist 2.66m vs eye dist 1.61m)
+        var feet = new net.minecraft.world.phys.Vec3(0.0, 64.0, 0.0);
+        var eye = new net.minecraft.world.phys.Vec3(0.0, 65.62, 0.0);
+        var wallPocketDrop = new net.minecraft.world.phys.Vec3(1.5, 66.2, 0.0);
+        assertTrue(feet.distanceTo(wallPocketDrop) > 2.35, "Feet-only distance misses elevated wall-pocket ore drop");
+        assertTrue(AutonomyEngine.computeDropCollectionReachDist(feet, eye, wallPocketDrop) <= 2.35,
+            "Eye-inclusive drop reach must cover elevated 1x1 wall-pocket ore drops");
     }
 }

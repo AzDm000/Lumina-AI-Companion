@@ -525,8 +525,9 @@ public final class AutonomyEngine {
             return Math.max(0.42, Math.min(0.54, activeProject.utility() + 0.05));
         }
 
-        // Resumable paused tree session or RAII replant finalizer completes promptly after combat!
-        if (treeSession.hasResumableOrFinalizerWork(level, bot, System.currentTimeMillis())) {
+        // Resumable paused tree session, RAII replant finalizer, or active self-harvest drop sweep completes promptly!
+        if (treeSession.hasResumableOrFinalizerWork(level, bot, System.currentTimeMillis())
+            || (pendingLootSweepTicks > 0 && recentSelfHarvestPos != null)) {
             return 0.46;
         }
 
@@ -1569,8 +1570,16 @@ public final class AutonomyEngine {
     }
 
     /**
+     * Effective pickup reach distance using both feet and eye positions so drops sitting inside
+     * eye-height 1x1 wall pockets (common after wall/ceiling iron/coal mining) are collected reliably.
+     */
+    static double computeDropCollectionReachDist(Vec3 feetPos, Vec3 eyePos, Vec3 dropPos) {
+        return Math.min(feetPos.distanceTo(dropPos), eyePos.distanceTo(dropPos));
+    }
+
+    /**
      * Actively walks over and collects drops spawned by Deepseek's own mining/tree-felling/fishing
-     * (handles vanilla's 10-tick pickupDelay and invokes L2 clutter eviction if 36/36 full!).
+     * (handles vanilla's 10-tick pickupDelay, wall-pocket ore ledges, and L2 clutter eviction if 36/36 full!).
      */
     private boolean tickCollectOwnHarvestDrops(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
@@ -1603,7 +1612,8 @@ public final class AutonomyEngine {
                 return false;
             }
         }
-        if (bot.distanceTo(nearest) <= 2.2) {
+        double dropReach = computeDropCollectionReachDist(bot.position(), bot.getEyePosition(), nearest.position());
+        if (dropReach <= 2.35) {
             if (!nearest.hasPickUpDelay()) {
                 nearest.playerTouch(bot);
             }
@@ -1620,7 +1630,9 @@ public final class AutonomyEngine {
             arbiter.submit(ChannelArbiter.Channel.LOOK, 50, 0, "look_water_drop",
                 () -> bot.getController().getGaze().trackPoint(bot, nearest.position().add(0, 0.2, 0), 0.7f, false));
         } else {
-            moveExec.tickNavigate(bot, nearest.blockPosition(), 1.1, false, false, false, 0.90, false, fallMit, arbiter);
+            // StandPoint.near handles drops resting inside unstandable 1x1 wall pockets or overhead ore ledges!
+            moveExec.tickNavigate(bot, NavigationGoal.StandPoint.near(nearest.blockPosition(), 1.4),
+                false, false, false, 0.90, false, fallMit, arbiter);
         }
         markProgress();
         return true;
@@ -1893,23 +1905,24 @@ public final class AutonomyEngine {
                 activeOreOrRockPos = null;
                 return;
             }
-            BlockState preBreakOre = level.getBlockState(activeOreOrRockPos);
-            int prevInvTotal = countTotalInventoryItems(bot.getInventory());
-            moveExec.tickProgressiveMineBlock(bot, level, gaze, activeOreOrRockPos, arbiter, "autonomy_cave_mine", true);
-            if (level.getBlockState(activeOreOrRockPos).isAir()) {
-                recordSelfHarvestSpot(activeOreOrRockPos);
-                recordPendingHarvestAttribution(level, activeOreOrRockPos, preBreakOre, prevInvTotal);
-                pickupDropsAround(level, bot, activeOreOrRockPos, 3.2);
+            final BlockPos minedOrePos = activeOreOrRockPos.immutable();
+            final BlockState preBreakOre = level.getBlockState(minedOrePos);
+            final int prevInvTotal = countTotalInventoryItems(bot.getInventory());
+            final String wantedName = wanted.name();
+            moveExec.tickProgressiveMineBlock(bot, level, gaze, minedOrePos, arbiter, "autonomy_cave_mine", true, true, -1, () -> {
+                recordSelfHarvestSpot(minedOrePos, 6.5, 52);
+                recordPendingHarvestAttribution(level, minedOrePos, preBreakOre, prevInvTotal);
+                pickupDropsAround(level, bot, minedOrePos, 3.2);
                 AgentTelemetryProbe.record("AUTONOMY", "CAVE_MINE_EXPOSED", 800L,
-                    "res=" + wanted.name() + " pos=" + activeOreOrRockPos.toShortString());
-                activeOreOrRockPos = null;
+                    "res=" + wantedName + " pos=" + minedOrePos.toShortString());
+                if (minedOrePos.equals(activeOreOrRockPos)) activeOreOrRockPos = null;
                 markProgress();
                 // Complete standalone cave expedition once a healthy haul of iron ore / raw iron is collected
                 if (activeProject != null && activeProject.kind() == ProjectKind.CAVE_EXPEDITION
                     && countSmeltableIronCarried(bot.getInventory()) >= 8) {
                     completeCurrentProject(bot, 0.55);
                 }
-            }
+            });
             return;
         }
 
@@ -2290,12 +2303,12 @@ public final class AutonomyEngine {
             moveExec.tickNavigate(bot, escapeSupplyRockPos, 2.2, false, false, true, 0.88, false, fallMit, arbiter);
             return true;
         }
-        moveExec.tickProgressiveMineBlock(bot, level, gaze, escapeSupplyRockPos, arbiter, "escape_self_supply_block", true);
-        if (level.getBlockState(escapeSupplyRockPos).isAir()) {
-            recordSelfHarvestSpot(escapeSupplyRockPos, 4.5, 24);
-            pickupDropsAround(level, bot, escapeSupplyRockPos, 3.0);
-            escapeSupplyRockPos = null;
-        }
+        final BlockPos supplyPos = escapeSupplyRockPos.immutable();
+        moveExec.tickProgressiveMineBlock(bot, level, gaze, supplyPos, arbiter, "escape_self_supply_block", true, true, -1, () -> {
+            recordSelfHarvestSpot(supplyPos, 4.5, 36);
+            pickupDropsAround(level, bot, supplyPos, 3.0);
+            if (supplyPos.equals(escapeSupplyRockPos)) escapeSupplyRockPos = null;
+        });
         return true;
     }
 
@@ -2359,16 +2372,18 @@ public final class AutonomyEngine {
             moveExec.tickNavigate(bot, targetPos, 2.2, false, true, true, 0.90, true, fallMit, arbiter);
             return true;
         }
-        moveExec.tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, "marginal_opportunity_mine", true);
-        if (level.getBlockState(targetPos).isAir()) {
-            recordSelfHarvestSpot(targetPos, 5.0, 32);
-            pickupDropsAround(level, bot, targetPos, 3.2);
+        final BlockPos oppPos = targetPos.immutable();
+        moveExec.tickProgressiveMineBlock(bot, level, gaze, oppPos, arbiter, "marginal_opportunity_mine", true, true, -1, () -> {
+            recordSelfHarvestSpot(oppPos, 6.0, 52);
+            pickupDropsAround(level, bot, oppPos, 3.2);
             opportunityConsecutiveCount++;
             opportunityScanCooldown = 4; // Quickly inspect adjacent blocks of the same ore vein!
-            activeOpportunity = null;
-            opportunityApproachTicks = 0;
+            if (activeOpportunity != null && oppPos.equals(activeOpportunity.targetPos())) {
+                activeOpportunity = null;
+                opportunityApproachTicks = 0;
+            }
             markProgress();
-        }
+        });
         return true;
     }
 
@@ -2844,12 +2859,12 @@ public final class AutonomyEngine {
                 int swordOrShear = HomesteadManager.findItemInInventory(bot.getInventory(),
                     s -> s.getItem() instanceof SwordItem || s.getItem() instanceof ShearsItem);
                 int cobwebSlot = swordOrShear >= 0 ? HomesteadManager.promoteToHotbar(bot.getInventory(), swordOrShear) : -1;
-                moveExec.tickProgressiveMineBlock(bot, level, gaze, cobweb, arbiter, "gather_cobweb_string", true, true, cobwebSlot);
-                if (level.getBlockState(cobweb).isAir()) {
-                    recordSelfHarvestSpot(cobweb);
-                    pickupDropsAround(level, bot, cobweb, 3.2);
+                final BlockPos webPos = cobweb.immutable();
+                moveExec.tickProgressiveMineBlock(bot, level, gaze, webPos, arbiter, "gather_cobweb_string", true, true, cobwebSlot, () -> {
+                    recordSelfHarvestSpot(webPos, 6.5, 48);
+                    pickupDropsAround(level, bot, webPos, 3.2);
                     markProgress();
-                }
+                });
             }
             return;
         }
@@ -2896,13 +2911,13 @@ public final class AutonomyEngine {
                 if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(gravelReminePos)) > 4.0) {
                     moveExec.tickNavigate(bot, gravelReminePos, 1.8, false, false, false, 0.88, false, fallMit, arbiter);
                 } else {
-                    moveExec.tickProgressiveMineBlock(bot, level, gaze, gravelReminePos, arbiter, "remine_gravel_flint", true, true);
-                    if (level.getBlockState(gravelReminePos).isAir()) {
-                        recordSelfHarvestSpot(gravelReminePos);
-                        pickupDropsAround(level, bot, gravelReminePos, 3.2);
-                        gravelReminePos = null;
+                    final BlockPos reminePos = gravelReminePos.immutable();
+                    moveExec.tickProgressiveMineBlock(bot, level, gaze, reminePos, arbiter, "remine_gravel_flint", true, true, -1, () -> {
+                        recordSelfHarvestSpot(reminePos, 6.5, 48);
+                        pickupDropsAround(level, bot, reminePos, 3.2);
+                        if (reminePos.equals(gravelReminePos)) gravelReminePos = null;
                         markProgress();
-                    }
+                    });
                 }
                 return;
             }
@@ -2943,12 +2958,12 @@ public final class AutonomyEngine {
             if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(gravelPos)) > 4.0) {
                 moveExec.tickNavigate(bot, gravelPos, 2.0, false, false, false, 0.88, true, fallMit, arbiter);
             } else {
-                moveExec.tickProgressiveMineBlock(bot, level, gaze, gravelPos, arbiter, "mine_natural_gravel", true, true);
-                if (level.getBlockState(gravelPos).isAir()) {
-                    recordSelfHarvestSpot(gravelPos);
-                    pickupDropsAround(level, bot, gravelPos, 3.2);
+                final BlockPos natGravel = gravelPos.immutable();
+                moveExec.tickProgressiveMineBlock(bot, level, gaze, natGravel, arbiter, "mine_natural_gravel", true, true, -1, () -> {
+                    recordSelfHarvestSpot(natGravel, 6.5, 48);
+                    pickupDropsAround(level, bot, natGravel, 3.2);
                     markProgress();
-                }
+                });
             }
             return;
         }

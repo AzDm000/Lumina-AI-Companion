@@ -318,19 +318,19 @@ public final class TreeHarvestSession implements ExecutionSession {
                     return false;
                 }
 
-                BlockState preBreakLog = level.getBlockState(activeBlockPos);
-                int prevInvTotal = host.countTotalInventoryItems(bot.getInventory());
-                moveExec.tickProgressiveMineBlock(bot, level, gaze, activeBlockPos, arbiter, "autonomy_chop_tree", true, true);
-                if (level.getBlockState(activeBlockPos).isAir()) {
+                final BlockPos logPos = activeBlockPos.immutable();
+                final BlockState preBreakLog = level.getBlockState(logPos);
+                final int prevInvTotal = host.countTotalInventoryItems(bot.getInventory());
+                moveExec.tickProgressiveMineBlock(bot, level, gaze, logPos, arbiter, "autonomy_chop_tree", true, true, -1, () -> {
                     trunkSubstantiallyTouched = true;
-                    host.recordSelfHarvestSpot(activeBlockPos, 7.5, 50);
-                    host.recordPendingHarvestAttribution(level, activeBlockPos, preBreakLog, prevInvTotal);
-                    host.pickupDropsAroundWithEviction(level, bot, activeBlockPos, 3.2);
-                    bot.getController().getWorldView().recordSustainableHarvest(activeBlockPos);
+                    host.recordSelfHarvestSpot(logPos, 7.5, 52);
+                    host.recordPendingHarvestAttribution(level, logPos, preBreakLog, prevInvTotal);
+                    host.pickupDropsAroundWithEviction(level, bot, logPos, 3.2);
+                    bot.getController().getWorldView().recordSustainableHarvest(logPos);
                     host.onLogBrokenResetWildernessHops();
-                    activeBlockPos = null;
+                    if (logPos.equals(activeBlockPos)) activeBlockPos = null;
                     host.markProgress();
-                }
+                });
                 return true;
             }
             case CLEAR_LEAVES_FOR_SAPLING -> {
@@ -367,15 +367,15 @@ public final class TreeHarvestSession implements ExecutionSession {
                 }
                 reachStallTicks = 0;
 
+                final BlockPos leafPos = activeBlockPos.immutable();
                 int leafSlot = selectNonShearNonSilkHotbarSlot(bot.getInventory());
-                moveExec.tickProgressiveMineBlock(bot, level, gaze, activeBlockPos, arbiter, "autonomy_clear_leaves", true, false, leafSlot);
-                if (level.getBlockState(activeBlockPos).isAir()) {
+                moveExec.tickProgressiveMineBlock(bot, level, gaze, leafPos, arbiter, "autonomy_clear_leaves", true, false, leafSlot, () -> {
                     leavesBroken++;
-                    host.recordSelfHarvestSpot(activeBlockPos, 7.5, 45);
-                    host.pickupDropsAroundWithEviction(level, bot, activeBlockPos, 3.4);
-                    activeBlockPos = null;
+                    host.recordSelfHarvestSpot(leafPos, 7.5, 48);
+                    host.pickupDropsAroundWithEviction(level, bot, leafPos, 3.4);
+                    if (leafPos.equals(activeBlockPos)) activeBlockPos = null;
                     host.markProgress();
-                }
+                });
                 return true;
             }
             case COLLECT_DROPS -> {
