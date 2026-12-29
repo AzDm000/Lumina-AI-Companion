@@ -60,6 +60,7 @@ public final class MovementExecutor {
 
     private boolean pillaringMidair = false;
     private int pillarTicks = 0;
+    private int pillarAimWaitTicks = 0;
 
     @Nullable private BlockPos activeMiningPos = null;
     private int activeMiningEntityId = -1;
@@ -86,6 +87,7 @@ public final class MovementExecutor {
         parkourPhase = ParkourPhase.NONE;
         pillaringMidair = false;
         pillarTicks = 0;
+        pillarAimWaitTicks = 0;
         stepStuckTicks = 0;
         macroTrackedDest = null;
         macroBestDistToDest = Double.MAX_VALUE;
@@ -374,12 +376,14 @@ public final class MovementExecutor {
                 lastProgressPos = bot.position();
                 parkourPhase = ParkourPhase.NONE;
                 pillaringMidair = false;
+                pillarAimWaitTicks = 0;
 
                 // Parameter-free Local-Minimum Detection:
                 // When Layer-1 A* on the primary goal cannot reach dest AND makes < 1.0 block of net progress
                 // across its full search horizon, we are provably trapped in a non-convex pocket -> immediately
-                // escalate to Layer-2 Topological Portal Routing (no arbitrary dy/dist thresholds!).
-                if (macroDetourGoal == null && activeMiningPos == null) {
+                // escalate to Layer-2 Topological Portal Routing (skipping nearby <=10m InteractTargets like ceiling ores!).
+                boolean nearbyInteractGoal = (navGoal instanceof NavigationGoal.InteractTarget) && curDestDist <= 10.0;
+                if (macroDetourGoal == null && activeMiningPos == null && !nearbyInteractGoal) {
                     double pathEndDist = nextPath.isEmpty()
                         ? curDestDist
                         : Vec3.atBottomCenterOf(nextPath.get(nextPath.size() - 1).pos()).distanceTo(Vec3.atBottomCenterOf(dest));
@@ -664,8 +668,12 @@ public final class MovementExecutor {
         if (patchSlot < 0) {
             patchSlot = MovementPhysics.selectBestBridgeBlockSlot(level, bot, breachedPos, 0.0);
         }
+        patchSlot = TechTreePlanner.resolveOrExpandScaffoldSlot(level, bot, patchSlot, false);
+        if (patchSlot >= 9) {
+            patchSlot = HomesteadManager.promoteToHotbar(inv, patchSlot);
+        }
         boolean patched = false;
-        if (patchSlot >= 0 && CompatBridge.canPlaceInClaim(bot, breachedPos)) {
+        if (patchSlot >= 0 && patchSlot < 9 && CompatBridge.canPlaceInClaim(bot, breachedPos)) {
             for (Direction dir : Direction.values()) {
                 BlockPos anchor = breachedPos.relative(dir);
                 if (!level.getBlockState(anchor).getCollisionShape(level, anchor).isEmpty()) {
@@ -819,15 +827,26 @@ public final class MovementExecutor {
         if (!pillaringMidair) {
             double offSq = sq(cx - bot.getX()) + sq(cz - bot.getZ());
             if (offSq > 0.055) {
+                pillarAimWaitTicks = 0;
                 steerToward(bot, gaze, columnCenter, false, true, arbiter, "pillar_center", priority - 2, 1, null);
                 return PillarStepOutcome.IN_PROGRESS;
             }
             if (bot.onGround()) {
-                pillaringMidair = true;
-                pillarTicks = 0;
                 Vec3 belowAim = new Vec3(cx, placePos.getY(), cz);
                 dispatch(arbiter, ChannelArbiter.Channel.LOOK, priority, 2, "pillar_look",
-                    () -> gaze.trackPoint(bot, belowAim, 1.40f, false));
+                    () -> gaze.trackPoint(bot, belowAim, 1.48f, false));
+                // Pitch down BEFORE jumping (prevents whiffing midair when transitioning from looking up at ceiling ore!)
+                if (!GazeController.isLookAligned(bot, belowAim, 45.0f) && ++pillarAimWaitTicks < 8) {
+                    dispatch(arbiter, ChannelArbiter.Channel.MOVE, priority - 2, 1, "pillar_aim_wait", () -> {
+                        bot.zza = 0.0f;
+                        bot.xxa = 0.0f;
+                        bot.setSprinting(false);
+                    });
+                    return PillarStepOutcome.IN_PROGRESS;
+                }
+                pillarAimWaitTicks = 0;
+                pillaringMidair = true;
+                pillarTicks = 0;
                 dispatch(arbiter, ChannelArbiter.Channel.MOVE, priority, 2, "pillar_jump", () -> {
                     projectWorldMoveToInputs(bot, columnCenter.subtract(bot.position()), false, false);
                     bot.jumpFromGround();
@@ -857,7 +876,8 @@ public final class MovementExecutor {
                 if (!GazeController.isLookAligned(bot, hitVec, 32.0f)) {
                     return;
                 }
-                int hotSlot = chosenSlot;
+                boolean emergency = bot.getController().isInTightMeleeCrisis();
+                int hotSlot = TechTreePlanner.resolveOrExpandScaffoldSlot(level, bot, chosenSlot, emergency);
                 if (hotSlot >= 9) {
                     hotSlot = HomesteadManager.promoteToHotbar(bot.getInventory(), hotSlot);
                 }
@@ -980,7 +1000,9 @@ public final class MovementExecutor {
                         int blockSlot = step.preferredHotbarSlot() >= 0
                             ? step.preferredHotbarSlot()
                             : MovementPhysics.selectBestBridgeBlockSlot(level, bot, supportPos, 0.85);
-                        if (blockSlot >= 9 && !bot.getController().isInTightMeleeCrisis()) {
+                        boolean emergency = bot.getController().isInTightMeleeCrisis();
+                        blockSlot = TechTreePlanner.resolveOrExpandScaffoldSlot(level, bot, blockSlot, emergency);
+                        if (blockSlot >= 9 && !emergency) {
                             blockSlot = HomesteadManager.promoteToHotbar(bot.getInventory(), blockSlot);
                         }
                         if (blockSlot >= 0 && blockSlot < 9) {

@@ -192,6 +192,7 @@ public final class Pathfinder {
         final boolean onTransient;
         final boolean usedMutation;
         final int remainingAirTicks;
+        final int virtualBlocksUsed;
         final Node parent;
         final double g;
         final double f;
@@ -200,7 +201,8 @@ public final class Pathfinder {
             NodeKey key, double surfaceY, StepType stepType, int gapBlocks, boolean needsRunup,
             FallMitigation.Strategy fallStrategy, @Nullable BlockPos mutatePos,
             @Nullable BlockPos secondaryMutatePos, int preferredSlot,
-            boolean onTransient, boolean usedMutation, int remainingAirTicks, Node parent, double g, double f
+            boolean onTransient, boolean usedMutation, int remainingAirTicks, int virtualBlocksUsed,
+            Node parent, double g, double f
         ) {
             this.key = key;
             this.surfaceY = surfaceY;
@@ -214,6 +216,7 @@ public final class Pathfinder {
             this.onTransient = onTransient;
             this.usedMutation = usedMutation;
             this.remainingAirTicks = remainingAirTicks;
+            this.virtualBlocksUsed = virtualBlocksUsed;
             this.parent = parent;
             this.g = g;
             this.f = f;
@@ -305,15 +308,17 @@ public final class Pathfinder {
                 sx, sz, startY - 1.5, startY + 1.0, startY, w, h);
             if (Double.isNaN(startSurf)) startSurf = startY;
 
-            this.goalSurf = findBestSurfaceCached(level, activeCaps.worldView(), columnCache,
-                goal.getX(), goal.getZ(), goal.getY() - 2.0, goal.getY() + 2.0, goal.getY(), w, h);
-            if (Double.isNaN(this.goalSurf)) this.goalSurf = goal.getY();
+            double queriedGoalSurf = (navGoal instanceof NavigationGoal.InteractTarget)
+                ? Double.NaN
+                : findBestSurfaceCached(level, activeCaps.worldView(), columnCache,
+                    goal.getX(), goal.getZ(), goal.getY() - 2.0, goal.getY() + 2.0, goal.getY(), w, h);
+            this.goalSurf = resolveGoalSurfaceY(navGoal, queriedGoalSurf);
 
             NodeKey startKey = new NodeKey(sx, sz, quantizeY(startSurf));
             double startH = heuristic(sx, startSurf, sz, goal.getX(), goalSurf, goal.getZ());
             this.startNode = new Node(startKey, startSurf, StepType.WALK, 0, false,
                 FallMitigation.Strategy.NONE, null, null, -1, false, false,
-                aquaticProfile.remainingBreathTicks(), null, 0.0, startH);
+                aquaticProfile.remainingBreathTicks(), 0, null, 0.0, startH);
             this.open.add(startNode);
             this.bestG.put(startKey, 0.0);
             this.bestClosest = startNode;
@@ -321,7 +326,10 @@ public final class Pathfinder {
             this.bestClosestScore = this.startGoalDistSq;
             this.nodeLimit = tier1
                 ? TIER1_MAX_NODES
-                : selectTier0NodeBudget(fullCaps.canMineObstacle(), startSurf, this.goalSurf, this.startGoalDistSq);
+                : selectTier0NodeBudget(
+                    fullCaps.canMineObstacle() || fullCaps.canPillar(),
+                    startSurf, this.goalSurf, this.startGoalDistSq
+                );
         }
 
         public boolean isFinished() {
@@ -459,14 +467,17 @@ public final class Pathfinder {
                 }
 
                 // 5. Tier 1 Grounded Vertical Pillaring & 0.9m Ceiling-Break Pillaring
+                boolean wantsPillarUp = (navGoal instanceof NavigationGoal.InteractTarget)
+                    ? (goalSurf > cur.surfaceY + 0.4)
+                    : (goalSurf > cur.surfaceY + 0.9);
                 if (inTier1 && activeCaps.canPillar() && activeCaps.botRef() != null && !cur.onTransient
-                    && goalSurf > cur.surfaceY + 0.9) {
+                    && wantsPillarUp) {
                     expandVerticalPillar(level, cur, curBlock, goal, goalSurf, activeCaps, open, bestG, closed);
                 }
             }
 
             boolean hasMutationCaps = fullCaps.canBridge() || fullCaps.canPillar() || fullCaps.canMineObstacle();
-            boolean verticalBuriedGoal = fullCaps.canMineObstacle()
+            boolean verticalBuriedGoal = (fullCaps.canMineObstacle() || fullCaps.canPillar())
                 && Math.abs(goalSurf - startNode.surfaceY) >= 2.0;
             boolean hasValidClosest = bestClosest != null && bestClosest != startNode;
 
@@ -934,6 +945,32 @@ public final class Pathfinder {
         return true;
     }
 
+    /**
+     * Exact goal surface Y contract:
+     * For {@link NavigationGoal.InteractTarget} (e.g. ceiling iron ore), returns the ideal eye-aligned foot Y
+     * ({@code targetY + 0.5 - entityEyeHeight}) without snapping onto unrelated floor/roof surfaces!
+     */
+    static double resolveGoalSurfaceY(NavigationGoal navGoal, double queriedSurfaceY) {
+        if (navGoal instanceof NavigationGoal.InteractTarget it) {
+            return it.targetPos().getY() + 0.5 - MovementPhysics.entityEyeHeight();
+        }
+        return Double.isNaN(queriedSurfaceY) ? navGoal.anchorPos().getY() : queriedSurfaceY;
+    }
+
+    /**
+     * Unified Tier-1 pillar edge cost (aligned in physical tick units with MINE_STAIR_DOWN / MINE_CEILING_PILLAR):
+     * Zero phantom tax in pure wilderness ({@code phi = 0}), steep exponential protection near player builds,
+     * and lean startup cost (8.0) so Tier-1 pops multi-block pillars well within TIER1_MAX_NODES!
+     */
+    static double computePillarStepCost(
+        boolean usedMutation, double optTotalTickCost, double phi, boolean hasAdjacentColumn
+    ) {
+        double startup = usedMutation ? 0.0 : 8.0;
+        double anthroPenalty = 16.0 * (Math.exp(4.2 * Math.max(0.0, phi)) - 1.0);
+        double supportBonus = hasAdjacentColumn ? -3.5 : 0.0;
+        return Math.max(8.0, startup + optTotalTickCost + anthroPenalty + supportBonus);
+    }
+
     private static void expandVerticalPillar(
         ServerLevel level, Node cur, BlockPos curBlock,
         BlockPos goal, double goalSurf, Capabilities caps,
@@ -945,15 +982,13 @@ public final class Pathfinder {
         double phi = wv != null ? wv.sampleAnthropicPotential(level, curBlock) : 0.0;
         if (phi >= 0.65) return; // Respect building areas during routine navigation
 
+        boolean virtualSupportBelow = (cur.stepType == StepType.VERTICAL_PILLAR || cur.stepType == StepType.MINE_CEILING_PILLAR);
         MovementPhysics.PillarPlacementOption opt = MovementPhysics.selectBestPillarOption(
-            level, bot, curBlock, cur.surfaceY, caps.returnProbability()
+            level, bot, curBlock, cur.surfaceY, caps.returnProbability(), virtualSupportBelow, cur.virtualBlocksUsed
         );
         if (opt != null) {
-            double startup = cur.usedMutation ? 0.0 : MovementPhysics.MUTATION_MODE_STARTUP_PENALTY;
-            double anthroPenalty = 10.0 * Math.exp(4.2 * phi);
             boolean hasAdjacentColumn = hasAdjacentSolidSupport(level, wv, opt.placePos().above());
-            double supportBonus = hasAdjacentColumn ? -4.5 : 0.0;
-            double stepCost = Math.max(8.0, startup + opt.totalTickCost() + anthroPenalty + supportBonus);
+            double stepCost = computePillarStepCost(cur.usedMutation, opt.totalTickCost(), phi, hasAdjacentColumn);
             pushNeighbor(cur, cur.key.x(), cur.key.z(), opt.newSurfaceY(), StepType.VERTICAL_PILLAR,
                 0, false, FallMitigation.Strategy.NONE, opt.placePos(), null, opt.inventorySlot(),
                 false, true, stepCost, goal, goalSurf, open, bestG, closed);
@@ -1315,8 +1350,10 @@ public final class Pathfinder {
         if (prev != null && ng >= prev) return;
         bestG.put(nk, ng);
         double h = heuristic(nx, ny, nz, goal.getX(), goalSurf, goal.getZ());
+        int nextVirtualBlocks = cur.virtualBlocksUsed
+            + ((type == StepType.VERTICAL_PILLAR || type == StepType.PLACE_BRIDGE || type == StepType.MINE_CEILING_PILLAR) ? 1 : 0);
         open.add(new Node(nk, ny, type, gapBlocks, needsRunup, fallStrat, mutatePos, secondaryMutatePos,
-            preferredSlot, onTransient, usedMutation, remainingAirTicks, cur, ng, ng + h));
+            preferredSlot, onTransient, usedMutation, remainingAirTicks, nextVirtualBlocks, cur, ng, ng + h));
     }
 
     /** Zero-baseline exponential anthropic penalty: 0 in pure wilderness (phi=0), steep near player builds. */

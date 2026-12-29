@@ -244,6 +244,51 @@ public final class ResourceShadowPricing {
         return UtilityCurves.clamp01(baseWeight * Math.exp(-excess / Math.max(0.1, decayScaleRatio)));
     }
 
+    /**
+     * Calm-Window Optimal Scaffold Portfolio Rebalancing Margin (KKT marginal optimality condition):
+     * Compares the dual shadow-price marginal benefit of expanding 1 compressed parent (e.g. Log -> 4x Planks)
+     * into ready-to-place scaffold blocks against the raw-log option-reserve cost and inventory slot-compression tax.
+     * Positive margin means converting 1 log moves the scaffold system strictly closer to equilibrium.
+     */
+    public static double computeCalmScaffoldRebalanceMargin(
+        int readyScaffoldBlocks,
+        int scaffoldTarget,
+        int carriedLogs,
+        int logReserve,
+        int emptySlots,
+        boolean needsNewSlot,
+        boolean subterranean
+    ) {
+        if (carriedLogs <= 0 || scaffoldTarget <= 0) return -1.0;
+        double wScaf = subterranean ? 0.92 : 0.72;
+        double lamScaf = capabilityShadowPrice(wScaf, readyScaffoldBlocks, scaffoldTarget, 1.00, 0.85);
+        double shortage = Math.max(0.0, scaffoldTarget - readyScaffoldBlocks);
+        double deficitPull = UtilityCurves.saturate(shortage, 6.0);
+        double marginalBenefit = lamScaf * deficitPull;
+
+        double excessLogs = Math.max(0, carriedLogs - Math.max(0, logReserve));
+        double logReserveCost = (carriedLogs <= logReserve ? 0.35 : 0.0)
+            + 0.75 * Math.exp(-excessLogs / 4.0);
+        double slotExpansionTax = needsNewSlot
+            ? (emptySlots <= 2 ? 1.0 : 0.35 * Math.exp(-Math.max(0, emptySlots) / 5.0))
+            : 0.02;
+        return marginalBenefit - (logReserveCost + slotExpansionTax + 0.12);
+    }
+
+    public static boolean shouldProactivelyExpandLogToPlanks(
+        int readyScaffoldBlocks,
+        int scaffoldTarget,
+        int carriedLogs,
+        int logReserve,
+        int emptySlots,
+        boolean needsNewSlot,
+        boolean subterranean
+    ) {
+        return computeCalmScaffoldRebalanceMargin(
+            readyScaffoldBlocks, scaffoldTarget, carriedLogs, logReserve, emptySlots, needsNewSlot, subterranean
+        ) > 0.0;
+    }
+
     public static boolean isScaffoldBlock(ItemStack st) {
         if (st == null || st.isEmpty()) return false;
         return st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE) || st.is(Items.DIRT)

@@ -975,4 +975,108 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(AutonomyEngine.computeDropCollectionReachDist(feet, eye, wallPocketDrop) <= 2.35,
             "Eye-inclusive drop reach must cover elevated 1x1 wall-pocket ore drops");
     }
+
+    @Test
+    void highOreInteractPillarScaffoldDagAndCalmEquilibriumRebalanceInvariants() {
+        // 1. InteractTarget goalSurf contract & zero-phantom-tax Tier-1 pillar cost
+        var ceilingOre = new BlockPos(10, 55, 10);
+        var interactGoal = new NavigationGoal.InteractTarget(ceilingOre, 3.9, null);
+        double resolvedY = Pathfinder.resolveGoalSurfaceY(interactGoal, 50.0);
+        assertEquals(55.5 - MovementPhysics.entityEyeHeight(), resolvedY, 1e-6,
+            "InteractTarget goalSurf must stay eye-aligned to ceiling ore instead of snapping to unrelated floor y=50");
+
+        double wildFirstPillar = Pathfinder.computePillarStepCost(false, 16.0, 0.0, false);
+        double wildSecondPillar = Pathfinder.computePillarStepCost(true, 16.0, 0.0, false);
+        double buildNearPillar = Pathfinder.computePillarStepCost(false, 16.0, 0.50, false);
+        assertEquals(24.0, wildFirstPillar, 1e-6, "Wilderness Tier-1 first pillar must carry lean 8.0 startup & 0.0 anthro tax");
+        assertEquals(16.0, wildSecondPillar, 1e-6, "Consecutive pillar step pays zero extra startup tax");
+        assertTrue(buildNearPillar > 120.0, "Player-built area (phi=0.50) must retain steep exponential pillar protection");
+
+        int reqPillars = MarginalOpportunityEvaluator.estimateRequiredPillarBlocks(55, 50.0, 0.75);
+        assertEquals(2, reqPillars, "Ceiling ore 5 blocks above 0.75m-eye bot needs 2 pillar blocks");
+        assertTrue(MarginalOpportunityEvaluator.computePillarDetourSeconds(2, 0.9)
+            > MarginalOpportunityEvaluator.computePillarDetourSeconds(2, 0.1));
+
+        // 2. Pre-baked 2x2 Scaffold-Amplification DAG (isomorphic to Fuel DAG, zero hardcoded item IDs)
+        Map<net.minecraft.world.item.Item, List<TechTreePlanner.CraftRule>> syntheticRecipes = new HashMap<>();
+        syntheticRecipes.put(Items.OAK_PLANKS, List.of(new TechTreePlanner.CraftRule(
+            "test:oak_planks", Items.OAK_PLANKS, 4, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 1, List.of(Items.OAK_LOG)))
+        )));
+        syntheticRecipes.put(Items.BAMBOO_PLANKS, List.of(new TechTreePlanner.CraftRule(
+            "test:bamboo_planks", Items.BAMBOO_PLANKS, 2, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 1, List.of(Items.BAMBOO_BLOCK)))
+        )));
+        syntheticRecipes.put(Items.OAK_WOOD, List.of(new TechTreePlanner.CraftRule(
+            "test:oak_wood", Items.OAK_WOOD, 3, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 4, List.of(Items.OAK_LOG)))
+        )));
+        syntheticRecipes.put(Items.STONE_BRICKS, List.of(new TechTreePlanner.CraftRule(
+            "test:stone_bricks", Items.STONE_BRICKS, 4, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 4, List.of(Items.COBBLESTONE)))
+        )));
+        syntheticRecipes.put(Items.IRON_INGOT, List.of(new TechTreePlanner.CraftRule(
+            "test:iron_ingot", Items.IRON_INGOT, 9, false,
+            List.of(new TechTreePlanner.IngredientSlot(null, 1, List.of(Items.IRON_BLOCK)))
+        )));
+        syntheticRecipes.put(Items.OAK_SLAB, List.of(new TechTreePlanner.CraftRule(
+            "test:oak_slab", Items.OAK_SLAB, 6, true, // requires 3x3 table
+            List.of(new TechTreePlanner.IngredientSlot(null, 3, List.of(Items.OAK_PLANKS)))
+        )));
+
+        var scafDag = TechTreePlanner.bakeScaffoldAmplificationDag(
+            syntheticRecipes,
+            it -> it == Items.OAK_LOG || it == Items.OAK_PLANKS || it == Items.BAMBOO_BLOCK
+                || it == Items.BAMBOO_PLANKS || it == Items.OAK_WOOD
+                || it == Items.COBBLESTONE || it == Items.STONE_BRICKS || it == Items.IRON_BLOCK
+        );
+        assertTrue(scafDag.containsKey(Items.OAK_LOG) && scafDag.get(Items.OAK_LOG).outputCount() == 4,
+            "1x OAK_LOG -> 4x OAK_PLANKS (4x) must emerge in Scaffold DAG");
+        assertTrue(scafDag.containsKey(Items.BAMBOO_BLOCK) && scafDag.get(Items.BAMBOO_BLOCK).outputCount() == 2,
+            "1x BAMBOO_BLOCK -> 2x BAMBOO_PLANKS (2x) must emerge in Scaffold DAG");
+        assertFalse(scafDag.containsKey(Items.COBBLESTONE), "4:4 Stone Bricks (1.0x) must NOT be baked");
+        assertFalse(scafDag.containsKey(Items.IRON_BLOCK), "Non-block Iron Ingot output must NOT be baked");
+        assertFalse(scafDag.containsKey(Items.OAK_PLANKS), "3x3-only Slab recipe must NOT be baked");
+
+        // 3. Cave rocks valuation & strict terrain-block monotonicity (1 Diorite > 64 Planks >> 64 Hotbar Logs)
+        assertEquals(1.0, MovementPhysics.intrinsicMaterialValue(Blocks.DIORITE.defaultBlockState()), 1e-6);
+        assertEquals(1.0, MovementPhysics.intrinsicMaterialValue(Blocks.ANDESITE.defaultBlockState()), 1e-6);
+        assertEquals(1.0, MovementPhysics.intrinsicMaterialValue(Blocks.GRANITE.defaultBlockState()), 1e-6);
+        assertEquals(1.0, MovementPhysics.intrinsicMaterialValue(Blocks.TUFF.defaultBlockState()), 1e-6);
+        assertTrue(MovementPhysics.intrinsicMaterialValue(Blocks.OAK_LOG.defaultBlockState())
+            >= 4.0 * MovementPhysics.intrinsicMaterialValue(Blocks.OAK_PLANKS.defaultBlockState()) + 8.0);
+
+        double sc1Diorite = LogicalRoleCatalog.scoreTerrainBlockStack(new net.minecraft.world.item.ItemStack(Items.DIORITE, 1), false);
+        double sc64Planks = LogicalRoleCatalog.scoreTerrainBlockStack(new net.minecraft.world.item.ItemStack(Items.OAK_PLANKS, 64), true);
+        double sc1Plank = LogicalRoleCatalog.scoreTerrainBlockStack(new net.minecraft.world.item.ItemStack(Items.OAK_PLANKS, 1), false);
+        double sc64LogsHot = LogicalRoleCatalog.scoreTerrainBlockStack(new net.minecraft.world.item.ItemStack(Items.OAK_LOG, 64), true);
+        assertTrue(sc1Diorite > sc64Planks, "1 Diorite (" + sc1Diorite + ") must strictly beat 64 Planks (" + sc64Planks + ")");
+        assertTrue(sc1Plank > sc64LogsHot, "1 Plank (" + sc1Plank + ") must strictly beat 64 hotbar Logs (" + sc64LogsHot + ")");
+
+        // 4. Calm-Window Optimal Scaffold Equilibrium Rebalancing (KKT marginal condition)
+        assertFalse(ResourceShadowPricing.shouldProactivelyExpandLogToPlanks(40, 36, 16, 4, 12, true, true),
+            "Abundant rocks (40 >= 36) must NOT proactively convert any logs");
+        assertFalse(ResourceShadowPricing.shouldProactivelyExpandLogToPlanks(0, 18, 4, 4, 12, true, false),
+            "Logs at/below raw reserve (4 <= 4) must be protected");
+        assertFalse(ResourceShadowPricing.shouldProactivelyExpandLogToPlanks(0, 18, 20, 4, 2, true, false),
+            "Nearly-full bag needing a new slot (empty=2) must NOT bloat inventory");
+
+        // Simulate calm equilibrium convergence from (ready=4, logs=16, target=18) -> converts a few logs & stops!
+        int simReady = 4;
+        int simLogs = 16;
+        int converted = 0;
+        for (int step = 0; step < 10; step++) {
+            boolean needsNew = (step == 0);
+            if (!ResourceShadowPricing.shouldProactivelyExpandLogToPlanks(simReady, 18, simLogs, 4, 12, needsNew, false)) {
+                break;
+            }
+            simLogs--;
+            simReady += 4;
+            converted++;
+        }
+        assertTrue(converted >= 2 && converted <= 5,
+            "Equilibrium rebalance must convert a bounded subset of surplus logs (converted=" + converted + ")");
+        assertTrue(simReady >= 12 && simLogs >= 10,
+            "Equilibrium must reach healthy ready scaffold (" + simReady + ") while preserving log surplus (" + simLogs + ")");
+    }
 }

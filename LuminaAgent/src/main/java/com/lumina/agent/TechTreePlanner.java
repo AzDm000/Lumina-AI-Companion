@@ -126,7 +126,9 @@ public final class TechTreePlanner {
     private static final Map<Item, List<CraftRule>> CRAFT_BY_OUTPUT = new HashMap<>();
     private static final Map<Item, List<SmeltRule>> SMELT_BY_OUTPUT = new HashMap<>();
     private static final Map<Item, FuelUpgradeRule> PREBAKED_FUEL_UPGRADE = new HashMap<>();
+    private static final Map<Item, ScaffoldUpgradeRule> PREBAKED_SCAFFOLD_UPGRADE = new HashMap<>();
     private static final double FUEL_DAG_CRAFT_OVERHEAD_TICKS = 4.0;
+    private static final double SCAFFOLD_DAG_CRAFT_EPSILON = 0.08;
 
     /** Pre-baked 2x2 fuel-amplification DAG edge: crafting {@code rule} yields strictly higher burn ticks per input! */
     public record FuelUpgradeRule(
@@ -136,6 +138,18 @@ public final class TechTreePlanner {
         int netBurnGainPerInput
     ) {}
 
+    /**
+     * Pre-baked 2x2 scaffold-amplification DAG edge (exact Bellman-Ford twin of {@link FuelUpgradeRule}):
+     * crafting {@code rule} yields strictly higher usable non-falling terrain block count per input
+     * (e.g. 1x Log -> 4x Planks [4.0x], 1x BambooBlock -> 2x BambooPlanks [2.0x]).
+     */
+    public record ScaffoldUpgradeRule(
+        CraftRule rule,
+        int inputCount,
+        int outputCount,
+        double amplificationRatio
+    ) {}
+
     private TechTreePlanner() {}
 
     public static synchronized void ensureIndexed(ServerLevel level) {
@@ -143,6 +157,7 @@ public final class TechTreePlanner {
         CRAFT_BY_OUTPUT.clear();
         SMELT_BY_OUTPUT.clear();
         PREBAKED_FUEL_UPGRADE.clear();
+        PREBAKED_SCAFFOLD_UPGRADE.clear();
 
         Collection<RecipeHolder<?>> all = level.recipeAccess().getRecipes();
         int craftCount = 0;
@@ -231,9 +246,182 @@ public final class TechTreePlanner {
         }
 
         PREBAKED_FUEL_UPGRADE.putAll(bakeFuelAmplificationDag(CRAFT_BY_OUTPUT, st -> burnDurationTicks(level, st)));
+        PREBAKED_SCAFFOLD_UPGRADE.putAll(bakeScaffoldAmplificationDag(
+            CRAFT_BY_OUTPUT, it -> LogicalRoleCatalog.isValidTerrainBlock(it.getDefaultInstance())
+        ));
         indexed = true;
-        LOGGER.info("[LuminaAgent] TechTreePlanner indexed {} crafting, {} smelting rules & {} pre-baked fuel-amplification DAG paths from 1.21.4 RecipeManager.",
-            craftCount, smeltCount, PREBAKED_FUEL_UPGRADE.size());
+        LOGGER.info("[LuminaAgent] TechTreePlanner indexed {} crafting, {} smelting rules, {} fuel-amp & {} scaffold-amp DAG paths from 1.21.4 RecipeManager.",
+            craftCount, smeltCount, PREBAKED_FUEL_UPGRADE.size(), PREBAKED_SCAFFOLD_UPGRADE.size());
+    }
+
+    /**
+     * Pre-bakes single-input 2x2 scaffold-amplification paths via Bellman-Ford DAG relaxation over live MC recipes
+     * (isomorphic to {@link #bakeFuelAmplificationDag}, zero hardcoded log/plank item IDs!):
+     * - 1x Log / Stripped Log / Stem -> 4x matching Planks (4.0x scaffold yield) EMERGES naturally;
+     * - 1x Bamboo Block -> 2x Bamboo Planks (2.0x scaffold yield) EMERGES naturally;
+     * - 4x Log -> 3x Wood (0.75x), 4x Cobble -> 4x Brick (1.0x), 1x Iron Block -> 9x Ingots (non-block),
+     *   and 3x Planks -> 6x Slabs (3x3 table) are all automatically rejected!
+     */
+    static Map<Item, ScaffoldUpgradeRule> bakeScaffoldAmplificationDag(
+        Map<Item, List<CraftRule>> craftByOutput,
+        java.util.function.Predicate<Item> isValidScaffoldItem
+    ) {
+        Map<Item, Double> bestYield = new HashMap<>();
+        Map<Item, ScaffoldUpgradeRule> upgrades = new HashMap<>();
+        List<CraftRule> singleSlotHandRules = new ArrayList<>();
+
+        for (List<CraftRule> rules : craftByOutput.values()) {
+            for (CraftRule r : rules) {
+                if (r.requires3x3Table() || r.ingredients().size() != 1) continue;
+                IngredientSlot slot = r.ingredients().get(0);
+                if (slot.count() <= 0 || slot.acceptedItems().isEmpty()) continue;
+                if (!isValidScaffoldItem.test(r.outputItem())) continue;
+                singleSlotHandRules.add(r);
+                bestYield.putIfAbsent(r.outputItem(), 1.0);
+                for (Item inItem : slot.acceptedItems()) {
+                    bestYield.computeIfAbsent(inItem, it -> isValidScaffoldItem.test(it) ? 1.0 : 0.0);
+                }
+            }
+        }
+
+        for (int pass = 0; pass < 4; pass++) {
+            boolean changed = false;
+            for (CraftRule r : singleSlotHandRules) {
+                double outUnitYield = bestYield.getOrDefault(r.outputItem(), 0.0);
+                if (outUnitYield <= 0.0) continue;
+                IngredientSlot slot = r.ingredients().get(0);
+                int inCount = slot.count();
+                double effPerInput = (r.outputCount() * outUnitYield - SCAFFOLD_DAG_CRAFT_EPSILON) / inCount;
+                for (Item inItem : slot.acceptedItems()) {
+                    if (inItem == r.outputItem()) continue;
+                    double curYield = bestYield.getOrDefault(inItem, 0.0);
+                    double rawDirect = isValidScaffoldItem.test(inItem) ? 1.0 : 0.0;
+                    double ratio = (double) r.outputCount() / inCount;
+                    if (ratio > 1.0 + 1e-6 && effPerInput > Math.max(curYield, rawDirect) + 0.05) {
+                        bestYield.put(inItem, effPerInput);
+                        upgrades.put(inItem, new ScaffoldUpgradeRule(r, inCount, r.outputCount(), ratio));
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        return upgrades;
+    }
+
+    /** O(1) lookup of any pre-baked 2x2 scaffold-amplification rule for {@code item} (null if none). */
+    @Nullable
+    public static ScaffoldUpgradeRule getScaffoldUpgrade(@Nullable Item item) {
+        return item != null ? PREBAKED_SCAFFOLD_UPGRADE.get(item) : null;
+    }
+
+    /**
+     * Just-In-Time 2x2 Morphological Expansion before placing a pillar/bridge/patch block:
+     * If {@code candidateSlot} holds a DAG-amplifiable compressed parent (e.g. Log -> 4x Planks) and this is NOT
+     * a split-second emergency, automatically uses existing expanded output or expands 1 input via 2x2 hand-craft
+     * so raw logs are NEVER wasted on scaffolding!
+     */
+    public static int resolveOrExpandScaffoldSlot(
+        ServerLevel level, AgentPlayer bot, int candidateSlot, boolean isEmergency
+    ) {
+        if (candidateSlot < 0 || candidateSlot >= 36) return candidateSlot;
+        ensureIndexed(level);
+        Inventory inv = bot.getInventory();
+        ItemStack st = inv.getItem(candidateSlot);
+        if (st.isEmpty()) return candidateSlot;
+
+        ScaffoldUpgradeRule upg = PREBAKED_SCAFFOLD_UPGRADE.get(st.getItem());
+        if (upg == null || isEmergency) {
+            return candidateSlot;
+        }
+
+        // First check if expanded output (e.g. matching Planks) is already sitting in inventory
+        Item outItem = upg.rule().outputItem();
+        for (int i = 0; i < 36; i++) {
+            if (inv.getItem(i).is(outItem)) {
+                return i;
+            }
+        }
+        // Otherwise expand 1 unit via 2x2 hand-craft (1 Log -> 4 Planks) if inventory can accept the output!
+        if (st.getCount() >= upg.inputCount() && executeCraftRule(level, bot, upg.rule())) {
+            for (int i = 0; i < 36; i++) {
+                if (inv.getItem(i).is(outItem)) {
+                    AgentTelemetryProbe.record("AUTONOMY", "SCAFFOLD_DAG_EXPAND", 1_000L,
+                        "in=" + BuiltInRegistries.ITEM.getKey(st.getItem()).getPath()
+                            + " -> " + upg.outputCount() + "x " + BuiltInRegistries.ITEM.getKey(outItem).getPath());
+                    return i;
+                }
+            }
+        }
+        return candidateSlot;
+    }
+
+    /**
+     * Calm-Window Optimal Scaffold Portfolio Rebalancing:
+     * When NOT in combat, checks the {@link ResourceShadowPricing#shouldProactivelyExpandLogToPlanks} KKT
+     * equilibrium condition and expands at most 1 surplus Log -> 4x Planks per calm cadence when cheap
+     * non-plank scaffold blocks are scarce and logs are in surplus (never bloats full bags or drains reserve!).
+     */
+    public static boolean tryCalmScaffoldEquilibriumRebalance(ServerLevel level, AgentPlayer bot) {
+        ensureIndexed(level);
+        Inventory inv = bot.getInventory();
+        int readyScaffold = 0;
+        int carriedUpgradable = 0;
+        int carriedCoal = 0;
+        int emptySlots = 0;
+        ScaffoldUpgradeRule bestUpg = null;
+        int bestSourceCount = 0;
+
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty()) {
+                emptySlots++;
+                continue;
+            }
+            if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) {
+                carriedCoal += st.getCount();
+            }
+            if (ResourceShadowPricing.isScaffoldBlock(st) || st.is(ItemTags.PLANKS)) {
+                readyScaffold += st.getCount();
+            }
+            ScaffoldUpgradeRule upg = PREBAKED_SCAFFOLD_UPGRADE.get(st.getItem());
+            if (upg != null && st.getCount() >= upg.inputCount()) {
+                carriedUpgradable += st.getCount();
+                if (st.getCount() > bestSourceCount) {
+                    bestSourceCount = st.getCount();
+                    bestUpg = upg;
+                }
+            }
+        }
+        if (bestUpg == null || carriedUpgradable <= 0) return false;
+
+        Item outItem = bestUpg.rule().outputItem();
+        boolean hasPartialOutStack = false;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.is(outItem) && st.getCount() + bestUpg.outputCount() <= st.getMaxStackSize()) {
+                hasPartialOutStack = true;
+                break;
+            }
+        }
+        boolean needsNewSlot = !hasPartialOutStack;
+        boolean subterranean = bot.getController().getWorldView().isSubterranean(level, bot.blockPosition());
+        int scaffoldTarget = subterranean ? 36 : 18;
+        int logReserve = carriedCoal < 8 ? 8 : 4;
+
+        if (!ResourceShadowPricing.shouldProactivelyExpandLogToPlanks(
+            readyScaffold, scaffoldTarget, carriedUpgradable, logReserve, emptySlots, needsNewSlot, subterranean
+        )) {
+            return false;
+        }
+        if (executeCraftRule(level, bot, bestUpg.rule())) {
+            AgentTelemetryProbe.record("AUTONOMY", "SCAFFOLD_EQUILIBRIUM_REBALANCE", 2_000L,
+                String.format("ready=%d/%d logs=%d(res=%d) -> +%dx %s",
+                    readyScaffold, scaffoldTarget, carriedUpgradable, logReserve,
+                    bestUpg.outputCount(), BuiltInRegistries.ITEM.getKey(outItem).getPath()));
+            return true;
+        }
+        return false;
     }
 
     /**

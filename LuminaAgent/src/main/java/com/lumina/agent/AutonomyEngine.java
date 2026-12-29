@@ -238,6 +238,7 @@ public final class AutonomyEngine {
     @Nullable private BlockPos recentSelfHarvestPos = null;
     private long recentSelfHarvestAtMs = 0L;
     private int pendingLootSweepTicks = 0;
+    private int calmScaffoldRebalanceCooldown = 0;
     private double pendingLootSweepRadius = 6.5;
 
     // Extracted Domain ExecutionSessions (auto-paused on preemption and auto-cancelled on hard stop)
@@ -567,6 +568,13 @@ public final class AutonomyEngine {
     ) {
         ServerLevel level = bot.serverLevel();
         tickVerifyPendingHarvestAttributions(level, bot);
+
+        // Calm-window optimal scaffold portfolio rebalancing (KKT marginal equilibrium via ResourceShadowPricing):
+        // When non-combat, expands at most 1 surplus Log -> 4x Planks per ~2s if cheap rocks & planks are scarce!
+        if (!bot.isSleeping() && bot.hurtTime == 0 && ++calmScaffoldRebalanceCooldown >= 40) {
+            calmScaffoldRebalanceCooldown = 0;
+            TechTreePlanner.tryCalmScaffoldEquilibriumRebalance(level, bot);
+        }
 
         // 1. Relocation & persisted atomic container migration override standard idle projects
         HomesteadManager hm = homesteadOf(bot);
@@ -1885,7 +1893,8 @@ public final class AutonomyEngine {
             }
             double oreDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(activeOreOrRockPos));
             if (oreDist > 3.9) {
-                moveExec.tickNavigate(bot, activeOreOrRockPos, 2.2, false, true, true, 0.88, true, fallMit, arbiter);
+                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(activeOreOrRockPos, 3.9, null),
+                    false, true, true, 0.88, true, fallMit, arbiter);
                 if (oreDist + 0.40 < oreApproachBestDist) {
                     oreApproachBestDist = oreDist;
                     oreApproachNoProgressTicks = 0;
@@ -2300,7 +2309,8 @@ public final class AutonomyEngine {
         if (escapeSupplyRockPos == null) return false;
         double eyeDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(escapeSupplyRockPos));
         if (eyeDist > 3.9) {
-            moveExec.tickNavigate(bot, escapeSupplyRockPos, 2.2, false, false, true, 0.88, false, fallMit, arbiter);
+            moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(escapeSupplyRockPos, 3.9, null),
+                false, false, true, 0.88, false, fallMit, arbiter);
             return true;
         }
         final BlockPos supplyPos = escapeSupplyRockPos.immutable();
@@ -2369,7 +2379,8 @@ public final class AutonomyEngine {
 
         double eyeDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(targetPos));
         if (eyeDist > 3.9) {
-            moveExec.tickNavigate(bot, targetPos, 2.2, false, true, true, 0.90, true, fallMit, arbiter);
+            moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(targetPos, 3.9, null),
+                false, true, true, 0.90, true, fallMit, arbiter);
             return true;
         }
         final BlockPos oppPos = targetPos.immutable();
@@ -2854,7 +2865,8 @@ public final class AutonomyEngine {
         BlockPos cobweb = findExposedNaturalResource(level, bot, TechTreePlanner.MineResource.COBWEB, 22);
         if (cobweb != null) {
             if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(cobweb)) > 4.0) {
-                moveExec.tickNavigate(bot, cobweb, 2.0, false, false, false, 0.88, true, fallMit, arbiter);
+                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(cobweb, 3.9, null),
+                    false, true, false, 0.88, true, fallMit, arbiter);
             } else {
                 int swordOrShear = HomesteadManager.findItemInInventory(bot.getInventory(),
                     s -> s.getItem() instanceof SwordItem || s.getItem() instanceof ShearsItem);
@@ -2956,7 +2968,8 @@ public final class AutonomyEngine {
         BlockPos gravelPos = findExposedNaturalResource(level, bot, TechTreePlanner.MineResource.GRAVEL, 22);
         if (gravelPos != null) {
             if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(gravelPos)) > 4.0) {
-                moveExec.tickNavigate(bot, gravelPos, 2.0, false, false, false, 0.88, true, fallMit, arbiter);
+                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(gravelPos, 3.9, null),
+                    false, true, false, 0.88, true, fallMit, arbiter);
             } else {
                 final BlockPos natGravel = gravelPos.immutable();
                 moveExec.tickProgressiveMineBlock(bot, level, gaze, natGravel, arbiter, "mine_natural_gravel", true, true, -1, () -> {

@@ -250,10 +250,40 @@ public final class MovementPhysics {
         double currentFootY,
         double returnProbability
     ) {
-        BlockPos supportPos = BlockPos.containing(footCell.getX() + 0.5, currentFootY - 0.08, footCell.getZ() + 0.5);
-        BlockState supportState = level.getBlockState(supportPos);
-        SurfaceContract contract = profileSupportSurface(level, supportPos, supportState, bot);
-        if (contract.isTransient()) return null; // Never pillar on a collapsing Big Dripleaf!
+        return selectBestPillarOption(level, bot, footCell, currentFootY, returnProbability, false, 0);
+    }
+
+    /**
+     * Multi-block-aware pillar option selector:
+     * - {@code virtualSupportBelow = true} models standing atop an already-planned virtual pillar block in A*;
+     * - {@code alreadyPlannedBlocks} enforces real inventory capacity (counting DAG-amplified equivalents);
+     * - DAG-upgradable parents (e.g. Log -> 4x Planks) are priced at expanded output cost + small craft overhead
+     *   in non-crisis planning so cheap rocks & ready planks always win first, while Logs remain usable via JIT expansion.
+     */
+    @Nullable
+    public static PillarPlacementOption selectBestPillarOption(
+        ServerLevel level,
+        AgentPlayer bot,
+        BlockPos footCell,
+        double currentFootY,
+        double returnProbability,
+        boolean virtualSupportBelow,
+        int alreadyPlannedBlocks
+    ) {
+        SurfaceContract contract;
+        if (virtualSupportBelow) {
+            contract = new SurfaceContract(1.0f, 1.0f, 0.6f, Integer.MAX_VALUE, false, false);
+        } else {
+            BlockPos supportPos = BlockPos.containing(footCell.getX() + 0.5, currentFootY - 0.08, footCell.getZ() + 0.5);
+            BlockState supportState = level.getBlockState(supportPos);
+            contract = profileSupportSurface(level, supportPos, supportState, bot);
+            if (contract.isTransient()) return null; // Never pillar on a collapsing Big Dripleaf!
+        }
+
+        var inv = bot.getInventory();
+        if (alreadyPlannedBlocks > 0 && LogicalRoleCatalog.countEffectiveScaffoldBlocks(inv) <= alreadyPlannedBlocks) {
+            return null;
+        }
 
         int jb = getJumpBoostLevel(bot);
         double maxApexFootY = currentFootY + jumpApexHeight(jb, contract.jumpFactor());
@@ -263,8 +293,8 @@ public final class MovementPhysics {
         PillarPlacementOption best = null;
         double bestCost = Double.POSITIVE_INFINITY;
 
-        var inv = bot.getInventory();
-        int maxSlot = bot.getController().isInTightMeleeCrisis() ? 9 : 36;
+        boolean inTightCrisis = bot.getController().isInTightMeleeCrisis();
+        int maxSlot = inTightCrisis ? 9 : 36;
         for (int slot = 0; slot < maxSlot; slot++) {
             ItemStack st = inv.getItem(slot);
             if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
@@ -281,8 +311,8 @@ public final class MovementPhysics {
             }
             if (!CompatBridge.canPlaceInClaim(bot, targetCell)) continue;
 
-            // FallingBlock (sand/gravel) requires solid support directly underneath targetCell
-            if (candidateBlock instanceof FallingBlock
+            // FallingBlock (sand/gravel) requires solid support directly underneath targetCell (virtual pillar counts!)
+            if (!virtualSupportBelow && candidateBlock instanceof FallingBlock
                 && level.getBlockState(targetCell.below()).getCollisionShape(level, targetCell.below()).isEmpty()) {
                 continue;
             }
@@ -313,7 +343,15 @@ public final class MovementPhysics {
 
             // Economic + Time Cost across L1+L2 TERRAIN_BLOCK logical slot (small +2 tick swap overhead for L2)
             double actionTicks = PILLAR_STEP_PENALTY / Math.min(1.0, gainY);
-            double econTicks = expectedPlacementMaterialCost(bot, level, targetCell, st, placedState, returnProbability);
+            double econTicks;
+            TechTreePlanner.ScaffoldUpgradeRule scafUpg = !inTightCrisis ? TechTreePlanner.getScaffoldUpgrade(st.getItem()) : null;
+            if (scafUpg != null && scafUpg.rule().outputItem() instanceof BlockItem outBi) {
+                BlockState expandedState = outBi.getBlock().defaultBlockState();
+                econTicks = expectedPlacementMaterialCost(bot, level, targetCell, new ItemStack(outBi), expandedState, returnProbability)
+                    + (2.0 / Math.max(1.0, scafUpg.amplificationRatio())) + 1.5;
+            } else {
+                econTicks = expectedPlacementMaterialCost(bot, level, targetCell, st, placedState, returnProbability);
+            }
             double swapTicks = slot >= 9 ? 2.0 : 0.0;
             double totalCost = actionTicks + econTicks + swapTicks;
             if (totalCost < bestCost) {
@@ -333,7 +371,8 @@ public final class MovementPhysics {
     ) {
         if (!CompatBridge.canPlaceInClaim(bot, airSupportCell)) return -1;
         var inv = bot.getInventory();
-        int maxSlot = bot.getController().isInTightMeleeCrisis() ? 9 : 36;
+        boolean inTightCrisis = bot.getController().isInTightMeleeCrisis();
+        int maxSlot = inTightCrisis ? 9 : 36;
         int bestSlot = -1;
         double bestCost = Double.POSITIVE_INFINITY;
         for (int slot = 0; slot < maxSlot; slot++) {
@@ -345,8 +384,16 @@ public final class MovementPhysics {
             if (SensitiveAuditManager.isFragileOrRedstoneFixture(def) || def.hasBlockEntity()) continue;
             if (!def.isCollisionShapeFullBlock(level, airSupportCell)) continue;
 
-            double cost = expectedPlacementMaterialCost(bot, level, airSupportCell, st, def, returnProbability)
-                + (slot >= 9 ? 2.0 : 0.0);
+            double cost;
+            TechTreePlanner.ScaffoldUpgradeRule scafUpg = !inTightCrisis ? TechTreePlanner.getScaffoldUpgrade(st.getItem()) : null;
+            if (scafUpg != null && scafUpg.rule().outputItem() instanceof BlockItem outBi) {
+                BlockState expandedDef = outBi.getBlock().defaultBlockState();
+                cost = expectedPlacementMaterialCost(bot, level, airSupportCell, new ItemStack(outBi), expandedDef, returnProbability)
+                    + (2.0 / Math.max(1.0, scafUpg.amplificationRatio())) + 1.5;
+            } else {
+                cost = expectedPlacementMaterialCost(bot, level, airSupportCell, st, def, returnProbability);
+            }
+            cost += (slot >= 9 ? 2.0 : 0.0);
             if (cost < bestCost) {
                 bestCost = cost;
                 bestSlot = slot;
@@ -373,7 +420,7 @@ public final class MovementPhysics {
         return irreversibleLoss + reclaimEffort;
     }
 
-    public static double intrinsicMaterialValue(BlockState state) {
+    private static double rawIntrinsicMaterialValue(BlockState state) {
         Block b = state.getBlock();
         if (b == Blocks.NETHERITE_BLOCK || b == Blocks.BEACON) return 2400.0;
         if (b == Blocks.DIAMOND_BLOCK || b == Blocks.EMERALD_BLOCK) return 900.0;
@@ -385,15 +432,34 @@ public final class MovementPhysics {
         if (b instanceof TransparentBlock || id.contains("glass") || id.contains("ice") || b == Blocks.GLOWSTONE) {
             return 45.0;
         }
-        if (state.is(BlockTags.LOGS)) return 10.0;
-        if (state.is(BlockTags.PLANKS) || id.contains("slab") || id.contains("stairs") || id.contains("brick")) {
-            return 4.5;
+        if (state.is(BlockTags.LOGS) || id.endsWith("_log") || id.endsWith("_stem") || id.equals("bamboo_block")) {
+            return 24.0;
+        }
+        if (state.is(BlockTags.PLANKS) || id.endsWith("_planks") || id.contains("slab") || id.contains("stairs") || id.contains("brick")) {
+            return 4.0;
         }
         if (b == Blocks.COBBLESTONE || b == Blocks.COBBLED_DEEPSLATE || b == Blocks.DIRT
-            || b == Blocks.NETHERRACK || b == Blocks.STONE || b == Blocks.DEEPSLATE) {
+            || b == Blocks.NETHERRACK || b == Blocks.STONE || b == Blocks.DEEPSLATE
+            || b == Blocks.ANDESITE || b == Blocks.DIORITE || b == Blocks.GRANITE || b == Blocks.TUFF) {
             return 1.0;
         }
         return 8.0;
+    }
+
+    /**
+     * Value-conserving material placement value:
+     * - Aligns all cave rocks (Diorite, Andesite, Granite, Tuff) with Cobble/Dirt at 1.0;
+     * - Automatically prices any 2x2 DAG-amplifiable parent (e.g. Log -> 4x Planks, BambooBlock -> 2x Planks)
+     *   at {@code >= amplificationRatio * V(output) + 8.0} so raw compressed materials never beat rocks or planks!
+     */
+    public static double intrinsicMaterialValue(BlockState state) {
+        double raw = rawIntrinsicMaterialValue(state);
+        TechTreePlanner.ScaffoldUpgradeRule upg = TechTreePlanner.getScaffoldUpgrade(state.getBlock().asItem());
+        if (upg != null && upg.rule().outputItem() instanceof BlockItem outBi) {
+            double outVal = rawIntrinsicMaterialValue(outBi.getBlock().defaultBlockState());
+            return Math.max(raw, upg.amplificationRatio() * outVal + 8.0);
+        }
+        return raw;
     }
 
     /**

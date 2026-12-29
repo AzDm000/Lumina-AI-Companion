@@ -402,9 +402,16 @@ public final class MarginalOpportunityEvaluator {
                         }
                     }
 
-                    // Visible Ore-Vein Cluster Amortization (MVT patch value): amortize walk-over cost across adjacent visible ore!
+                    // Visible Ore-Vein Cluster Amortization (MVT patch value): amortize walk-over & pillar cost across visible vein!
+                    int reqPillars = estimateRequiredPillarBlocks(wy, bot.getY(), MovementPhysics.entityEyeHeight());
+                    if (reqPillars > 0 && LogicalRoleCatalog.countEffectiveScaffoldBlocks(inv) < reqPillars + 2) {
+                        continue; // Cannot safely pillar up to this elevated ore without carried scaffold blocks
+                    }
                     int visibleVeinSize = countAdjacentVisibleOreCluster(level, wv, mp, st.getBlock(), 8);
-                    double amortizedApproachSec = (dist * 0.45) / Math.sqrt(visibleVeinSize);
+                    double pillarSec = computePillarDetourSeconds(
+                        reqPillars, prices.shadowPrice(ResourceShadowPricing.Capability.TERRAIN_SCAFFOLD)
+                    );
+                    double amortizedApproachSec = (dist * 0.45 + pillarSec) / Math.sqrt(visibleVeinSize);
                     double totalSec = amortizedApproachSec + (mineTicks / 20.0) + 0.45;
                     double clusterBoostedVal = UtilityCurves.clamp01(resMarginalVal + Math.min(0.08, (visibleVeinSize - 1) * 0.02));
 
@@ -422,6 +429,18 @@ public final class MarginalOpportunityEvaluator {
             }
         }
         return best;
+    }
+
+    /** Minimum pillar blocks needed to bring eye level within comfortable 3.2m reach of an elevated ore block. */
+    static int estimateRequiredPillarBlocks(int oreY, double botFootY, double eyeHeight) {
+        double verticalExcess = oreY - (botFootY + eyeHeight + 3.2);
+        return verticalExcess > 0.0 ? (int) Math.ceil(verticalExcess) : 0;
+    }
+
+    /** Pillar climb detour time-cost coupling vertical blocks with TERRAIN_SCAFFOLD dual shadow price. */
+    static double computePillarDetourSeconds(int requiredPillarBlocks, double scaffoldShadowPrice) {
+        if (requiredPillarBlocks <= 0) return 0.0;
+        return requiredPillarBlocks * (0.85 + 0.65 * UtilityCurves.clamp01(scaffoldShadowPrice));
     }
 
     /** Counts connected known-visible blocks of the same ore type (capped at {@code maxCount}, strictly zero X-Ray). */

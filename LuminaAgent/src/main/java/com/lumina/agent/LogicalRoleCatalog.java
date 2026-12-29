@@ -214,14 +214,15 @@ public final class LogicalRoleCatalog {
 
     /**
      * Scores a terrain block stack for {@link LogicalRole#TERRAIN_BLOCK} (pillar / bridge logical slot)
-     * across all 36 main slots: favors abundant cheap full solid non-falling blocks (cobble, deepslate, dirt, planks).
+     * across all 36 main slots: bounded logarithmic abundance guarantees strict monotonicity
+     * (cheap rocks/dirt > planks >> unexpanded logs even when 64 logs sit in the hotbar!).
      */
     public static double scoreTerrainBlockStack(ItemStack stack, boolean inHotbar) {
         if (!isValidTerrainBlock(stack)) return -1e9;
         Block b = ((BlockItem) stack.getItem()).getBlock();
         double matCost = MovementPhysics.intrinsicMaterialValue(b.defaultBlockState());
-        double abundance = Math.min(64, stack.getCount()) * 0.22;
-        return 40.0 - matCost * 1.8 + abundance + (inHotbar ? 2.0 : 0.0);
+        double abundance = Math.log1p(Math.min(64, stack.getCount())) * 0.8;
+        return 40.0 - matCost * 2.5 + abundance + (inHotbar ? 1.5 : 0.0);
     }
 
     /** True if {@code stack} is a safe non-falling full solid block suitable for {@link LogicalRole#TERRAIN_BLOCK}. */
@@ -244,6 +245,23 @@ public final class LogicalRoleCatalog {
             if (isValidTerrainBlock(st)) {
                 total += st.getCount();
             }
+        }
+        return total;
+    }
+
+    /**
+     * Counts effective scaffold block capacity across the 36-slot inventory, factoring in pre-baked
+     * 2x2 scaffold-amplification DAG edges (e.g. 1 Log = 4 Planks equivalent).
+     */
+    public static int countEffectiveScaffoldBlocks(Inventory inv) {
+        if (inv == null) return 0;
+        int total = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!isValidTerrainBlock(st)) continue;
+            TechTreePlanner.ScaffoldUpgradeRule upg = TechTreePlanner.getScaffoldUpgrade(st.getItem());
+            int mult = upg != null ? Math.max(1, (int) Math.floor(upg.amplificationRatio())) : 1;
+            total += st.getCount() * mult;
         }
         return total;
     }
