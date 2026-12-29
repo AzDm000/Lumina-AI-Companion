@@ -206,6 +206,8 @@ public final class AgentController {
     private int pillarRemaining = 0;
     private boolean pillarStepMidair = false;
     private int pillarAirTicks = 0;
+    private int pillarStallTicks = 0;
+    private int pillarLastY = Integer.MIN_VALUE;
     private int explicitEatRemaining = 0;
 
     // Boat crossing lifecycle (deploy -> row -> dismount & reclaim own boat)
@@ -743,6 +745,8 @@ public final class AgentController {
         this.blockTaskReason = reason != null ? reason : "pillar_up";
         this.pillarStepMidair = false;
         this.pillarAirTicks = 0;
+        this.pillarStallTicks = 0;
+        this.pillarLastY = bot.blockPosition().getY();
         clearInputs();
     }
 
@@ -1293,9 +1297,7 @@ public final class AgentController {
         }
         // Note: Screen close-on-preemption is now handled cleanly with ZERO behavior whitelists by
         // workstationSession.reconcileEndOfTick(bot, loadoutPrep) right after the winning behavior executes!
-        if (chosen != ActiveBehavior.BREAK_BLOCK && chosen != ActiveBehavior.CLEANUP_FOOTPRINT
-            && chosen != ActiveBehavior.GOTO && chosen != ActiveBehavior.FOLLOW
-            && chosen != ActiveBehavior.AUTONOMY) {
+        if (!retainsProgressiveMining(chosen)) {
             movementExecutor.cancelProgressiveMining(bot.serverLevel());
         }
 
@@ -1723,6 +1725,23 @@ public final class AgentController {
         return true;
     }
 
+    /** Behaviors that legitimately drive progressive block mining across consecutive ticks. */
+    static boolean retainsProgressiveMining(ActiveBehavior b) {
+        return b == ActiveBehavior.BREAK_BLOCK
+            || b == ActiveBehavior.CLEANUP_FOOTPRINT
+            || b == ActiveBehavior.GOTO
+            || b == ActiveBehavior.FOLLOW
+            || b == ActiveBehavior.AUTONOMY
+            || b == ActiveBehavior.PILLAR_UP;
+    }
+
+    /** True iff overhead ceiling block can be broken reasonably with current tools (never punch stone barehanded!). */
+    static boolean canBreakCeilingForPillar(BlockState ceilSt, MovementPhysics.MiningOption mine) {
+        if (ceilSt == null || mine == null || mine.mineTicks() > 90) return false;
+        if (ceilSt.requiresCorrectToolForDrops() && !mine.willDrop()) return false;
+        return true;
+    }
+
     /**
      * Unified Pure-Input Pillar-Up delegated to MovementExecutor.tickUnifiedPillarStep
      * (single source of truth shared across Pathfinder, combat vertical escape, and explicit /agent pillar).
@@ -1736,15 +1755,35 @@ public final class AgentController {
 
         ServerLevel level = bot.serverLevel();
         BlockPos curCell = bot.blockPosition();
+        if (curCell.getY() > pillarLastY) {
+            pillarLastY = curCell.getY();
+            pillarStallTicks = 0;
+        } else if (++pillarStallTicks > 160) {
+            clearBlockTask();
+            BridgeServer.emitActionEvent(bot, "pillar_failed",
+                "Pillaring stalled with no altitude gain at " + curCell.toShortString());
+            return;
+        }
+
         MovementPhysics.PillarPlacementOption opt = MovementPhysics.selectBestPillarOption(
             level, bot, curCell, bot.getY(), 0.92
         );
         if (opt == null && !movementExecutor.isInCriticalMicroFrame(bot, fallMitigation)) {
-            // Unified ceiling-break pillar capability: if overhead rock blocks jumping and we have terrain blocks,
-            // mine the single directly-visible natural ceiling block first instead of failing immediately!
+            // Unified ceiling-break pillar capability: break the lowest solid natural ceiling block obstructing
+            // pillar clearance ONLY when we actually have a viable tool (never punch stone/ore barehanded!).
             BlockPos ceilingPos = curCell.above();
             BlockState ceilSt = level.getBlockState(ceilingPos);
+            if (ceilSt.getCollisionShape(level, ceilingPos).isEmpty()) {
+                BlockPos upperCeiling = curCell.above(2);
+                BlockState upperSt = level.getBlockState(upperCeiling);
+                if (!upperSt.getCollisionShape(level, upperCeiling).isEmpty()
+                    && upperCeiling.getY() < Math.floor(bot.getY()) + 1.05 + MovementPhysics.entityHeight()) {
+                    ceilingPos = upperCeiling;
+                    ceilSt = upperSt;
+                }
+            }
             if (!ceilSt.isAir()
+                && !ceilSt.getCollisionShape(level, ceilingPos).isEmpty()
                 && !Pathfinder.isHazard(level, ceilingPos)
                 && !(ceilSt.getBlock() instanceof net.minecraft.world.level.block.FallingBlock)
                 && ceilSt.getDestroySpeed(level, ceilingPos) >= 0.0f
@@ -1753,7 +1792,15 @@ public final class AgentController {
                 && !SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, ceilingPos, ceilSt)
                 && worldView.sampleAnthropicPotential(level, ceilingPos) < 0.42
                 && LogicalRoleCatalog.findBestTerrainBlockSlot(bot.getInventory()) >= 0) {
-                movementExecutor.tickProgressiveMineBlock(bot, level, gaze, ceilingPos, arbiter, "pillar_break_ceiling", true);
+                MovementPhysics.MiningOption mine = MovementPhysics.evaluateBestMiningTool(bot, level, ceilingPos, ceilSt);
+                if (canBreakCeilingForPillar(ceilSt, mine)) {
+                    movementExecutor.tickProgressiveMineBlock(bot, level, gaze, ceilingPos, arbiter, "pillar_break_ceiling", true);
+                    return;
+                }
+                String blockId = BuiltInRegistries.BLOCK.getKey(ceilSt.getBlock()).getPath();
+                clearBlockTask();
+                BridgeServer.emitActionEvent(bot, "pillar_failed",
+                    "Overhead block " + blockId + " requires a proper mining tool not currently in inventory (mineTicks=" + mine.mineTicks() + ")");
                 return;
             }
             clearBlockTask();
@@ -1766,7 +1813,10 @@ public final class AgentController {
         double targetSurfY = opt != null ? opt.newSurfaceY() : (curCell.getY() + 1.0);
         int slot = opt != null ? opt.inventorySlot() : -1;
         MovementExecutor.PillarStepOutcome outcome = movementExecutor.tickUnifiedPillarStep(
-            bot, level, gaze, placePos, targetSurfY, slot, arbiter, blockTaskReason, 93, () -> pillarRemaining--
+            bot, level, gaze, placePos, targetSurfY, slot, arbiter, blockTaskReason, 93, () -> {
+                pillarRemaining--;
+                pillarStallTicks = 0;
+            }
         );
         if (outcome == MovementExecutor.PillarStepOutcome.FAILED) {
             clearBlockTask();

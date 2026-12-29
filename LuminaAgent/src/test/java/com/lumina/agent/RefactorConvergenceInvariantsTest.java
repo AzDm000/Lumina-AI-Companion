@@ -111,6 +111,20 @@ class RefactorConvergenceInvariantsTest {
         // Top-slab overhang at y=50.5 MUST still be rejected (50.94 > 50.5)!
         assertTrue(stairHeadTop > 50.5,
             "Jump clearance must still catch top-slab overhangs at y=50.5");
+
+        // PILLAR_UP MUST retain progressive mining across ticks (never wipe progress to 0 every tick!)
+        assertTrue(AgentController.retainsProgressiveMining(AgentController.ActiveBehavior.PILLAR_UP),
+            "PILLAR_UP must be retained so ceiling-break pillaring does not reset miningProgress every tick");
+        // Barehand punching stone (requiresCorrectToolForDrops=true, canDropItem=false, 150 ticks) MUST be rejected!
+        assertFalse(AgentController.canBreakCeilingForPillar(
+            Blocks.STONE.defaultBlockState(), new MovementPhysics.MiningOption(0, 150, false)),
+            "tickPillarUp must never punch stone barehanded when no pickaxe is carried");
+        assertTrue(AgentController.canBreakCeilingForPillar(
+            Blocks.STONE.defaultBlockState(), new MovementPhysics.MiningOption(0, 15, true)),
+            "tickPillarUp should allow breaking stone ceiling when carrying a real pickaxe");
+        assertTrue(AgentController.canBreakCeilingForPillar(
+            Blocks.DIRT.defaultBlockState(), new MovementPhysics.MiningOption(0, 15, true)),
+            "tickPillarUp should allow breaking soft dirt ceiling even without a pickaxe");
     }
 
     @Test
