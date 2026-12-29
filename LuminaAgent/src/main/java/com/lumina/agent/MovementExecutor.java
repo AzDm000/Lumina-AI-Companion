@@ -515,6 +515,23 @@ public final class MovementExecutor {
         return tickProgressiveMineBlock(bot, level, gaze, targetPos, arbiter, owner, autonomous, autoSelectBestTool, -1);
     }
 
+    /**
+     * Physical Zero-Through-Wall Mining Invariant:
+     * True iff an unobstructed {@code ClipContext.Block.OUTLINE} ray from {@code eye} reaches {@code targetPos}
+     * within {@code maxReach} (or {@code eye} is physically inside {@code targetPos} during suffocation rescue).
+     */
+    static boolean hasMiningLineOfSight(
+        net.minecraft.world.level.BlockGetter level, Vec3 eye, BlockPos targetPos, double maxReach,
+        @Nullable net.minecraft.world.entity.Entity ctxEntity
+    ) {
+        if (level == null || eye == null || targetPos == null) return false;
+        if (BlockPos.containing(eye).equals(targetPos)) return true;
+        var ctx = ctxEntity != null
+            ? net.minecraft.world.phys.shapes.CollisionContext.of(ctxEntity)
+            : net.minecraft.world.phys.shapes.CollisionContext.empty();
+        return WorkstationSession.raycastBlockHitFromEye(level, eye, targetPos, maxReach, null, ctx) != null;
+    }
+
     public boolean tickProgressiveMineBlock(
         AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
         ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool, int forcedHotbarSlot
@@ -534,6 +551,15 @@ public final class MovementExecutor {
             blacklistWaypoint(targetPos, level.getGameTime() + 600L);
             return false;
         }
+        // Physical Zero-Through-Wall Mining Invariant: NEVER destroy a block occluded behind another solid block!
+        BlockHitResult losHit = BlockPos.containing(bot.getEyePosition()).equals(targetPos)
+            ? null
+            : WorkstationSession.raycastBlockHit(level, bot, targetPos, MovementPhysics.BLOCK_INTERACT_REACH);
+        if (!BlockPos.containing(bot.getEyePosition()).equals(targetPos) && losHit == null) {
+            cancelProgressiveMining(level);
+            blacklistWaypoint(targetPos, level.getGameTime() + 120L);
+            return false;
+        }
 
         if (activeMiningPos == null || !activeMiningPos.equals(targetPos)) {
             if (activeMiningPos != null) {
@@ -548,7 +574,7 @@ public final class MovementExecutor {
         MovementPhysics.MiningOption toolOpt = autoSelectBestTool
             ? MovementPhysics.evaluateBestMiningTool(bot, level, targetPos, state)
             : null;
-        Vec3 hitCenter = Vec3.atCenterOf(targetPos);
+        Vec3 hitCenter = losHit != null ? losHit.getLocation() : Vec3.atCenterOf(targetPos);
 
         dispatch(arbiter, ChannelArbiter.Channel.LOOK, 78, 1, owner,
             () -> gaze.trackPoint(bot, hitCenter, 1.05f, false));

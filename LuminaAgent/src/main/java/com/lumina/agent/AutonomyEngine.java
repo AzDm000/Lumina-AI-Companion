@@ -605,6 +605,7 @@ public final class AutonomyEngine {
         }
 
         TechTreePlanner.autoEquipArmorUpgrades(bot);
+        maybeRefillEmptyWaterBucketNearby(level, bot, gaze, arbiter);
 
         switch (activeProject.kind()) {
             case REPAIR_2X2 -> {
@@ -821,18 +822,46 @@ public final class AutonomyEngine {
             }
         }
 
-        // 7. Natural Cave Expedition (Concave Iron/Coal Saturation + Pickaxe-Durability × Depth readiness!)
+        // 7. Scarcity-Driven & Readiness-Coupled Cave Expedition (ExpeditionEconomics):
+        //    Couples BaselineKit scarce source-material deficits (iron, coal, diamond, worn gear) with 7-dim
+        //    bottleneck Readiness (food, pickaxe durability, wood/log support, torches, combat, water, bag space)
+        //    and backpropagates prerequisite boost onto the exact bottleneck prep task BEFORE going underground!
         int totalIron = totalKnownIronEquivalent(hm, inv);
-        boolean fullIronArmor = isFullIronOrBetterArmor(bot);
-        if (inOverworld && bestPickTier >= 2.0 && (!fullIronArmor || totalIron < 14 || coalKnown < 10)) {
-            int effPickDur = estimateEffectivePickaxeDurability(level, bot);
-            double durReadiness = Math.min(1.0, effPickDur / 40.0);
-            // Concave marginal desire: decays exponentially as iron stock approaches saturation and scales with pickaxe reserve!
-            double ironGap = fullIronArmor ? Math.exp(-totalIron / 10.0) * 0.45 : (0.78 * Math.exp(-totalIron / 22.0));
-            double caveDesire = Math.max(ironGap, coalKnown < 4 ? 0.58 : 0.0) * durReadiness;
-            if (caveDesire > 0.22) {
+        int totalDiamonds = TechTreePlanner.countCarried(inv, Items.DIAMOND) + hm.getBelievedItemCount(Items.DIAMOND);
+        ExpeditionEconomics.BaselineKitDeficit kitDeficit = ExpeditionEconomics.computeBaselineKitDeficit(
+            bot, hm, totalIron, coalKnown, totalDiamonds
+        );
+        int effPickDur = estimateEffectivePickaxeDurability(level, bot);
+        ExpeditionEconomics.ReadinessBreakdown caveReadiness = ExpeditionEconomics.evaluateBotReadiness(
+            level, bot, ExpeditionEconomics.ReadinessProfile.CAVE_MINING, effPickDur
+        );
+        if (inOverworld && bestPickTier >= 2.0 && kitDeficit.caveMiningDemand() > 0.18) {
+            double caveDesire = kitDeficit.caveMiningDemand() * (0.25 + 0.75 * caveReadiness.compositeReadiness());
+            if (caveDesire > 0.20) {
                 addCandidate(candidates, now, "cave_mining_expedition", ProjectKind.CAVE_EXPEDITION,
-                    "寻找自然洞穴插火把探矿（煤/铁）", null, 1, caveDesire, 0.15 * wanderlust, 0.6);
+                    "寻找自然洞穴插火把探矿（煤/铁/钻石）", null, 1, caveDesire, 0.15 * wanderlust, 0.6);
+            }
+            // Prerequisite Pressure Backpropagation: if high mining demand is bottlenecked by wood/torches/bag space,
+            // elevate the exact preparation task so she stocks up BEFORE diving underground!
+            double prepBoost = caveReadiness.prerequisiteBoost(kitDeficit.caveMiningDemand());
+            if (prepBoost > 0.12) {
+                switch (caveReadiness.bottleneck()) {
+                    case WOOD_SUPPORT -> {
+                        int desiredLogs = Math.max(6, (int) Math.ceil(kitDeficit.logDeficit()));
+                        addCandidate(candidates, now, "prep_expedition_wood", ProjectKind.CRAFT_TARGET,
+                            "下矿前先备足原木/木板（地下合成火把与备用镐支撑）", Items.OAK_PLANKS, desiredLogs * 4,
+                            Math.min(0.86, 0.42 + prepBoost), 0.0, 0.3);
+                    }
+                    case TORCH_LIGHT -> scoreCraftCandidate(level, bot, candidates, now, "prep_expedition_torches",
+                        "下矿前先准备火把照明", Items.TORCH, 16, Math.min(0.84, 0.40 + prepBoost), "下矿前先准备火把照明");
+                    case INVENTORY_SPACE -> {
+                        if (hm.hasHomestead() && hm.hasValuableSurplusWorthStoring(bot) && !hm.needsStorageExpansion()) {
+                            addCandidate(candidates, now, "store_surplus_l3", ProjectKind.STORE_SURPLUS_L3,
+                                "下矿前先回基地腾空背包", null, 1, Math.min(0.86, 0.45 + prepBoost), 0.0, 0.2);
+                        }
+                    }
+                    default -> {}
+                }
             }
         }
 
@@ -1895,26 +1924,38 @@ public final class AutonomyEngine {
         }
         if (caveWaypointPos == null) {
             BlockPos chosenFrontier = null;
+            int targetStratumY = wanted == TechTreePlanner.MineResource.COBBLESTONE ? 32
+                : (wanted == TechTreePlanner.MineResource.COAL ? 44 : 16);
+            boolean needGoDeeper = bot.blockPosition().getY() > targetStratumY + 6;
             if (caveWv.isSubterranean(level, bot.blockPosition())) {
                 // First consult sparse CaveTopologyGraph (6.5m merge radius) for unexplored topological frontiers!
+                // When still above target ore stratum, reject upward-climbing frontiers (prevents y=43 -> y=63 inversion!).
                 List<BlockPos> topoRoute = caveWv.getTopologyGraph().findRouteToBestFrontier(bot.blockPosition(), nowMs, false);
                 for (BlockPos step : topoRoute) {
-                    if (!isCaveNodeExcluded(step, nowMs)) {
+                    if (!isCaveNodeExcluded(step, nowMs)
+                        && (!needGoDeeper || step.getY() <= bot.blockPosition().getY() + 1)) {
                         chosenFrontier = step;
                         break;
                     }
                 }
                 if (chosenFrontier == null) {
-                    List<BlockPos> frontiers = caveWv.getVoxelGrid().extractStandableOpticalFrontiers(bot.blockPosition(), 12, 3, false);
+                    List<BlockPos> frontiers = caveWv.getVoxelGrid().extractStandableOpticalFrontiers(bot.blockPosition(), 12, 4, false);
                     for (BlockPos f : frontiers) {
-                        if (!isCaveNodeExcluded(f, nowMs)) {
+                        if (!isCaveNodeExcluded(f, nowMs)
+                            && (!needGoDeeper || f.getY() <= bot.blockPosition().getY() + 1)) {
                             chosenFrontier = f;
                             break;
                         }
                     }
                 }
             }
-            caveWaypointPos = chosenFrontier != null ? chosenFrontier : findNaturalCaveWaypoint(level, bot, 28);
+            if (chosenFrontier == null) {
+                BlockPos natCave = findNaturalCaveWaypoint(level, bot, 28);
+                if (natCave != null && (!needGoDeeper || natCave.getY() <= bot.blockPosition().getY() + 1)) {
+                    chosenFrontier = natCave;
+                }
+            }
+            caveWaypointPos = chosenFrontier;
             if (caveWaypointPos != null) {
                 double initDist = bot.position().distanceTo(Vec3.atBottomCenterOf(caveWaypointPos));
                 caveWaypointBestDist = initDist;
@@ -2279,11 +2320,74 @@ public final class AutonomyEngine {
         return true;
     }
 
+    /** Minimum horizontal exclusion buffer (blocks) around own homestead anchor where mine shafts must NEVER start. */
+    static final double HOMESTEAD_MINING_EXCLUSION_RADIUS = 24.0;
+
+    static boolean isOutsideHomesteadMiningBuffer(BlockPos pos, @Nullable BlockPos homesteadAnchor) {
+        if (pos == null || homesteadAnchor == null) return true;
+        double dx = pos.getX() - homesteadAnchor.getX();
+        double dz = pos.getZ() - homesteadAnchor.getZ();
+        return (dx * dx + dz * dz) >= HOMESTEAD_MINING_EXCLUSION_RADIUS * HOMESTEAD_MINING_EXCLUSION_RADIUS;
+    }
+
+    /**
+     * Opportunistically refills an empty carried BUCKET into a WATER_BUCKET whenever standing within reach
+     * of an open water source block (eliminates carrying empty buckets into lava caves!).
+     */
+    private void maybeRefillEmptyWaterBucketNearby(
+        ServerLevel level, AgentPlayer bot, GazeController gaze, ChannelArbiter arbiter
+    ) {
+        if (level.dimensionType().ultraWarm() || bot.isInLava() || bot.isOnFire()) return;
+        Inventory inv = bot.getInventory();
+        if (TechTreePlanner.countCarried(inv, Items.WATER_BUCKET) > 0) return;
+        int emptySlot = HomesteadManager.findItemInInventory(inv, s -> s.is(Items.BUCKET));
+        if (emptySlot < 0) return;
+
+        BlockPos origin = bot.blockPosition();
+        BlockPos waterSrc = null;
+        double bestDistSq = Double.POSITIVE_INFINITY;
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dy = -2; dy <= 1; dy++) {
+                for (int dz = -3; dz <= 3; dz++) {
+                    BlockPos p = origin.offset(dx, dy, dz);
+                    var fluid = level.getFluidState(p);
+                    if (!fluid.is(net.minecraft.tags.FluidTags.WATER) || !fluid.isSource()) continue;
+                    double dSq = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(p));
+                    if (dSq > 16.0 || dSq >= bestDistSq) continue;
+                    if (!CompatBridge.canUseBucketInClaim(bot, p)) continue;
+                    bestDistSq = dSq;
+                    waterSrc = p.immutable();
+                }
+            }
+        }
+        if (waterSrc == null) return;
+
+        final BlockPos targetWater = waterSrc;
+        final int bucketSlot = emptySlot;
+        Vec3 aim = Vec3.atCenterOf(targetWater);
+        arbiter.submit(ChannelArbiter.Channel.LOOK, 52, 1, "refill_water_look",
+            () -> gaze.trackPoint(bot, aim, 0.90f, false));
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 52, 1, "refill_water_bucket", true, () -> {
+            if (!GazeController.isLookAligned(bot, aim, 28.0f)) return;
+            int hot = bucketSlot < 9 ? bucketSlot : HomesteadManager.promoteToHotbar(bot.getInventory(), bucketSlot);
+            if (hot < 0 || hot >= 9) return;
+            bot.getInventory().selected = hot;
+            if (!bot.getMainHandItem().is(Items.BUCKET)) return;
+            bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
+            bot.swing(InteractionHand.MAIN_HAND, true);
+        });
+    }
+
     private boolean startUnifiedGeologicalDig(ServerLevel level, AgentPlayer bot, TechTreePlanner.MineResource wanted) {
         BlockPos feet = bot.blockPosition();
         SubjectiveWorldView wv = bot.getController().getWorldView();
         if (bot.isInWater() || bot.isInLava()) return false;
         if (isCaveSectorOnCooldown(feet, System.currentTimeMillis())) return false;
+        // Never start digging a mine shaft inside or right beside our own homestead!
+        HomesteadManager hm = homesteadOf(bot);
+        if (hm.hasHomestead() && !isOutsideHomesteadMiningBuffer(feet, hm.getHomesteadAnchor())) {
+            return false;
+        }
         if (!CompatBridge.canEditClaim(bot, feet) || wv.sampleAnthropicPotential(level, feet) >= 0.15) return false;
         if (level.getBlockState(feet.below()).getBlock() instanceof net.minecraft.world.level.block.FallingBlock) return false;
         // Refuse to start a dry staircase right on a riverbank/shoreline where adjacent sub-feet cells are open water!
@@ -2355,9 +2459,10 @@ public final class AutonomyEngine {
             return false;
         }
 
-        // Stop automatically if our 3D DDA perception opens into a spacious cavern with abundant Optical Frontiers!
+        // Only break out of descending staircase if we actually reached a deep ore-bearing cavern (y <= 36)
+        // with abundant optical frontiers (prevents shallow y=43..53 pockets from terminating deep mining early!).
         LocalVoxelGrid.NbvResult nbv = bot.getController().getWorldView().getLastNbv();
-        if (wanted != TechTreePlanner.MineResource.COBBLESTONE && feet.getY() < 54 && nbv.opticalFrontierCount() >= 28) {
+        if (wanted != TechTreePlanner.MineResource.COBBLESTONE && feet.getY() <= 36 && nbv.opticalFrontierCount() >= 28) {
             geologicalDigGoal = null;
             geologicalDigHeading = null;
             geologicalDigTicks = 0;
@@ -2389,6 +2494,14 @@ public final class AutonomyEngine {
     private static boolean isValidGeologicalDigHeading(ServerLevel level, AgentPlayer bot, BlockPos origin, Direction d) {
         SubjectiveWorldView wv = bot.getController().getWorldView();
         BlockPos probe = origin.relative(d, 3);
+        HomesteadManager hm = bot.getController().getHomesteadManager();
+        if (hm.hasHomestead() && hm.getHomesteadAnchor() != null) {
+            BlockPos anchor = hm.getHomesteadAnchor();
+            if (!isOutsideHomesteadMiningBuffer(probe, anchor)
+                && probe.distSqr(anchor) < origin.distSqr(anchor)) {
+                return false; // Never dig a shaft heading INTO own homestead buffer!
+            }
+        }
         if (!CompatBridge.canEditClaim(bot, probe)) return false;
         if (wv.sampleAnthropicPotential(level, probe) >= 0.42) return false;
         // Inspect the ACTUAL descending staircase corridor (relative(d, step).below(step)) plus ceiling/floor

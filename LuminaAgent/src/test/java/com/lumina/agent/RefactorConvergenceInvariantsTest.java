@@ -199,6 +199,52 @@ class RefactorConvergenceInvariantsTest {
             "Depleting pickaxe reserve at depth=20 must produce smooth intermediate return pressure (got " + midPressure + ")");
         assertTrue(AutonomyEngine.computeSubterraneanExtractionReturnPressure(20, 25) >= 0.85,
             "Critical pickaxe durability at depth=25 must trigger proactive surface return before shattering underground");
+
+        // Zero-Through-Wall Mining Invariant: a 1-block solid stone wall between eye and target MUST block mining!
+        SimpleMapWorld wallWorld = new SimpleMapWorld();
+        BlockPos wallBlock = new BlockPos(1, 64, 0);
+        BlockPos behindWall = new BlockPos(2, 64, 0);
+        wallWorld.set(wallBlock, Blocks.STONE.defaultBlockState());
+        wallWorld.set(behindWall, Blocks.IRON_ORE.defaultBlockState());
+        net.minecraft.world.phys.Vec3 eye = new net.minecraft.world.phys.Vec3(0.5, 64.75, 0.5);
+        assertTrue(MovementExecutor.hasMiningLineOfSight(wallWorld, eye, wallBlock, 4.4, null),
+            "Directly visible front stone wall must pass mining LOS");
+        assertFalse(MovementExecutor.hasMiningLineOfSight(wallWorld, eye, behindWall, 4.4, null),
+            "Block occluded behind solid stone wall must NEVER pass mining LOS (zero through-wall mining!)");
+
+        // Homestead mining exclusion buffer (>= 24 blocks from anchor)
+        BlockPos homeAnchor = new BlockPos(-2, 64, 134);
+        assertFalse(AutonomyEngine.isOutsideHomesteadMiningBuffer(new BlockPos(-4, 64, 135), homeAnchor),
+            "Must never start a mine shaft inside/beside own homestead");
+        assertTrue(AutonomyEngine.isOutsideHomesteadMiningBuffer(new BlockPos(-30, 64, 134), homeAnchor),
+            "Wilderness >= 24 blocks from homestead anchor must be eligible for mining");
+
+        // Fire self-extinguish trigger: always douse on dry shore regardless of HP (even full 20 HP!), never with Fire Resistance
+        assertTrue(AgentController.shouldSelfExtinguishFire(true, false, false, 20.0f),
+            "On fire on dry shore must immediately self-extinguish even at full 20 HP");
+        assertFalse(AgentController.shouldSelfExtinguishFire(true, false, true, 10.0f),
+            "Fire Resistance suppresses unnecessary water douse");
+        assertFalse(AgentController.shouldSelfExtinguishFire(true, true, false, 18.0f),
+            "While still inside lava at healthy HP, prioritize swimming to shore before spending water bucket");
+        assertTrue(AgentController.shouldSelfExtinguishFire(true, true, false, 12.0f),
+            "At critical HP inside lava, emergency water douse must fire");
+
+        // ExpeditionEconomics bottleneck readiness & prerequisite backpropagation
+        var noWoodReady = ExpeditionEconomics.computeReadiness(
+            ExpeditionEconomics.ReadinessProfile.CAVE_MINING,
+            64.0, 180.0, 0.0, 24.0, 0.90, true, false, 12
+        );
+        assertEquals(ExpeditionEconomics.ReadinessDimension.WOOD_SUPPORT, noWoodReady.bottleneck());
+        assertTrue(noWoodReady.compositeReadiness() < 0.35,
+            "Zero wood support must sharply suppress cave mining readiness via bottleneck product");
+        assertTrue(noWoodReady.prerequisiteBoost(0.75) > 0.35,
+            "Zero wood with high mining demand must strongly boost wood preparation prerequisite");
+        var fullReady = ExpeditionEconomics.computeReadiness(
+            ExpeditionEconomics.ReadinessProfile.CAVE_MINING,
+            64.0, 180.0, 8.0, 24.0, 0.90, true, false, 12
+        );
+        assertTrue(fullReady.compositeReadiness() > 0.92,
+            "Fully provisioned bot must achieve >0.92 readiness");
     }
 
     @Test

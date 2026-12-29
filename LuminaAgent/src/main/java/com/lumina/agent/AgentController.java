@@ -1827,6 +1827,12 @@ public final class AgentController {
     /**
      * Pure-Input Survival Reflex Intents (submits into ChannelArbiter; ZERO setDeltaMovement velocity cheats!).
      */
+    /** True iff bot should pour water at feet to self-extinguish fire (always on dry land at ANY HP, or critical HP in lava). */
+    static boolean shouldSelfExtinguishFire(boolean onFire, boolean inLava, boolean hasFireResistance, float health) {
+        if (!onFire || hasFireResistance) return false;
+        return !inLava || health < 14.0f;
+    }
+
     private void submitSurvivalReflexIntents() {
         if (bot.isPassenger()) return;
         ServerLevel level = bot.serverLevel();
@@ -1868,22 +1874,32 @@ public final class AgentController {
             }
         }
 
-        // Priority 2: Lava / Critical Fire Escape -> vanilla water extinguish + swim to shore
-        if (survival && (bot.isInLava() || (bot.isOnFire() && bot.getHealth() < 14.0f))) {
-            if (!level.dimensionType().ultraWarm() && fireWaterPickupPos == null) {
+        // Priority 2: Lava / Fire Escape -> swim to shore first; once on dry land (at ANY HP!) or critical HP in lava,
+        // immediately douse self-fire using WATER_BUCKET from L1 hotbar OR L2 backpack and scoop water right back up!
+        boolean hasFireRes = bot.hasEffect(net.minecraft.world.effect.MobEffects.FIRE_RESISTANCE);
+        if (survival && (bot.isInLava() || bot.isOnFire())) {
+            if (!level.dimensionType().ultraWarm() && fireWaterPickupPos == null
+                && shouldSelfExtinguishFire(bot.isOnFire(), bot.isInLava(), hasFireRes, bot.getHealth())) {
                 int waterSlot = InventoryManager.findWaterBucketInHotbar(bot.getInventory());
+                if (waterSlot < 0) {
+                    int l2Water = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.WATER_BUCKET));
+                    if (l2Water >= 9) {
+                        waterSlot = HomesteadManager.promoteToHotbar(bot.getInventory(), l2Water);
+                    }
+                }
                 BlockPos feetPos = bot.blockPosition();
                 BlockPos belowPos = feetPos.below();
                 if (waterSlot >= 0 && !level.getBlockState(belowPos).isAir() && CompatBridge.canUseBucketInClaim(bot, feetPos)) {
+                    final int useSlot = waterSlot;
                     arbiter.submit(ChannelArbiter.Channel.LOOK, 98, 2, "fire_douse_look",
                         () -> gaze.trackAngles(bot, bot.getYRot(), 88.0f, 1.55f, false, 1.5f));
                     arbiter.submit(ChannelArbiter.Channel.MAINHAND, 98, 2, "fire_douse", true, () -> {
-                        bot.getInventory().selected = waterSlot;
+                        bot.getInventory().selected = useSlot;
                         BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(belowPos).add(0, 0.5, 0), Direction.UP, belowPos, false);
                         bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
                         bot.swing(InteractionHand.MAIN_HAND, true);
                         fireWaterPickupPos = feetPos.immutable();
-                        fireWaterPickupDelay = 12;
+                        fireWaterPickupDelay = 8;
                     });
                 }
             }
