@@ -1,0 +1,11 @@
+{
+  "name": "lumina-deepseek-brain",
+  "version": "3.1.0",
+  "type": "module",
+  "description": "External DeepSeek-Flash Brain Service for LuminaAgent (DaFeiYu Winter)",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test:smoke": "node src/smoke_test.js"
+  }
+}

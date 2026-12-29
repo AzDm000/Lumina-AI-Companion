@@ -1,7 +1,28 @@
-﻿.gradle/
-build/
-logs/
-run/
-*.log
+# Gradle / Java (LuminaAgent)
+.gradle/
+**/build/
+**/run/
+**/logs/
 *.jar
-src/main/java/com/lumina/agent.zip
+*.log
+.loom-cache/
+
+# Node.js / Brain (LuminaBrain)
+node_modules/
+npm-debug.log*
+.env
+.env.local
+.env.*.local
+
+# Runtime state & secrets (NEVER commit)
+**/config/lumina_agent/
+homestead.json
+ephemeral_blocks.json
+memory.json
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
