@@ -63,6 +63,8 @@ public final class EphemeralBlockTracker {
         public boolean scopeReleased = true;
         /** Resource value class governing recall distance and destructor ordering. */
         public String reclaimClass = ReclaimClass.TERRAIN.name();
+        /** Transient per-entry retry backoff when a footprint is temporarily occluded/unreachable. */
+        public transient long retryAfterMs = 0L;
 
         public BlockPos pos() {
             return new BlockPos(x, y, z);
@@ -243,6 +245,17 @@ public final class EphemeralBlockTracker {
         if (changed) saveAsync();
     }
 
+    /** Temporarily defers a stuck/occluded cleanup footprint without erasing it from tracking. */
+    public static void deferEntry(ServerLevel level, BlockPos pos, long durationMs) {
+        String dim = level.dimension().location().toString();
+        long until = System.currentTimeMillis() + Math.max(5_000L, durationMs);
+        for (FootprintEntry e : ENTRIES) {
+            if (e.x == pos.getX() && e.y == pos.getY() && e.z == pos.getZ() && dim.equals(e.dimension)) {
+                e.retryAfterMs = Math.max(e.retryAfterMs, until);
+            }
+        }
+    }
+
     public static boolean isEmpty() {
         return ENTRIES.isEmpty();
     }
@@ -265,6 +278,7 @@ public final class EphemeralBlockTracker {
         for (FootprintEntry e : ENTRIES) {
             // Never tear down a scoped resource while its owning project is still active!
             if (!e.scopeReleased) continue;
+            if (now < e.retryAfterMs) continue;
             if (now - e.placedAtMs > MAX_AGE_MS) {
                 if (toDrop == null) toDrop = new ArrayList<>();
                 toDrop.add(e);

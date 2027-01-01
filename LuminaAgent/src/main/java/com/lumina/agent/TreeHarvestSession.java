@@ -279,10 +279,11 @@ public final class TreeHarvestSession implements ExecutionSession {
                 }
 
                 double eyeDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(activeBlockPos));
-                if (eyeDist > MovementPhysics.INTERACT_REACH) {
+                if (!MovementExecutor.canMineFromEye(level, bot, activeBlockPos, MovementPhysics.INTERACT_REACH)) {
                     boolean stumpAlreadyCleared = level.getBlockState(stumpPos).isAir();
                     BlockPos standGoal = stumpAlreadyCleared ? stumpPos : activeBlockPos;
-                    moveExec.tickNavigate(bot, NavigationGoal.StandPoint.near(standGoal, 0.9), false, false, false, 0.88, true, fallMit, arbiter);
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(activeBlockPos, standGoal),
+                        false, false, false, 0.88, true, fallMit, arbiter);
                     if (stumpAlreadyCleared) {
                         if (++reachStallTicks > 45) {
                             activeBlockPos = null;
@@ -302,8 +303,16 @@ public final class TreeHarvestSession implements ExecutionSession {
                     }
                     return true;
                 }
-                reachStallTicks = 0;
-                approachNoProgressTicks = 0;
+                moveExec.clearPathOnly();
+                if (moveExec.hasRecentMiningAdvance(activeBlockPos, level.getGameTime())) {
+                    reachStallTicks = 0;
+                    approachNoProgressTicks = 0;
+                } else if (++reachStallTicks > 45) {
+                    activeBlockPos = null;
+                    reachStallTicks = 0;
+                    phase = Phase.CLEAR_LEAVES_FOR_SAPLING;
+                    return true;
+                }
 
                 int axeSlot = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.getItem() instanceof AxeItem);
                 if (axeSlot >= 9) {
@@ -355,9 +364,9 @@ public final class TreeHarvestSession implements ExecutionSession {
                     }
                 }
 
-                double eyeDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(activeBlockPos));
-                if (eyeDist > MovementPhysics.INTERACT_REACH) {
-                    moveExec.tickNavigate(bot, NavigationGoal.StandPoint.near(stumpPos, 0.9), false, false, false, 0.88, true, fallMit, arbiter);
+                if (!MovementExecutor.canMineFromEye(level, bot, activeBlockPos, MovementPhysics.INTERACT_REACH)) {
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(activeBlockPos, stumpPos),
+                        false, false, false, 0.88, true, fallMit, arbiter);
                     if (++reachStallTicks > 35) {
                         activeBlockPos = null;
                         dropsSweepTicks = 48;
@@ -365,7 +374,15 @@ public final class TreeHarvestSession implements ExecutionSession {
                     }
                     return true;
                 }
-                reachStallTicks = 0;
+                moveExec.clearPathOnly();
+                if (moveExec.hasRecentMiningAdvance(activeBlockPos, level.getGameTime())) {
+                    reachStallTicks = 0;
+                } else if (++reachStallTicks > 35) {
+                    activeBlockPos = null;
+                    dropsSweepTicks = 48;
+                    phase = Phase.COLLECT_DROPS;
+                    return true;
+                }
 
                 final BlockPos leafPos = activeBlockPos.immutable();
                 int leafSlot = selectNonShearNonSilkHotbarSlot(bot.getInventory());

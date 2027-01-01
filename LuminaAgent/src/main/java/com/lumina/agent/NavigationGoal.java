@@ -24,6 +24,14 @@ public sealed interface NavigationGoal permits NavigationGoal.StandPoint, Naviga
     boolean isSatisfied(@Nullable ServerLevel level, double botX, double botY, double botZ);
 
     /**
+     * Live-bot satisfaction check using the bot's actual current eye position and {@code CollisionContext.of(bot)}.
+     * Guarantees 100% mathematical parity between {@link MovementExecutor#tickNavigate} arrival and outer mining gates.
+     */
+    default boolean isSatisfiedByBot(@Nullable ServerLevel level, AgentPlayer bot) {
+        return isSatisfied(level, bot.getX(), bot.getY(), bot.getZ());
+    }
+
+    /**
      * Evaluates whether an A* node standing at tile center {@code (nodeX + 0.5, surfaceY, nodeZ + 0.5)}
      * satisfies this goal.
      */
@@ -91,6 +99,9 @@ public sealed interface NavigationGoal permits NavigationGoal.StandPoint, Naviga
         @Override
         public boolean isSatisfied(@Nullable ServerLevel level, double botX, double botY, double botZ) {
             Vec3 eye = new Vec3(botX, botY + MovementPhysics.entityEyeHeight(), botZ);
+            if (BlockPos.containing(eye).equals(targetPos)) {
+                return true;
+            }
             Vec3 center = Vec3.atCenterOf(targetPos);
             double maxCheck = maxReach + 0.85;
             if (eye.distanceToSqr(center) > maxCheck * maxCheck) {
@@ -103,6 +114,14 @@ public sealed interface NavigationGoal permits NavigationGoal.StandPoint, Naviga
                 level, eye, targetPos, maxReach, null, CollisionContext.empty()
             );
             return hit != null;
+        }
+
+        @Override
+        public boolean isSatisfiedByBot(@Nullable ServerLevel level, AgentPlayer bot) {
+            if (level == null) {
+                return isSatisfied(null, bot.getX(), bot.getY(), bot.getZ());
+            }
+            return MovementExecutor.canMineFromEye(level, bot, targetPos, maxReach);
         }
     }
 

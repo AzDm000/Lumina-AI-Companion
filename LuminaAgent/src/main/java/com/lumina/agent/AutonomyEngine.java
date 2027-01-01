@@ -181,6 +181,7 @@ public final class AutonomyEngine {
     private int escapeWaypointTicks = 0;
     private int escapeTierCAttempts = 0;
     @Nullable private BlockPos escapeSupplyRockPos = null;
+    private int escapeSupplyStallTicks = 0;
     private int shaftBlockedConsecutiveTicks = 0;
 
     @Nullable private BlockPos geologicalDigGoal = null;
@@ -1908,8 +1909,8 @@ public final class AutonomyEngine {
                 geologicalDigTicks = 0;
             }
             double oreDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(activeOreOrRockPos));
-            if (oreDist > 3.9) {
-                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(activeOreOrRockPos, 3.9, null),
+            if (!MovementExecutor.canMineFromEye(level, bot, activeOreOrRockPos, 3.9)) {
+                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(activeOreOrRockPos, 3.70, null),
                     false, true, true, 0.88, true, fallMit, arbiter);
                 if (oreDist + 0.40 < oreApproachBestDist) {
                     oreApproachBestDist = oreDist;
@@ -1922,7 +1923,15 @@ public final class AutonomyEngine {
                 }
                 return;
             }
-            oreApproachNoProgressTicks = 0;
+            moveExec.clearPathOnly();
+            if (moveExec.hasRecentMiningAdvance(activeOreOrRockPos, level.getGameTime())) {
+                oreApproachNoProgressTicks = 0;
+            } else if (++oreApproachNoProgressTicks > 70) {
+                moveExec.blacklistWaypoint(activeOreOrRockPos, level.getGameTime() + 1800L);
+                activeOreOrRockPos = null;
+                oreApproachNoProgressTicks = 0;
+                return;
+            }
             TacticalBlackboard.EntityBelief orePoacher = bot.getController().getTacticalBlackboard()
                 .findActivePoacherNear(Vec3.atCenterOf(activeOreOrRockPos), 5.0);
             if (orePoacher != null) {
@@ -2296,6 +2305,7 @@ public final class AutonomyEngine {
             if (st.isAir() || st.getDestroySpeed(level, escapeSupplyRockPos) < 0.0f
                 || bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(escapeSupplyRockPos)) > 25.0) {
                 escapeSupplyRockPos = null;
+                escapeSupplyStallTicks = 0;
             }
         }
         if (escapeSupplyRockPos == null) {
@@ -2326,18 +2336,32 @@ public final class AutonomyEngine {
                 }
             }
         }
-        if (escapeSupplyRockPos == null) return false;
-        double eyeDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(escapeSupplyRockPos));
-        if (eyeDist > 3.9) {
-            moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(escapeSupplyRockPos, 3.9, null),
+        if (escapeSupplyRockPos == null) {
+            escapeSupplyStallTicks = 0;
+            return false;
+        }
+        if (moveExec.hasRecentMiningAdvance(escapeSupplyRockPos, level.getGameTime())) {
+            escapeSupplyStallTicks = 0;
+        } else if (++escapeSupplyStallTicks > 65) {
+            moveExec.blacklistWaypoint(escapeSupplyRockPos, level.getGameTime() + 1200L);
+            escapeSupplyRockPos = null;
+            escapeSupplyStallTicks = 0;
+            return false;
+        }
+        if (!MovementExecutor.canMineFromEye(level, bot, escapeSupplyRockPos, 3.9)) {
+            moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(escapeSupplyRockPos, 3.70, null),
                 false, false, true, 0.88, false, fallMit, arbiter);
             return true;
         }
+        moveExec.clearPathOnly();
         final BlockPos supplyPos = escapeSupplyRockPos.immutable();
         moveExec.tickProgressiveMineBlock(bot, level, gaze, supplyPos, arbiter, "escape_self_supply_block", true, true, -1, () -> {
             recordSelfHarvestSpot(supplyPos, 4.5, 36);
             pickupDropsAround(level, bot, supplyPos, 3.0);
-            if (supplyPos.equals(escapeSupplyRockPos)) escapeSupplyRockPos = null;
+            if (supplyPos.equals(escapeSupplyRockPos)) {
+                escapeSupplyRockPos = null;
+                escapeSupplyStallTicks = 0;
+            }
         });
         return true;
     }
@@ -2397,12 +2421,12 @@ public final class AutonomyEngine {
             InventoryManager.dropSlotAsEvictedTrash(bot, activeOpportunity.evictSlot());
         }
 
-        double eyeDist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(targetPos));
-        if (eyeDist > 3.9) {
-            moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(targetPos, 3.9, null),
+        if (!MovementExecutor.canMineFromEye(level, bot, targetPos, 3.9)) {
+            moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(targetPos, 3.70, null),
                 false, true, true, 0.90, true, fallMit, arbiter);
             return true;
         }
+        moveExec.clearPathOnly();
         final BlockPos oppPos = targetPos.immutable();
         moveExec.tickProgressiveMineBlock(bot, level, gaze, oppPos, arbiter, "marginal_opportunity_mine", true, true, -1, () -> {
             recordSelfHarvestSpot(oppPos, 6.0, 52);
@@ -2884,10 +2908,11 @@ public final class AutonomyEngine {
         // Source 2: Visually exposed natural cobwebs (caves/mineshafts) broken with sword/shears!
         BlockPos cobweb = findExposedNaturalResource(level, bot, TechTreePlanner.MineResource.COBWEB, 22);
         if (cobweb != null) {
-            if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(cobweb)) > 4.0) {
-                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(cobweb, 3.9, null),
+            if (!MovementExecutor.canMineFromEye(level, bot, cobweb, 4.0)) {
+                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(cobweb, 3.80, null),
                     false, true, false, 0.88, true, fallMit, arbiter);
             } else {
+                moveExec.clearPathOnly();
                 int swordOrShear = HomesteadManager.findItemInInventory(bot.getInventory(),
                     s -> s.getItem() instanceof SwordItem || s.getItem() instanceof ShearsItem);
                 int cobwebSlot = swordOrShear >= 0 ? HomesteadManager.promoteToHotbar(bot.getInventory(), swordOrShear) : -1;
@@ -2940,9 +2965,11 @@ public final class AutonomyEngine {
         if (gravelReminePos != null) {
             BlockState gs = level.getBlockState(gravelReminePos);
             if (gs.is(Blocks.GRAVEL) && bot.blockPosition().distSqr(gravelReminePos) <= 25.0) {
-                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(gravelReminePos)) > 4.0) {
-                    moveExec.tickNavigate(bot, gravelReminePos, 1.8, false, false, false, 0.88, false, fallMit, arbiter);
+                if (!MovementExecutor.canMineFromEye(level, bot, gravelReminePos, 4.0)) {
+                    moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(gravelReminePos, 3.80, null),
+                        false, false, false, 0.88, false, fallMit, arbiter);
                 } else {
+                    moveExec.clearPathOnly();
                     final BlockPos reminePos = gravelReminePos.immutable();
                     moveExec.tickProgressiveMineBlock(bot, level, gaze, reminePos, arbiter, "remine_gravel_flint", true, true, -1, () -> {
                         recordSelfHarvestSpot(reminePos, 6.5, 48);
@@ -2987,10 +3014,11 @@ public final class AutonomyEngine {
         // Source 3: Visually exposed natural gravel veins (riverbeds / caves)
         BlockPos gravelPos = findExposedNaturalResource(level, bot, TechTreePlanner.MineResource.GRAVEL, 22);
         if (gravelPos != null) {
-            if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(gravelPos)) > 4.0) {
-                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(gravelPos, 3.9, null),
+            if (!MovementExecutor.canMineFromEye(level, bot, gravelPos, 4.0)) {
+                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(gravelPos, 3.80, null),
                     false, true, false, 0.88, true, fallMit, arbiter);
             } else {
+                moveExec.clearPathOnly();
                 final BlockPos natGravel = gravelPos.immutable();
                 moveExec.tickProgressiveMineBlock(bot, level, gaze, natGravel, arbiter, "mine_natural_gravel", true, true, -1, () -> {
                     recordSelfHarvestSpot(natGravel, 6.5, 48);

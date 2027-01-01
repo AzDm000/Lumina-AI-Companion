@@ -66,6 +66,8 @@ public final class MovementExecutor {
     private int activeMiningEntityId = -1;
     private float miningProgress = 0.0f;
     private int lastCrackStage = -1;
+    @Nullable private BlockPos lastMiningAdvancePos = null;
+    private long lastMiningAdvanceTick = Long.MIN_VALUE;
 
     private final Map<BlockPos, Long> failedWaypoints = new ConcurrentHashMap<>();
 
@@ -80,6 +82,19 @@ public final class MovementExecutor {
 
     public void clear() {
         cancelProgressiveMining(null);
+        lastMiningAdvancePos = null;
+        lastMiningAdvanceTick = Long.MIN_VALUE;
+        clearPathOnly();
+        macroTrackedDest = null;
+        macroBestDistToDest = Double.MAX_VALUE;
+        macroStagnantTicks = 0;
+        macroDetourGoal = null;
+        macroDetourIsPortal = false;
+        macroDetourTicks = 0;
+    }
+
+    /** Clears active navigation path/search state without cancelling in-progress block mining cracks. */
+    public void clearPathOnly() {
         path = Collections.emptyList();
         pathIndex = 0;
         activeGoal = null;
@@ -89,12 +104,6 @@ public final class MovementExecutor {
         pillarTicks = 0;
         pillarAimWaitTicks = 0;
         stepStuckTicks = 0;
-        macroTrackedDest = null;
-        macroBestDistToDest = Double.MAX_VALUE;
-        macroStagnantTicks = 0;
-        macroDetourGoal = null;
-        macroDetourIsPortal = false;
-        macroDetourTicks = 0;
     }
 
     /** True while navigating toward an underwater target below current Y (suppresses swim_float repath bounce). */
@@ -126,6 +135,26 @@ public final class MovementExecutor {
 
     public boolean isMiningBlock() {
         return activeMiningPos != null;
+    }
+
+    /**
+     * Pure-physics mining liveness predicate: true iff vanilla {@code miningProgress} on {@code targetPos}
+     * genuinely advanced in Phase-2 execution within the last 2 ticks (distinguishing real progress from
+     * occluded/unbreakable/gaze-stalled no-op calls).
+     */
+    public boolean hasRecentMiningAdvance(@Nullable BlockPos targetPos, long currentGameTime) {
+        return isMiningAdvanceRecent(lastMiningAdvancePos, lastMiningAdvanceTick, targetPos, currentGameTime);
+    }
+
+    static boolean isMiningAdvanceRecent(
+        @Nullable BlockPos lastAdvancePos, long lastAdvanceTick,
+        @Nullable BlockPos targetPos, long currentGameTime
+    ) {
+        return targetPos != null
+            && targetPos.equals(lastAdvancePos)
+            && lastAdvanceTick >= 0L
+            && currentGameTime >= lastAdvanceTick
+            && (currentGameTime - lastAdvanceTick) <= 2L;
     }
 
     public float getRemainingMineSeconds(AgentPlayer bot) {
@@ -273,9 +302,20 @@ public final class MovementExecutor {
         boolean standingOnTransient = MovementPhysics.profileSupportSurface(
             level, underNow, level.getBlockState(underNow), bot
         ).isTransient();
-        if (!standingOnTransient && navGoal.isSatisfied(level, bot.getX(), bot.getY(), bot.getZ())) {
+        if (!standingOnTransient && navGoal.isSatisfiedByBot(level, bot)) {
             clear();
             return true;
+        }
+        // Pose-height reconciliation: standing eye (+1.62m) at current spot already sees InteractTarget,
+        // only lowered crouch/swim eye height clipped the edge -> rise smoothly so next tick satisfies live eye LOS.
+        if (!standingOnTransient && navGoal instanceof NavigationGoal.InteractTarget
+            && navGoal.isSatisfied(level, bot.getX(), bot.getY(), bot.getZ())
+            && (bot.isShiftKeyDown() || bot.isSwimming())) {
+            dispatch(arbiter, ChannelArbiter.Channel.MOVE, 64, 0, "interact_stand_up", () -> {
+                bot.setShiftKeyDown(false);
+                bot.setSprinting(false);
+            });
+            return false;
         }
 
         // Layer-2 Hierarchical Topological Portal & Macro-Detour State Machine:
@@ -463,10 +503,11 @@ public final class MovementExecutor {
             pillaringMidair = false;
             lastProgressPos = bot.position();
             return !standingOnTransient && pathIndex >= path.size()
-                && navGoal.isSatisfied(level, bot.getX(), bot.getY(), bot.getZ());
+                && navGoal.isSatisfiedByBot(level, bot);
         }
 
-        if (activeMiningPos != null || bot.position().distanceToSqr(lastProgressPos) > 0.035) {
+        if (hasRecentMiningAdvance(activeMiningPos, level.getGameTime())
+            || bot.position().distanceToSqr(lastProgressPos) > 0.035) {
             lastProgressPos = bot.position();
             stepStuckTicks = 0;
         } else if (++stepStuckTicks > 36) {
@@ -531,7 +572,7 @@ public final class MovementExecutor {
      * True iff an unobstructed {@code ClipContext.Block.OUTLINE} ray from {@code eye} reaches {@code targetPos}
      * within {@code maxReach} (or {@code eye} is physically inside {@code targetPos} during suffocation rescue).
      */
-    static boolean hasMiningLineOfSight(
+    public static boolean hasMiningLineOfSight(
         net.minecraft.world.level.BlockGetter level, Vec3 eye, BlockPos targetPos, double maxReach,
         @Nullable net.minecraft.world.entity.Entity ctxEntity
     ) {
@@ -541,6 +582,14 @@ public final class MovementExecutor {
             ? net.minecraft.world.phys.shapes.CollisionContext.of(ctxEntity)
             : net.minecraft.world.phys.shapes.CollisionContext.empty();
         return WorkstationSession.raycastBlockHitFromEye(level, eye, targetPos, maxReach, null, ctx) != null;
+    }
+
+    /** Single canonical outer mining/interaction reachability gate shared by all controllers and sessions. */
+    public static boolean canMineFromEye(
+        net.minecraft.world.level.BlockGetter level, AgentPlayer bot, BlockPos targetPos, double maxReach
+    ) {
+        if (level == null || bot == null || targetPos == null) return false;
+        return hasMiningLineOfSight(level, bot.getEyePosition(), targetPos, maxReach, bot);
     }
 
     public boolean tickProgressiveMineBlock(
@@ -620,6 +669,8 @@ public final class MovementExecutor {
             }
             bot.swing(InteractionHand.MAIN_HAND, true);
             miningProgress += delta;
+            lastMiningAdvancePos = targetPos.immutable();
+            lastMiningAdvanceTick = level.getGameTime();
             int stage = Math.min(9, (int) (miningProgress * 10.0f));
             if (stage != lastCrackStage) {
                 level.destroyBlockProgress(bot.getId(), targetPos, stage);

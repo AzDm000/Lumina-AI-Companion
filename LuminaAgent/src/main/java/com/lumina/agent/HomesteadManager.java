@@ -2621,11 +2621,12 @@ public final class HomesteadManager {
             BlockPos obsPos = foreignObs.pos();
             BlockState obsSt = level.getBlockState(obsPos);
             if (!obsSt.isAir() && !obsSt.canBeReplaced()) {
-                if (WorkstationSession.raycastBlockHit(level, bot, obsPos, 4.2) == null) {
+                if (!MovementExecutor.canMineFromEye(level, bot, obsPos, MovementPhysics.INTERACT_REACH)) {
                     BlockPos stand = findAccessibleStandPosFor(level, obsPos, bot.blockPosition());
-                    moveExec.tickNavigate(bot, stand != null ? stand : obsPos, stand != null ? 0.45 : 1.5,
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(obsPos, stand),
                         false, false, false, 0.90, true, fallMit, arbiter);
                 } else {
+                    moveExec.clearPathOnly();
                     if (bot.getController().getAutonomyEngine().tryBootstrapToolForBlock(
                         level, bot, obsSt, moveExec, fallMit, gaze, arbiter)) {
                         lastBuildStepMadeRealProgress = true;
@@ -2634,7 +2635,7 @@ public final class HomesteadManager {
                     // territorialEval already verified claim safety & non-container protection -> autonomous=false lets
                     // her clear an interfering foreign bed/lantern blocking her doorway/chest-lid cleanly!
                     moveExec.tickProgressiveMineBlock(bot, level, gaze, obsPos, arbiter, "homestead_clear_obstruction", false, true);
-                    lastBuildStepMadeRealProgress = true;
+                    lastBuildStepMadeRealProgress = moveExec.hasRecentMiningAdvance(obsPos, level.getGameTime());
                 }
                 return true;
             }
@@ -2663,14 +2664,15 @@ public final class HomesteadManager {
             if (plan != null) {
                 if (plan.outcome() == HomesteadTopology.BreachOutcome.AFFORDABLE_BREACH && plan.firstBlockToMine() != null) {
                     BlockPos bp = plan.firstBlockToMine();
-                    if (WorkstationSession.raycastBlockHit(level, bot, bp, 4.2) == null) {
+                    if (!MovementExecutor.canMineFromEye(level, bot, bp, MovementPhysics.INTERACT_REACH)) {
                         BlockPos stand = findAccessibleStandPosFor(level, bp, bot.blockPosition());
-                        moveExec.tickNavigate(bot, stand != null ? stand : bp, stand != null ? 0.45 : 1.5,
+                        moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(bp, stand),
                             false, false, false, 0.90, true, fallMit, arbiter);
                     } else {
+                        moveExec.clearPathOnly();
                         moveExec.tickProgressiveMineBlock(bot, level, gaze, bp, arbiter,
                             botInside ? "homestead_breach_escape" : "homestead_breach_entry", true, true);
-                        lastBuildStepMadeRealProgress = true;
+                        lastBuildStepMadeRealProgress = moveExec.hasRecentMiningAdvance(bp, level.getGameTime());
                     }
                     return true;
                 }
@@ -2744,16 +2746,18 @@ public final class HomesteadManager {
                     if (clearCost > HomesteadTopology.AFFORDABLE_CLEAR_TICKS) {
                         continue;
                     }
-                    if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(clearPos)) > 4.2) {
-                        moveExec.tickNavigate(bot, clearPos, 1.5, false, false, false, 0.88, true, fallMit, arbiter);
+                    if (!MovementExecutor.canMineFromEye(level, bot, clearPos, MovementPhysics.INTERACT_REACH)) {
+                        moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(clearPos, null),
+                            false, false, false, 0.88, true, fallMit, arbiter);
                     } else {
+                        moveExec.clearPathOnly();
                         if (bot.getController().getAutonomyEngine().tryBootstrapToolForBlock(
                             level, bot, cur, moveExec, fallMit, gaze, arbiter)) {
                             lastBuildStepMadeRealProgress = true;
                             return true;
                         }
                         moveExec.tickProgressiveMineBlock(bot, level, gaze, clearPos, arbiter, "homestead_site_grade", true, true);
-                        lastBuildStepMadeRealProgress = true;
+                        lastBuildStepMadeRealProgress = moveExec.hasRecentMiningAdvance(clearPos, level.getGameTime());
                     }
                     return true;
                 }
@@ -2794,9 +2798,16 @@ public final class HomesteadManager {
                     BlockPos ip = localToWorld(center, out, u, dy, v);
                     BlockState cur = level.getBlockState(ip);
                     if (!cur.isAir() && cur.canBeReplaced() && !(cur.getBlock() instanceof DoorBlock)) {
-                        moveExec.tickProgressiveMineBlock(
-                            bot, level, bot.getController().getGaze(), ip, arbiter, "homestead_clear_veg", true, false
-                        );
+                        if (!MovementExecutor.canMineFromEye(level, bot, ip, MovementPhysics.INTERACT_REACH)) {
+                            moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(ip, null),
+                                false, false, false, 0.88, true, fallMit, arbiter);
+                        } else {
+                            moveExec.clearPathOnly();
+                            moveExec.tickProgressiveMineBlock(
+                                bot, level, bot.getController().getGaze(), ip, arbiter, "homestead_clear_veg", true, false
+                            );
+                            lastBuildStepMadeRealProgress = moveExec.hasRecentMiningAdvance(ip, level.getGameTime());
+                        }
                         return true;
                     }
                 }
@@ -2999,20 +3010,21 @@ public final class HomesteadManager {
             site.pendingPartitionClear.removeIf(d -> d == null || level.getBlockState(d.toPos()).isAir());
             if (!site.pendingPartitionClear.isEmpty()) {
                 site.pendingPartitionClear.sort(Comparator.comparingInt((PosDto d) -> d.y).reversed());
-                BlockPos partPos = site.pendingPartitionClear.get(0).toPos();
-                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(partPos)) > 4.0) {
-                    moveExec.tickNavigate(bot, partPos, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
+                final BlockPos partPos = site.pendingPartitionClear.get(0).toPos().immutable();
+                if (!MovementExecutor.canMineFromEye(level, bot, partPos, MovementPhysics.INTERACT_REACH)) {
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(partPos, null),
+                        false, false, false, 0.88, true, fallMit, arbiter);
                 } else {
+                    moveExec.clearPathOnly();
                     moveExec.tickProgressiveMineBlock(
-                        bot, level, bot.getController().getGaze(), partPos, arbiter, "homestead_clear_old_partition", false, true
+                        bot, level, bot.getController().getGaze(), partPos, arbiter, "homestead_clear_old_partition", false, true, -1, () -> {
+                            pickupNearbyDropsImmediate(level, bot, partPos);
+                            removePlacedRecord(site, partPos);
+                            site.pendingPartitionClear.removeIf(d -> d != null && d.toPos().equals(partPos));
+                            saveAsync();
+                        }
                     );
-                    if (level.getBlockState(partPos).isAir()) {
-                        pickupNearbyDropsImmediate(level, bot, partPos);
-                        removePlacedRecord(site, partPos);
-                        site.pendingPartitionClear.remove(0);
-                        saveAsync();
-                    }
-                    lastBuildStepMadeRealProgress = true;
+                    lastBuildStepMadeRealProgress = moveExec.hasRecentMiningAdvance(partPos, level.getGameTime());
                 }
                 return true;
             }
@@ -3026,28 +3038,30 @@ public final class HomesteadManager {
         if (site.pendingPartitionClear.isEmpty() && countMissingEnclosureBlocks(level) == 0) {
             BlockPos blocker = findOwnedCorridorBlockerToRelocate(level, site);
             if (blocker != null) {
-                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(blocker)) > 4.0) {
-                    moveExec.tickNavigate(bot, blocker, 2.2, false, false, false, 0.88, true, fallMit, arbiter);
+                final BlockPos blockerPos = blocker.immutable();
+                if (!MovementExecutor.canMineFromEye(level, bot, blockerPos, MovementPhysics.INTERACT_REACH)) {
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(blockerPos, null),
+                        false, false, false, 0.88, true, fallMit, arbiter);
                 } else {
+                    moveExec.clearPathOnly();
                     moveExec.tickProgressiveMineBlock(
-                        bot, level, bot.getController().getGaze(), blocker, arbiter, "homestead_open_corridor", false, true
+                        bot, level, bot.getController().getGaze(), blockerPos, arbiter, "homestead_open_corridor", false, true, -1, () -> {
+                            pickupNearbyDropsImmediate(level, bot, blockerPos);
+                            removePlacedRecord(site, blockerPos);
+                            site.stations.removeIf(sr -> sr == null || sr.occupies(blockerPos));
+                            if (site.craftingTablePos != null && site.craftingTablePos.toPos().equals(blockerPos)) {
+                                site.craftingTablePos = null;
+                            }
+                            if (site.furnacePos != null && site.furnacePos.toPos().equals(blockerPos)) {
+                                site.furnacePos = null;
+                            }
+                            DATA.furnaceBeliefs.remove(HomesteadLayout.posKey(blockerPos));
+                            saveAsync();
+                            AgentTelemetryProbe.record("HOMESTEAD", "CORRIDOR_RELOCATE_STATION", 0L,
+                                "freed=" + blockerPos.toShortString());
+                        }
                     );
-                    if (level.getBlockState(blocker).isAir()) {
-                        pickupNearbyDropsImmediate(level, bot, blocker);
-                        removePlacedRecord(site, blocker);
-                        site.stations.removeIf(sr -> sr == null || sr.occupies(blocker));
-                        if (site.craftingTablePos != null && site.craftingTablePos.toPos().equals(blocker)) {
-                            site.craftingTablePos = null;
-                        }
-                        if (site.furnacePos != null && site.furnacePos.toPos().equals(blocker)) {
-                            site.furnacePos = null;
-                        }
-                        DATA.furnaceBeliefs.remove(HomesteadLayout.posKey(blocker));
-                        saveAsync();
-                        AgentTelemetryProbe.record("HOMESTEAD", "CORRIDOR_RELOCATE_STATION", 0L,
-                            "freed=" + blocker.toShortString());
-                    }
-                    lastBuildStepMadeRealProgress = true;
+                    lastBuildStepMadeRealProgress = moveExec.hasRecentMiningAdvance(blockerPos, level.getGameTime());
                 }
                 return true;
             }
@@ -3368,8 +3382,14 @@ public final class HomesteadManager {
 
                 // Clear replaceable/non-protected obstacle at dstPos first
                 if (!dstState.isAir() && !dstState.canBeReplaced()) {
-                    moveExec.tickProgressiveMineBlock(bot, level, bot.getController().getGaze(), dstPos, arbiter, "migration_clear_dst", true, true);
-                    lastBuildStepMadeRealProgress = true;
+                    if (!MovementExecutor.canMineFromEye(level, bot, dstPos, MovementPhysics.INTERACT_REACH)) {
+                        moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(dstPos, null),
+                            false, true, true, 0.90, true, fallMit, arbiter);
+                    } else {
+                        moveExec.clearPathOnly();
+                        moveExec.tickProgressiveMineBlock(bot, level, bot.getController().getGaze(), dstPos, arbiter, "migration_clear_dst", true, true);
+                        lastBuildStepMadeRealProgress = moveExec.hasRecentMiningAdvance(dstPos, level.getGameTime());
+                    }
                     return true;
                 }
 
@@ -3524,30 +3544,32 @@ public final class HomesteadManager {
         }
 
         // Phase 3: srcPos is verified 100% empty -> progressively mine & reclaim the source storage block!
-        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(srcPos)) > 3.8) {
+        if (!MovementExecutor.canMineFromEye(level, bot, srcPos, MovementPhysics.INTERACT_REACH)) {
             BlockPos nav = findAccessibleStandPosFor(level, srcPos, bot.blockPosition());
-            moveExec.tickNavigate(bot, nav != null ? nav : srcPos, nav != null ? 0.45 : 1.5,
+            moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(srcPos, nav),
                 false, true, true, 0.90, true, fallMit, arbiter);
             return true;
         }
+        moveExec.clearPathOnly();
+        final BlockPos reclaimSrcPos = srcPos.immutable();
+        final BlockPos reclaimDstPos = dstPos.immutable();
         moveExec.tickProgressiveMineBlock(
-            bot, level, bot.getController().getGaze(), srcPos, arbiter, "migration_reclaim_src", false, true
-        );
-        lastBuildStepMadeRealProgress = true;
-        if (level.getBlockState(srcPos).isAir()) {
-            pickupNearbyDropsImmediate(level, bot, srcPos);
-            SiteSnapshot ownerSite = task.fromOldSite ? DATA.oldSiteToMigrate : DATA.activeSite;
-            if (ownerSite != null) {
-                ownerSite.removeStationAt(srcPos);
-                removePlacedRecord(ownerSite, srcPos);
+            bot, level, bot.getController().getGaze(), reclaimSrcPos, arbiter, "migration_reclaim_src", false, true, -1, () -> {
+                pickupNearbyDropsImmediate(level, bot, reclaimSrcPos);
+                SiteSnapshot ownerSite = task.fromOldSite ? DATA.oldSiteToMigrate : DATA.activeSite;
+                if (ownerSite != null) {
+                    ownerSite.removeStationAt(reclaimSrcPos);
+                    removePlacedRecord(ownerSite, reclaimSrcPos);
+                }
+                DATA.containerBeliefs.remove(HomesteadLayout.posKey(reclaimSrcPos));
+                rebuildAggregateBelievedStock();
+                DATA.activeContainerMigration = null;
+                saveAsync();
+                AgentTelemetryProbe.record("HOMESTEAD", "CONTAINER_MIGRATION_DONE", 0L,
+                    "src=" + reclaimSrcPos.toShortString() + " dst=" + reclaimDstPos.toShortString());
             }
-            DATA.containerBeliefs.remove(HomesteadLayout.posKey(srcPos));
-            rebuildAggregateBelievedStock();
-            DATA.activeContainerMigration = null;
-            saveAsync();
-            AgentTelemetryProbe.record("HOMESTEAD", "CONTAINER_MIGRATION_DONE", 0L,
-                "src=" + srcPos.toShortString() + " dst=" + dstPos.toShortString());
-        }
+        );
+        lastBuildStepMadeRealProgress = moveExec.hasRecentMiningAdvance(reclaimSrcPos, level.getGameTime());
         return true;
     }
 
@@ -3663,8 +3685,10 @@ public final class HomesteadManager {
             saveAsync();
             return true;
         }
-        if (!level.hasChunkAt(oldTarget) || bot.getEyePosition().distanceTo(Vec3.atCenterOf(oldTarget)) > 3.5) {
-            moveExec.tickNavigate(bot, oldTarget, 2.0, false, false, false, 0.92, true, fallMit, arbiter);
+        if (!level.hasChunkAt(oldTarget)
+            || !MovementExecutor.canMineFromEye(level, bot, oldTarget, MovementPhysics.INTERACT_REACH)) {
+            moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(oldTarget, null),
+                false, false, false, 0.92, true, fallMit, arbiter);
             return true;
         }
 
@@ -3690,7 +3714,8 @@ public final class HomesteadManager {
                     }
                 );
                 if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
-                    moveExec.tickNavigate(bot, oldTarget, 1.8, false, true, true, 0.92, true, fallMit, arbiter);
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(oldTarget, null),
+                        false, true, true, 0.92, true, fallMit, arbiter);
                     return true;
                 }
                 if (wsStatus == WorkstationSession.Status.IN_PROGRESS || wsStatus == WorkstationSession.Status.COMPLETED) {
@@ -3699,15 +3724,16 @@ public final class HomesteadManager {
             }
         }
 
+        moveExec.clearPathOnly();
+        final BlockPos reclaimOldPos = oldTarget.immutable();
         moveExec.tickProgressiveMineBlock(
-            bot, level, bot.getController().getGaze(), oldTarget, arbiter, "homestead_reclaim_station", false, true
+            bot, level, bot.getController().getGaze(), reclaimOldPos, arbiter, "homestead_reclaim_station", false, true, -1, () -> {
+                pickupNearbyDropsImmediate(level, bot, reclaimOldPos);
+                oldSite.removeStationAt(reclaimOldPos);
+                removePlacedRecord(oldSite, reclaimOldPos);
+                saveAsync();
+            }
         );
-        if (level.getBlockState(oldTarget).isAir()) {
-            pickupNearbyDropsImmediate(level, bot, oldTarget);
-            oldSite.removeStationAt(oldTarget);
-            removePlacedRecord(oldSite, oldTarget);
-            saveAsync();
-        }
         return true;
     }
 
@@ -3741,9 +3767,10 @@ public final class HomesteadManager {
             .reversed());
 
         PlacedBlockRecord next = oldSite.placedBlocks.get(0);
-        BlockPos p = next.pos();
-        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(p)) > 4.0) {
-            moveExec.tickNavigate(bot, p, 2.5, false, false, false, 0.90, true, fallMit, arbiter);
+        final BlockPos p = next.pos().immutable();
+        if (!MovementExecutor.canMineFromEye(level, bot, p, MovementPhysics.INTERACT_REACH)) {
+            moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(p, null),
+                false, false, false, 0.90, true, fallMit, arbiter);
             return true;
         }
         if (actionCooldownTicks > 0) return true;
@@ -3758,15 +3785,15 @@ public final class HomesteadManager {
             }
         }
 
+        moveExec.clearPathOnly();
         moveExec.tickProgressiveMineBlock(
-            bot, level, bot.getController().getGaze(), p, arbiter, "homestead_dismantle", false, true
+            bot, level, bot.getController().getGaze(), p, arbiter, "homestead_dismantle", false, true, -1, () -> {
+                pickupNearbyDropsImmediate(level, bot, p);
+                oldSite.placedBlocks.removeIf(r -> r.pos().equals(p));
+                actionCooldownTicks = 2;
+                saveAsync();
+            }
         );
-        if (level.getBlockState(p).isAir()) {
-            pickupNearbyDropsImmediate(level, bot, p);
-            oldSite.placedBlocks.remove(0);
-            actionCooldownTicks = 2;
-            saveAsync();
-        }
         return true;
     }
 

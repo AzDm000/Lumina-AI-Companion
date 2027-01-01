@@ -376,7 +376,8 @@ public final class FoodProvisioner {
                         : WorkstationSession.Status.NEED_APPROACH);
 
                 if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
-                    movementExecutor.tickNavigate(bot, targetFurnace, 2.0, false, true, true, 0.90, false, fallMitigation, arbiter);
+                    movementExecutor.tickNavigate(bot, NavigationGoal.InteractTarget.of(targetFurnace, null),
+                        false, true, true, 0.90, false, fallMitigation, arbiter);
                 } else if (wsStatus == WorkstationSession.Status.COMPLETED || wsStatus == WorkstationSession.Status.FAILED) {
                     placeClickCooldown = 14;
                 }
@@ -549,7 +550,7 @@ public final class FoodProvisioner {
                     forageBerryPos = null;
                     return false;
                 }
-                if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(forageBerryPos)) <= 3.6) {
+                if (MovementExecutor.canMineFromEye(level, bot, forageBerryPos, 3.6)) {
                     BlockPos bush = forageBerryPos;
                     arbiter.submit(ChannelArbiter.Channel.LOOK, 66, 1, "forage_berry_look",
                         () -> gaze.trackPoint(bot, Vec3.atCenterOf(bush), 1.0f, false));

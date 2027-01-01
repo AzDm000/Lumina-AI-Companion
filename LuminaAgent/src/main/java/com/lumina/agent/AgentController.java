@@ -205,6 +205,9 @@ public final class AgentController {
     private int blockTaskNoProgressTicks = 0;
     private double blockTaskBestDistSq = Double.POSITIVE_INFINITY;
     private long lastLocalTrapCheckMs = 0L;
+    @Nullable private BlockPos cleanupTrackedPos = null;
+    private double cleanupBestDistSq = Double.POSITIVE_INFINITY;
+    private int cleanupStallTicks = 0;
     private int pillarRemaining = 0;
     private boolean pillarStepMidair = false;
     private int pillarAirTicks = 0;
@@ -1432,18 +1435,38 @@ public final class AgentController {
     private void tickCleanupFootprint(EphemeralBlockTracker.FootprintEntry target, ChannelArbiter arbiter) {
         ServerLevel level = bot.serverLevel();
         BlockPos pos = target.pos();
+        if (!pos.equals(cleanupTrackedPos)) {
+            cleanupTrackedPos = pos.immutable();
+            cleanupBestDistSq = Double.POSITIVE_INFINITY;
+            cleanupStallTicks = 0;
+        }
         if (!level.hasChunkAt(pos)) {
             navigateToward(pos, false, false);
             return;
         }
-        double dist = bot.getEyePosition().distanceTo(Vec3.atCenterOf(pos));
-        if (dist > 4.2) {
-            navigateToward(pos, false, false);
+
+        double curDistSq = bot.position().distanceToSqr(Vec3.atCenterOf(pos));
+        if (curDistSq + 0.05 < cleanupBestDistSq) {
+            cleanupBestDistSq = curDistSq;
+            cleanupStallTicks = 0;
+        } else if (movementExecutor.hasRecentMiningAdvance(pos, level.getGameTime())) {
+            cleanupStallTicks = 0;
+        } else if (++cleanupStallTicks > 120) {
+            EphemeralBlockTracker.deferEntry(level, pos, 60_000L);
+            movementExecutor.clear();
+            cleanupTrackedPos = null;
+            cleanupBestDistSq = Double.POSITIVE_INFINITY;
+            cleanupStallTicks = 0;
             return;
         }
+
         if (target.isFluidSource) {
             if (!FallMitigation.isFluidSourcePresent(level, pos)) {
                 EphemeralBlockTracker.markRemoved(level, pos);
+                return;
+            }
+            if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(pos)) > MovementPhysics.INTERACT_REACH) {
+                navigateToward(pos, false, false);
                 return;
             }
             int emptySlot = InventoryManager.findEmptyBucketInHotbar(bot.getInventory());
@@ -1460,21 +1483,37 @@ public final class AgentController {
             arbiter.submit(ChannelArbiter.Channel.MAINHAND, 70, 1, "cleanup_fluid", true, () -> {
                 if (FallMitigation.tryScoopFluidSource(bot, level, pos, emptySlot)) {
                     EphemeralBlockTracker.markRemoved(level, pos);
+                    cleanupTrackedPos = null;
+                    cleanupStallTicks = 0;
                 }
             });
             return;
         }
 
+        // Unified Zero-Through-Wall Mining Gate: fluid sources have empty OUTLINE shape (handled above),
+        // while solid footprints require exact unobstructed OUTLINE raycast before stopping navigation!
+        if (!MovementExecutor.canMineFromEye(level, bot, pos, MovementPhysics.INTERACT_REACH)) {
+            navigateToward(NavigationGoal.InteractTarget.of(pos, null), false, false);
+            return;
+        }
+        movementExecutor.clearPathOnly();
+
         // Unified Polymorphic Drain-Before-Break Destructor (shared by RAII cleanup & explicit break_block!)
         if (drainContainerViaSessionIfOccupied(level, pos, arbiter, "raii_drain_ephemeral")) {
+            cleanupStallTicks = 0;
             return;
         }
 
-        movementExecutor.tickProgressiveMineBlock(bot, level, gaze, pos, arbiter, "cleanup_ephemeral", false);
-        if (level.getBlockState(pos).isAir()) {
-            EphemeralBlockTracker.markRemoved(level, pos);
-            autonomyEngine.recordSelfHarvestSpot(pos);
-        }
+        final BlockPos cleanPos = pos.immutable();
+        movementExecutor.tickProgressiveMineBlock(bot, level, gaze, cleanPos, arbiter, "cleanup_ephemeral", false, true, -1, () -> {
+            EphemeralBlockTracker.markRemoved(level, cleanPos);
+            autonomyEngine.recordSelfHarvestSpot(cleanPos);
+            if (cleanPos.equals(cleanupTrackedPos)) {
+                cleanupTrackedPos = null;
+                cleanupBestDistSq = Double.POSITIVE_INFINITY;
+                cleanupStallTicks = 0;
+            }
+        });
     }
 
     /**
@@ -1625,19 +1664,28 @@ public final class AgentController {
             advanceOrCompleteBlockTask(false);
             return;
         }
-        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(blockTaskPos)) > MovementPhysics.INTERACT_REACH) {
+        // Unified Zero-Through-Wall Mining Gate: outer check uses exact same OUTLINE raycast as tickProgressiveMineBlock!
+        if (!MovementExecutor.canMineFromEye(level, bot, blockTaskPos, MovementPhysics.INTERACT_REACH)) {
             BlockPos stand = homesteadManager.findAccessibleStandPosFor(level, blockTaskPos, bot.blockPosition());
             navigateToward(NavigationGoal.InteractTarget.of(blockTaskPos, stand), true, bb.allowHelperBlocks);
             checkExplicitBlockTaskStall(level, blockTaskPos, "block_break_failed", false);
             return;
         }
+        movementExecutor.clearPathOnly();
         // Polymorphic Drain-Before-Break: empty any furnace/container contents via WorkstationSession before mining!
         if (drainContainerViaSessionIfOccupied(level, blockTaskPos, arbiter, "break_drain_container")) {
-            blockTaskNoProgressTicks = 0;
+            checkExplicitBlockTaskStall(level, blockTaskPos, "block_break_failed", true);
             return;
         }
-        blockTaskNoProgressTicks = 0;
         movementExecutor.tickProgressiveMineBlock(bot, level, gaze, blockTaskPos, arbiter, blockTaskReason, false);
+        boolean activelyMining = isExplicitBreakActivelyProgressing(
+            false, movementExecutor.hasRecentMiningAdvance(blockTaskPos, level.getGameTime())
+        );
+        checkExplicitBlockTaskStall(level, blockTaskPos, "block_break_failed", activelyMining);
+    }
+
+    static boolean isExplicitBreakActivelyProgressing(boolean drainingContainer, boolean hasRecentMiningAdvance) {
+        return drainingContainer || hasRecentMiningAdvance;
     }
 
     private void tickPlaceBlock(ChannelArbiter arbiter) {
@@ -1654,7 +1702,10 @@ public final class AgentController {
         }
         if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(blockTaskPos)) > MovementPhysics.INTERACT_REACH) {
             BlockPos stand = homesteadManager.findAccessibleStandPosFor(level, blockTaskPos, bot.blockPosition());
-            navigateToward(NavigationGoal.InteractTarget.of(blockTaskPos, stand), true, bb.allowHelperBlocks);
+            NavigationGoal placeGoal = stand != null
+                ? NavigationGoal.StandPoint.exact(stand)
+                : NavigationGoal.StandPoint.near(blockTaskPos, 2.5);
+            navigateToward(placeGoal, true, bb.allowHelperBlocks);
             checkExplicitBlockTaskStall(level, blockTaskPos, "block_place_failed", false);
             return;
         }
@@ -1771,12 +1822,21 @@ public final class AgentController {
             return false;
         }
 
-        // Diagnose exact physical occlusion or enclosure trap before failing cleanly and advancing queue!
+        // Diagnose exact physical occlusion, unbreakable block, or enclosure trap before failing cleanly and advancing queue!
         String detail = "Target at " + targetPos.toShortString() + " is occluded or unreachable after approach timeout";
-        BlockHitResult occ = WorkstationSession.firstOccludingHitFromEye(level, bot.getEyePosition(), targetPos, 5.2);
-        if (occ != null) {
-            String occId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(occ.getBlockPos()).getBlock()).getPath();
-            detail += " (occluded by " + occId + " at " + occ.getBlockPos().toShortString() + ")";
+        BlockState targetSt = level.getBlockState(targetPos);
+        if (MovementExecutor.canMineFromEye(level, bot, targetPos, MovementPhysics.BLOCK_INTERACT_REACH)
+            && !targetSt.isAir()
+            && (targetSt.getDestroySpeed(level, targetPos) < 0.0f
+                || targetSt.getDestroyProgress(bot, level, targetPos) <= 0.0f)) {
+            String targetId = BuiltInRegistries.BLOCK.getKey(targetSt.getBlock()).getPath();
+            detail = "Target " + targetId + " at " + targetPos.toShortString() + " is unbreakable or cannot be mined";
+        } else {
+            BlockHitResult occ = WorkstationSession.firstOccludingHitFromEye(level, bot.getEyePosition(), targetPos, 5.2);
+            if (occ != null) {
+                String occId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(occ.getBlockPos()).getBlock()).getPath();
+                detail += " (occluded by " + occId + " at " + occ.getBlockPos().toShortString() + ")";
+            }
         }
 
         long nowMs = System.currentTimeMillis();

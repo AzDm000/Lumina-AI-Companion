@@ -1118,4 +1118,57 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(AutonomyEngine.computeCaveExpeditionIronTarget(gLargeCavern) >= 16,
             "Large natural cavern must expand single-trip iron batch target before returning home");
     }
+
+    @Test
+    void unifiedMiningLineOfSightAndProgressGatedStallBreakerInvariants() {
+        SimpleMapWorld world = new SimpleMapWorld();
+        BlockPos target = new BlockPos(0, 64, 3);
+        BlockPos wall = new BlockPos(0, 64, 2);
+        net.minecraft.world.phys.Vec3 eye = new net.minecraft.world.phys.Vec3(0.5, 64.62, 0.5);
+        world.set(target, Blocks.IRON_ORE.defaultBlockState());
+        world.set(wall, Blocks.DEEPSLATE.defaultBlockState());
+
+        // 1. Target is only 2.5m away (< INTERACT_REACH=4.25m) but occluded by wall -> MUST be false!
+        assertTrue(eye.distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(target)) < MovementPhysics.INTERACT_REACH);
+        assertFalse(MovementExecutor.hasMiningLineOfSight(world, eye, target, MovementPhysics.INTERACT_REACH, null),
+            "Occluded block within Euclidean reach MUST fail unified OUTLINE raycast gate");
+
+        // 2. Removing the occluding block restores unobstructed sightline
+        world.set(wall, Blocks.AIR.defaultBlockState());
+        assertTrue(MovementExecutor.hasMiningLineOfSight(world, eye, target, MovementPhysics.INTERACT_REACH, null),
+            "Unobstructed block within INTERACT_REACH must pass unified OUTLINE raycast gate");
+
+        // 3. Suffocation rescue parity: eye physically inside target satisfies BOTH hasMiningLineOfSight and InteractTarget
+        net.minecraft.world.phys.Vec3 insideEye = new net.minecraft.world.phys.Vec3(0.5, 64.5, 3.5);
+        assertTrue(MovementExecutor.hasMiningLineOfSight(world, insideEye, target, MovementPhysics.INTERACT_REACH, null),
+            "Eye inside target block must pass hasMiningLineOfSight for suffocation rescue");
+        assertTrue(NavigationGoal.InteractTarget.of(target, null)
+                .isSatisfied(null, 0.5, 64.5 - MovementPhysics.entityEyeHeight(), 3.5),
+            "InteractTarget must match hasMiningLineOfSight suffocation-inside-block rule");
+
+        // 4. Strict nested hysteresis inequality: nav < outer < inner (eliminating edge ping-pong)
+        double navReach = NavigationGoal.InteractTarget.of(target, null).maxReach();
+        assertTrue(navReach < MovementPhysics.INTERACT_REACH
+                && MovementPhysics.INTERACT_REACH < MovementPhysics.BLOCK_INTERACT_REACH,
+            "Reach envelopes must strictly nest: nav=" + navReach
+                + " < outer=" + MovementPhysics.INTERACT_REACH
+                + " < inner=" + MovementPhysics.BLOCK_INTERACT_REACH);
+
+        // 5. Progress-gated mining liveness: never-advanced / unbreakable / wrong-block / stale ticks MUST NOT reset stall!
+        BlockPos other = new BlockPos(1, 64, 3);
+        assertFalse(MovementExecutor.isMiningAdvanceRecent(null, Long.MIN_VALUE, target, 100L),
+            "Unstarted or LOS-rejected mining must NOT count as active progress");
+        assertFalse(AgentController.isExplicitBreakActivelyProgressing(false, false),
+            "Stalled/unbreakable mining must let explicit block-task circuit breaker increment");
+        assertTrue(MovementExecutor.isMiningAdvanceRecent(target, 100L, target, 100L));
+        assertTrue(MovementExecutor.isMiningAdvanceRecent(target, 100L, target, 102L));
+        assertTrue(AgentController.isExplicitBreakActivelyProgressing(false, true),
+            "Genuine Phase-2 crack progress must keep stall breaker reset");
+        assertFalse(MovementExecutor.isMiningAdvanceRecent(target, 100L, target, 103L),
+            "Mining with no advance for >2 ticks must stop resetting stall timers");
+        assertFalse(MovementExecutor.isMiningAdvanceRecent(other, 102L, target, 102L),
+            "Progress on a different block must not mask stall on current target");
+        assertTrue(AgentController.isExplicitBreakActivelyProgressing(true, false),
+            "Active container draining before break must keep explicit task alive");
+    }
 }
