@@ -148,15 +148,49 @@ public final class SubjectiveWorldView {
         return lastNbv;
     }
 
-    /** Updates the local 1x1x1 voxel grid immediately when the bot itself breaks or places a block. */
+    /** Updates the local 1x1x1 voxel grid immediately when the bot observes a block mutation. */
     public void onObservedBlockMutated(ServerLevel level, BlockPos pos) {
+        onObservedBlockMutated(level, pos, false);
+    }
+
+    /**
+     * Updates the local 1x1x1 voxel grid when a block mutates.
+     * When {@code revealCavityWalls} is {@code true} (e.g. immediately after the bot breaks a block right in front
+     * of her eyes) and {@code pos} is now a passable cavity, propagates visibility strictly 1-hop to the 6 exposed
+     * boundary faces of that cavity (100% player-symmetric zero X-Ray — never sees past solid rock!).
+     */
+    public void onObservedBlockMutated(ServerLevel level, BlockPos pos, boolean revealCavityWalls) {
         if (pos == null) return;
+        unobservedOverlay.remove(pos.asLong());
+        BlockState newState = level.getBlockState(pos);
         if (voxelGrid.inBounds(pos.getX(), pos.getY(), pos.getZ())) {
-            int cls = classifyBlockForVoxelGrid(level, pos, level.getBlockState(pos));
-            int state = toGridState(cls);
-            voxelGrid.setState(pos.getX(), pos.getY(), pos.getZ(), state);
+            int cls = classifyBlockForVoxelGrid(level, pos, newState);
+            voxelGrid.setState(pos.getX(), pos.getY(), pos.getZ(), toGridState(cls));
+        }
+        if (revealCavityWalls && newState.getCollisionShape(level, pos).isEmpty()) {
+            long now = System.currentTimeMillis();
+            revealCavityNeighborsInGrid(voxelGrid, pos, nb -> {
+                if (!level.hasChunkAt(nb)) return -1;
+                markSectorSeen(nb.getX(), nb.getY(), nb.getZ(), now);
+                return toGridState(classifyBlockForVoxelGrid(level, nb, level.getBlockState(nb)));
+            });
         }
         invalidateAnthropicAround(pos);
+    }
+
+    /** Pure 1-hop cavity-wall visibility propagation (strictly face-adjacent walls of a newly opened air voxel). */
+    static void revealCavityNeighborsInGrid(
+        LocalVoxelGrid grid, BlockPos cavityPos, java.util.function.ToIntFunction<BlockPos> stateClassifier
+    ) {
+        if (grid == null || cavityPos == null || stateClassifier == null) return;
+        for (Direction d : Direction.values()) {
+            BlockPos nb = cavityPos.relative(d);
+            if (!grid.inBounds(nb.getX(), nb.getY(), nb.getZ())) continue;
+            int st = stateClassifier.applyAsInt(nb);
+            if (st >= 0) {
+                grid.setState(nb.getX(), nb.getY(), nb.getZ(), st);
+            }
+        }
     }
 
     public void recordSustainableHarvest(BlockPos pos) {

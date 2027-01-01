@@ -1222,4 +1222,54 @@ class RefactorConvergenceInvariantsTest {
                 uLitFurn, uFurn, uTable, uPillar));
         assertTrue(uFurn >= 0.60, "Field furnace reclaim must outbid launching new low-urgency expeditions");
     }
+
+    @Test
+    void dryGroundedMiningProgressCavityWallRevealAndColdStartCavernReturnInvariants() {
+        // 1. Dry-grounded planning mining ticks: stone pickaxe (speed=4.0) vs deepslate (3.0) & deepslate_iron_ore (4.5)
+        float deepslateProg = MovementPhysics.computeDryGroundedDestroyProgress(3.0f, 4.0f, 0, -1, -1, true);
+        int deepslateTicks = (int) Math.ceil(1.0f / deepslateProg);
+        assertTrue(deepslateTicks >= 22 && deepslateTicks <= 24,
+            "Stone pickaxe dry-grounded vs deepslate must be ~23 ticks (got " + deepslateTicks + "), well inside 90t/130t gates");
+
+        float deepslateIronProg = MovementPhysics.computeDryGroundedDestroyProgress(4.5f, 4.0f, 0, -1, -1, true);
+        int deepslateIronTicks = (int) Math.ceil(1.0f / deepslateIronProg);
+        assertTrue(deepslateIronTicks >= 33 && deepslateIronTicks <= 35,
+            "Stone pickaxe dry-grounded vs deepslate_iron_ore must be ~34 ticks (got " + deepslateIronTicks + "), never inflated to 170t");
+
+        // Barehand vs stone (hardness=1.5, canHarvest=false) remains 150 ticks (> 90t gate)
+        float bareStoneProg = MovementPhysics.computeDryGroundedDestroyProgress(1.5f, 1.0f, 0, -1, -1, false);
+        assertEquals(150, (int) Math.ceil(1.0f / bareStoneProg));
+
+        // 2. 1-hop cavity wall visibility propagation after breaking an outer ore (Zero X-Ray!)
+        LocalVoxelGrid grid = new LocalVoxelGrid();
+        grid.recenter(0, -20, 0);
+        BlockPos brokenOuterOre = new BlockPos(1, -20, 0);
+        BlockPos exposedInteriorOre = new BlockPos(2, -20, 0);
+        BlockPos buriedBehindInterior = new BlockPos(3, -20, 0);
+        grid.setState(brokenOuterOre.getX(), brokenOuterOre.getY(), brokenOuterOre.getZ(), LocalVoxelGrid.STATE_AIR);
+
+        assertFalse(grid.isKnown(exposedInteriorOre.getX(), exposedInteriorOre.getY(), exposedInteriorOre.getZ()));
+        SubjectiveWorldView.revealCavityNeighborsInGrid(grid, brokenOuterOre, p -> LocalVoxelGrid.STATE_OCCUPIED);
+
+        assertTrue(grid.isKnown(exposedInteriorOre.getX(), exposedInteriorOre.getY(), exposedInteriorOre.getZ()),
+            "Breaking outer ore must immediately reveal face-adjacent interior ore wall in LocalVoxelGrid");
+        assertTrue(grid.isKnown(1, -19, 0) && grid.isKnown(1, -21, 0),
+            "All 6 cavity walls of the broken air voxel must become immediately known");
+        assertFalse(grid.isKnown(buriedBehindInterior.getX(), buriedBehindInterior.getY(), buriedBehindInterior.getZ()),
+            "Strict Zero X-Ray: 2-hop buried blocks behind solid rock must remain UNKNOWN");
+
+        // 3. Cold-start open-cavern vs sealed-tunnel subterranean durability return pressure (live y=-33, depth=97, dur=126)
+        double pSealed = AutonomyEngine.computeSubterraneanExtractionReturnPressure(
+            126, 97, -33, Double.POSITIVE_INFINITY, 0.0
+        );
+        double pOpenCavern = AutonomyEngine.computeSubterraneanExtractionReturnPressure(
+            126, 97, -33, Double.POSITIVE_INFINITY, 0.85
+        );
+        double pOpenCavernLowDur = AutonomyEngine.computeSubterraneanExtractionReturnPressure(
+            45, 97, -33, Double.POSITIVE_INFINITY, 0.85
+        );
+        assertTrue(pSealed >= 0.95, "Cramped sealed pit with unknown exit must retain strict safety return (p=" + pSealed + ")");
+        assertTrue(pOpenCavern < 0.30, "Cold-start open cavern with healthy stone pickaxe (126 dur) must NOT false-escape (p=" + pOpenCavern + ")");
+        assertTrue(pOpenCavernLowDur >= 0.95, "Even in open cavern, genuinely low pickaxe durability (45) must still trigger return (p=" + pOpenCavernLowDur + ")");
+    }
 }

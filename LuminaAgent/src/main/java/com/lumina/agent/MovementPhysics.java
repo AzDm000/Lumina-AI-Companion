@@ -274,6 +274,8 @@ public final class MovementPhysics {
         if (virtualSupportBelow) {
             contract = new SurfaceContract(1.0f, 1.0f, 0.6f, Integer.MAX_VALUE, false, false);
         } else {
+            // Vanilla water drag caps jumpFromGround() well below 1.04m: never plan dry jump-pillars inside water!
+            if (level.getFluidState(footCell).is(FluidTags.WATER)) return null;
             BlockPos supportPos = BlockPos.containing(footCell.getX() + 0.5, currentFootY - 0.08, footCell.getZ() + 0.5);
             BlockState supportState = level.getBlockState(supportPos);
             contract = profileSupportSurface(level, supportPos, supportState, bot);
@@ -531,8 +533,11 @@ public final class MovementPhysics {
     }
 
     /**
-     * Pure read-only replica of vanilla MC 1.21.4 {@code BlockState.getDestroyProgress} for an arbitrary
-     * candidate {@code tool} stack without mutating player inventory or triggering container sync side effects.
+     * Pure read-only dry-grounded planning-layer replica of vanilla MC 1.21.4 {@code BlockState.getDestroyProgress}:
+     * Computes intrinsic tool + Efficiency + Haste/Conduit + Mining Fatigue speed WITHOUT polling transient
+     * instantaneous {@code !bot.onGround()} or {@code bot.isEyeInFluid(WATER)} posture (preventing 5x/25x false
+     * rejection of deepslate/ores during jumps or cave splashes; target-node water penalties are applied explicitly
+     * by {@link AquaticPhysics#predictMiningTicksFromDryGrounded}).
      */
     public static float computeDestroyProgressReadOnly(
         AgentPlayer bot, ServerLevel level, BlockPos pos, BlockState state, float hardness, ItemStack tool
@@ -541,23 +546,34 @@ public final class MovementPhysics {
         if (hardness == 0.0f) return 1.0f;
 
         float speed = tool.getDestroySpeed(state);
-        if (speed > 1.0f) {
-            int eff = getEnchantmentLevel(tool, Enchantments.EFFICIENCY);
-            if (eff > 0 && !tool.isEmpty()) {
-                speed += (float) (eff * eff + 1);
-            }
-        }
+        int eff = (speed > 1.0f && !tool.isEmpty()) ? getEnchantmentLevel(tool, Enchantments.EFFICIENCY) : 0;
         MobEffectInstance haste = bot.getEffect(MobEffects.DIG_SPEED);
         MobEffectInstance conduit = bot.getEffect(MobEffects.CONDUIT_POWER);
         int hasteAmp = -1;
         if (haste != null) hasteAmp = Math.max(hasteAmp, haste.getAmplifier());
         if (conduit != null) hasteAmp = Math.max(hasteAmp, conduit.getAmplifier());
-        if (hasteAmp >= 0) {
-            speed *= 1.0f + (hasteAmp + 1) * 0.2f;
-        }
         MobEffectInstance fatigue = bot.getEffect(MobEffects.DIG_SLOWDOWN);
-        if (fatigue != null) {
-            float mult = switch (fatigue.getAmplifier()) {
+        int fatigueAmp = fatigue != null ? fatigue.getAmplifier() : -1;
+        boolean canHarvest = !state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state);
+        return computeDryGroundedDestroyProgress(hardness, speed, eff, hasteAmp, fatigueAmp, canHarvest);
+    }
+
+    /** Pure deterministic dry-grounded vanilla destroy progress per tick (posture-invariant for planning & tests). */
+    static float computeDryGroundedDestroyProgress(
+        float hardness, float baseToolSpeed, int efficiencyLevel,
+        int hasteAmplifier, int miningFatigueAmplifier, boolean canHarvest
+    ) {
+        if (hardness < 0.0f) return 0.0f;
+        if (hardness == 0.0f) return 1.0f;
+        float speed = baseToolSpeed;
+        if (speed > 1.0f && efficiencyLevel > 0) {
+            speed += (float) (efficiencyLevel * efficiencyLevel + 1);
+        }
+        if (hasteAmplifier >= 0) {
+            speed *= 1.0f + (hasteAmplifier + 1) * 0.2f;
+        }
+        if (miningFatigueAmplifier >= 0) {
+            float mult = switch (miningFatigueAmplifier) {
                 case 0 -> 0.3f;
                 case 1 -> 0.09f;
                 case 2 -> 0.0027f;
@@ -565,16 +581,6 @@ public final class MovementPhysics {
             };
             speed *= mult;
         }
-        if (bot.isEyeInFluid(FluidTags.WATER)) {
-            ItemStack helmet = bot.getItemBySlot(EquipmentSlot.HEAD);
-            if (getEnchantmentLevel(helmet, Enchantments.AQUA_AFFINITY) <= 0) {
-                speed /= 5.0f;
-            }
-        }
-        if (!bot.onGround()) {
-            speed /= 5.0f;
-        }
-        boolean canHarvest = !state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state);
         return speed / hardness / (canHarvest ? 30.0f : 100.0f);
     }
 

@@ -202,9 +202,8 @@ public final class AquaticPhysics {
     }
 
     /**
-     * Context-aware mining tick predictor that normalizes out the bot's CURRENT submerged/grounded state
-     * from vanilla {@code BlockState.getDestroyProgress} before applying the TARGET context multiplier.
-     * Prevents both blind underestimation from dry land AND double-penalization while already underwater.
+     * Context-aware mining tick predictor: composes posture-invariant dry-grounded tool ticks from
+     * {@link MovementPhysics#evaluateBestMiningTool} with the explicit target-node water/floating multiplier.
      */
     public static int predictMiningTicksInContext(
         AgentPlayer bot,
@@ -217,11 +216,7 @@ public final class AquaticPhysics {
     ) {
         MovementPhysics.MiningOption opt = MovementPhysics.evaluateBestMiningTool(bot, level, targetPos, targetState);
         if (opt.mineTicks() >= 9999) return opt.mineTicks();
-        boolean curSubmerged = bot.isEyeInFluid(FluidTags.WATER);
-        boolean curGrounded = bot.onGround();
-        double curMult = miningPenaltyMultiplier(profile, curSubmerged, curGrounded);
-        double tgtMult = miningPenaltyMultiplier(profile, targetEyeSubmerged, targetGrounded);
-        return Math.max(1, (int) Math.ceil(opt.mineTicks() * (tgtMult / curMult)));
+        return predictMiningTicksFromDryGrounded(opt.mineTicks(), profile, targetEyeSubmerged, targetGrounded);
     }
 
     /**

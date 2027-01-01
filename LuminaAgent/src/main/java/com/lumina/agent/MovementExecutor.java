@@ -137,6 +137,11 @@ public final class MovementExecutor {
         return activeMiningPos != null;
     }
 
+    @Nullable
+    public BlockPos getActiveMiningPos() {
+        return activeMiningPos;
+    }
+
     /**
      * Pure-physics mining liveness predicate: true iff vanilla {@code miningProgress} on {@code targetPos}
      * genuinely advanced in Phase-2 execution within the last 2 ticks (distinguishing real progress from
@@ -688,7 +693,7 @@ public final class MovementExecutor {
 
                 if (broke) {
                     EphemeralBlockTracker.markRemoved(level, targetPos);
-                    bot.getController().getWorldView().onObservedBlockMutated(level, targetPos);
+                    bot.getController().getWorldView().onObservedBlockMutated(level, targetPos, true);
                     if (autonomous && bot.getController().getWorldView().checkMiningIntrusion(level, targetPos)) {
                         tryImmediateIntrusionPatch(bot, level, targetPos, brokenBlock);
                     }
@@ -789,8 +794,9 @@ public final class MovementExecutor {
             tickProgressiveMineBlock(bot, level, gaze, toMine, arbiter, "path_stair_up", true);
             return;
         }
-        // Both 0.9m stair blocks clear -> jump cleanly onto step.pos()
-        boolean shouldJump = bot.onGround() && (step.surfaceY() - bot.getY()) > MovementPhysics.MAX_AUTO_STEP;
+        // Both 0.9m stair blocks clear -> jump cleanly onto step.pos() (also works when stepping out of water!)
+        boolean shouldJump = (bot.onGround() || bot.isInWater())
+            && (step.surfaceY() - bot.getY()) > MovementPhysics.MAX_AUTO_STEP;
         steerToward(bot, gaze, targetCenter, false, false, arbiter, "stair_up_step",
             shouldJump ? 70 : 62, shouldJump ? 1 : 0, shouldJump ? bot::jumpFromGround : null);
     }

@@ -1854,13 +1854,17 @@ public final class AutonomyEngine {
             int depthBelowSurface = Math.max(0, surfaceRefY - bot.blockPosition().getY());
             CaveTopologyGraph.HomingEstimate homing = expWv.getTopologyGraph().estimateHomingCost(bot.blockPosition(), nowExpMs);
             double homingMutDur = homing.reachable() ? homing.estimatedMutationDurability() : Double.POSITIVE_INFINITY;
+            double caveScalePrior = expWv.getTopologyGraph().computeObservedCaveScalePrior(bot.blockPosition(), true, nowExpMs);
+            double localOpenPrior = UtilityCurves.linear(expWv.getLastNbv().opennessRatio(), 0.20, 0.65);
+            double openCavernPrior = UtilityCurves.clamp01(Math.max(caveScalePrior, localOpenPrior));
             double retPressure = computeSubterraneanExtractionReturnPressure(
-                effectivePickDur, depthBelowSurface, bot.blockPosition().getY(), homingMutDur
+                effectivePickDur, depthBelowSurface, bot.blockPosition().getY(), homingMutDur, openCavernPrior
             );
             if (retPressure >= 0.85) {
                 AgentTelemetryProbe.record("AUTONOMY", "MINE_DURABILITY_DEPTH_RETURN", 2_000L,
                     "dur=" + effectivePickDur + " depth=" + depthBelowSurface + " y=" + bot.blockPosition().getY()
                         + " homMut=" + (Double.isFinite(homingMutDur) ? Math.round(homingMutDur) : -1)
+                        + " open=" + String.format("%.2f", openCavernPrior)
                         + " p=" + String.format("%.2f", retPressure));
                 beginUnifiedEscapeToSurface(bot, "excavation_durability_return");
                 return;
@@ -2132,7 +2136,8 @@ public final class AutonomyEngine {
                 madeProgress = true;
             }
         }
-        if (moveExec.isMiningBlock() && (escapeTierCAttempts >= 1 || escapeNoClimbTicks < 180)) {
+        if (moveExec.hasRecentMiningAdvance(moveExec.getActiveMiningPos(), level.getGameTime())
+            && (escapeTierCAttempts >= 1 || escapeNoClimbTicks < 180)) {
             madeProgress = true;
         }
 
@@ -2170,9 +2175,12 @@ public final class AutonomyEngine {
             AgentTelemetryProbe.record("AUTONOMY", "UNIFIED_ESCAPE_EXHAUSTED", 0L, "pos=" + feet.toShortString());
             if (!escapeDistressSent) {
                 escapeDistressSent = true;
+                int pickDur = estimateEffectivePickaxeDurability(level, bot);
+                int scafCount = LogicalRoleCatalog.countEffectiveScaffoldBlocks(bot.getInventory());
                 BridgeServer.emitActionEvent(bot, "trapped_distress",
                     "地下脱困路径（含拓扑回溯、光学前沿与向上开路）均受阻，当前坐标 (" + feet.getX() + ", " + feet.getY() + ", " + feet.getZ()
-                        + ")，已暂停等待脱困条件改善");
+                        + ")，自检状态: pickDur=" + pickDur + ", scaffold=" + scafCount + ", inWater=" + bot.isInWater()
+                        + "；已暂停等待脱困条件改善");
             }
             return true;
         }
@@ -2187,10 +2195,9 @@ public final class AutonomyEngine {
             }
         }
 
-        // TERRAIN_BLOCK Self-Supply Loop during Tier C climb:
-        // If we need to pillar/stair upward but carry < 4 terrain blocks, harvest nearby natural rock/dirt first
-        // (a real player with a pickaxe never begs for rescue just because they ran out of cobblestone!).
-        if (escapeTierCAttempts >= 1 && LogicalRoleCatalog.countPlaceableTerrainBlocks(bot.getInventory()) < 4) {
+        // TERRAIN_BLOCK Self-Supply Loop during Tier C climb (respects 2x2 Log->4xPlanks DAG capacity!):
+        // If we need to pillar/stair upward but carry < 4 effective scaffold blocks, harvest nearby natural rock/dirt first!
+        if (escapeTierCAttempts >= 1 && LogicalRoleCatalog.countEffectiveScaffoldBlocks(bot.getInventory()) < 4) {
             if (tickSelfSupplyTerrainBlocks(level, bot, moveExec, fallMit, gaze, arbiter)) {
                 escapeStallTicks = 0;
                 return true;
@@ -2509,7 +2516,7 @@ public final class AutonomyEngine {
         }
 
         // Preserve locked shaft heading when continuing downward; never bias toward bright tunnel entrance (+sky)!
-        Direction dir = (geologicalDigHeading != null && isValidGeologicalDigHeading(level, bot, feet, geologicalDigHeading))
+        Direction dir = (geologicalDigHeading != null && isValidGeologicalDigHeading(level, bot, feet, geologicalDigHeading, false))
             ? geologicalDigHeading
             : pickLowestAnthropicWildernessHeading(level, bot, feet, false);
         if (dir == null) return false;
@@ -2582,7 +2589,7 @@ public final class AutonomyEngine {
 
         // Seamlessly extend the staircase forward-and-down along the locked heading upon reaching current 4x4 anchor!
         if (bot.position().distanceTo(Vec3.atBottomCenterOf(geologicalDigGoal)) <= 2.2) {
-            Direction dir = (geologicalDigHeading != null && isValidGeologicalDigHeading(level, bot, feet, geologicalDigHeading))
+            Direction dir = (geologicalDigHeading != null && isValidGeologicalDigHeading(level, bot, feet, geologicalDigHeading, false))
                 ? geologicalDigHeading
                 : pickLowestAnthropicWildernessHeading(level, bot, feet, false);
             if (dir == null) {
@@ -2600,7 +2607,9 @@ public final class AutonomyEngine {
         return true;
     }
 
-    private static boolean isValidGeologicalDigHeading(ServerLevel level, AgentPlayer bot, BlockPos origin, Direction d) {
+    private static boolean isValidGeologicalDigHeading(
+        ServerLevel level, AgentPlayer bot, BlockPos origin, Direction d, boolean upward
+    ) {
         SubjectiveWorldView wv = bot.getController().getWorldView();
         BlockPos probe = origin.relative(d, 3);
         HomesteadManager hm = bot.getController().getHomesteadManager();
@@ -2613,12 +2622,18 @@ public final class AutonomyEngine {
         }
         if (!CompatBridge.canEditClaim(bot, probe)) return false;
         if (wv.sampleAnthropicPotential(level, probe) >= 0.42) return false;
-        // Inspect the ACTUAL descending staircase corridor (relative(d, step).below(step)) plus ceiling/floor
-        // strictly gated by isKnownOrOpenSky (Zero X-Ray) so riverbanks never launch into sea-level water!
+        // Inspect the ACTUAL staircase corridor along the intended vertical direction (strictly Zero X-Ray):
+        // upward escape inspects horiz.above(step) so cavern-floor water underfoot NEVER vetoes upward digging!
         for (int step = 1; step <= 4; step++) {
             BlockPos horiz = origin.relative(d, step);
-            BlockPos stair = horiz.below(step);
-            BlockPos[] checks = {horiz, horiz.below(), stair.above(), stair, stair.below()};
+            BlockPos[] checks;
+            if (upward) {
+                BlockPos upStair = horiz.above(step);
+                checks = new BlockPos[]{upStair.below(), upStair, upStair.above()};
+            } else {
+                BlockPos stair = horiz.below(step);
+                checks = new BlockPos[]{horiz, horiz.below(), stair.above(), stair, stair.below()};
+            }
             for (BlockPos cp : checks) {
                 if (wv.isKnownOrOpenSky(level, cp.getX(), cp.getY(), cp.getZ())
                     && (Pathfinder.isWater(level, cp) || Pathfinder.isHazard(level, cp))) {
@@ -2637,7 +2652,7 @@ public final class AutonomyEngine {
         Direction best = null;
         double bestScore = -1e9;
         for (Direction d : Direction.Plane.HORIZONTAL) {
-            if (!isValidGeologicalDigHeading(level, bot, origin, d)) continue;
+            if (!isValidGeologicalDigHeading(level, bot, origin, d, preferOpenSky)) continue;
             BlockPos probe = origin.relative(d, 3);
             double phi = wv.sampleAnthropicPotential(level, probe);
             int sky = preferOpenSky ? level.getBrightness(LightLayer.SKY, origin.relative(d).above()) : 0;
@@ -3634,12 +3649,34 @@ public final class AutonomyEngine {
     static double computeSubterraneanExtractionReturnPressure(
         int effectivePickaxeDurability, int depthBelowSurface, int currentY, double homingMutationDurability
     ) {
+        return computeSubterraneanExtractionReturnPressure(
+            effectivePickaxeDurability, depthBelowSurface, currentY, homingMutationDurability, 0.0
+        );
+    }
+
+    /**
+     * Generalized Topology-Coupled, Deepslate-Aware & Open-Cavern Extraction Return Pressure in [0, 1]:
+     * - Applies deepslate tortuosity multiplier {@code eta(y) = 1 + 0.35 * logistic(-y, 0, 0.12)} when y < 0;
+     * - When a known walkable homing route exists ({@code homingMutationDurability < inf}), caps required
+     *   escape durability by {@code min(staircaseDur, homingMutationDurability + 14.0)};
+     * - When topology is cold-started ({@code homingMutationDurability = inf}) inside a wide open natural cavern
+     *   ({@code openCavernPrior in [0, 1]}), continuously discounts the blind solid-rock staircase assumption
+     *   by {@code 1 - 0.65 * openCavernPrior} (cramped sealed tunnels with prior=0 keep full 1.0 safety reserve!).
+     */
+    static double computeSubterraneanExtractionReturnPressure(
+        int effectivePickaxeDurability, int depthBelowSurface, int currentY,
+        double homingMutationDurability, double openCavernPrior
+    ) {
         if (depthBelowSurface <= 2) return 0.0;
         double deepslateTortuosity = 1.0 + 0.35 * UtilityCurves.logistic(-currentY, 0.0, 0.12);
         double staircaseDur = Math.max(8.0, (2.2 * depthBelowSurface + 10.0) * deepslateTortuosity);
-        double requiredEscapeDur = Double.isFinite(homingMutationDurability)
-            ? Math.min(staircaseDur, Math.max(12.0, homingMutationDurability + 14.0))
-            : staircaseDur;
+        double requiredEscapeDur;
+        if (Double.isFinite(homingMutationDurability)) {
+            requiredEscapeDur = Math.min(staircaseDur, Math.max(12.0, homingMutationDurability + 14.0));
+        } else {
+            double solidRockFactor = 1.0 - 0.65 * UtilityCurves.clamp01(openCavernPrior);
+            requiredEscapeDur = Math.max(18.0, staircaseDur * solidRockFactor);
+        }
         double reserveRatio = Math.max(0, effectivePickaxeDurability) / requiredEscapeDur;
         return UtilityCurves.clamp01((1.0 - reserveRatio) / 0.55);
     }
