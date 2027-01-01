@@ -716,9 +716,10 @@ public final class CombatBehavior {
         arbiter.submit(ChannelArbiter.Channel.OFFHAND, 72, 2, "combat_shield", shieldWanted,
             () -> tc.updateReactiveShield(bot, target, null, reachDist, suppressMainHand, tbb));
 
-        // Coupled Mobility-Gaze Disengage: when sprinting away in DISENGAGE_COVER (e.g. opening an eating gap
-        // or repositioning to cover) and not actively swinging/blocking in melee reach, face escape heading to sprint-jump!
-        boolean wantsBackTurnedDisengage = !safelyElevated
+        // Hold elevated vantage (suppress downward MOVE) ONLY when we actually have offensive projection
+        // from this perch (melee strike reach <= 3.55m or usable ranged mode); prevents cliff-edge staring freeze!
+        boolean holdElevatedVantage = shouldHoldElevatedVantage(safelyElevated, reachDist, false);
+        boolean wantsBackTurnedDisengage = !holdElevatedVantage
             && (finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER || preferEatSeparation)
             && !suppressMainHand
             && !shieldWanted && !bot.isBlocking()
@@ -783,7 +784,7 @@ public final class CombatBehavior {
         }
 
         // MOVE channel: Path-Guided Context Steering + Spacing Feint Brake!
-        if (!safelyElevated && !wantsBackTurnedDisengage) {
+        if (!holdElevatedVantage && !wantsBackTurnedDisengage) {
             // Trigger occasional spacing feint (brief step-in then 5-tick backstep) to bait eager opponents into whiffing!
             if (spacingFeintCooldown == 0 && finalStance == TacticalCombatSystem.CombatStance.DUEL_TRADE
                 && reachDist >= 3.2 && reachDist <= 4.3 && target instanceof ServerPlayer
@@ -859,6 +860,14 @@ public final class CombatBehavior {
                 }
             }
         }
+    }
+
+    /**
+     * Physical Vantage-Hold Invariant: holding stationary on high ground is valid ONLY when the bot can
+     * actually project force from this perch (within melee reach <= 3.55m or active ranged mode).
+     */
+    static boolean shouldHoldElevatedVantage(boolean safelyElevated, double reachDist, boolean isRangedMode) {
+        return safelyElevated && (reachDist <= 3.55 || isRangedMode);
     }
 
     private void executeMeleeSwingOrWhiff(

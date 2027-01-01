@@ -17,6 +17,7 @@ import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
 
@@ -675,24 +676,53 @@ public final class Pathfinder {
                     // Ceilinged underwater overhangs & deep riverbeds are strictly navigated via 3D SWIM_3D!
                     continue;
                 }
+                Vec3 landDrift = AquaticPhysics.sampleObservedFluidDrift(level, wv, landPos, aquaticProfile.depthStrider());
+                Vec3 edgeDrift = curInWater
+                    ? landDrift.add(AquaticPhysics.sampleObservedFluidDrift(level, wv, curBlock, aquaticProfile.depthStrider())).scale(0.5)
+                    : landDrift;
                 if (curInWater) {
                     if (Math.abs(dy) > 1.25) continue;
+                    double flowTicks = AquaticPhysics.computeFlowAwareSwimTicks(
+                        aquaticProfile.horizontalSwimBlocksPerTick(true),
+                        new Vec3(nx - cur.key.x(), dy, nz - cur.key.z()),
+                        edgeDrift
+                    );
+                    if (!Double.isFinite(flowTicks)) continue;
                     type = StepType.SWIM_SURFACE;
-                    stepCost = aquaticProfile.horizontalSwimTicksPerBlock(true);
+                    stepCost = flowTicks;
                 } else {
                     type = (dy < -3.0) ? StepType.WATER_DROP : StepType.SWIM_SURFACE;
-                    stepCost = (dy < -3.0) ? MovementPhysics.WALK_OFF_BLOCK_COST + MovementPhysics.fallCost(-dy)
-                        : aquaticProfile.horizontalSwimTicksPerBlock(true) + 1.5;
+                    if (dy < -3.0) {
+                        stepCost = MovementPhysics.WALK_OFF_BLOCK_COST + MovementPhysics.fallCost(-dy);
+                    } else {
+                        double flowTicks = AquaticPhysics.computeFlowAwareSwimTicks(
+                            aquaticProfile.horizontalSwimBlocksPerTick(true),
+                            new Vec3(nx - cur.key.x(), dy, nz - cur.key.z()),
+                            edgeDrift
+                        );
+                        if (!Double.isFinite(flowTicks)) continue;
+                        stepCost = flowTicks + 1.5;
+                    }
                 }
             } else if (curInWater && dy >= -2.0 && dy <= 1.15) {
-                // Explicit water-to-dry-bank exit transition
+                // Explicit water-to-dry-bank exit transition (prefer side/downstream banks over fighting upstream current!)
                 double transY = Math.max(cur.surfaceY + 0.25, ny);
                 if (!hasSweptClearance(level, wv, nx + 0.5, ny + MIN_STEP_CLEARANCE,
                     transY + h, nz + 0.5, w, caps.botRef())) {
                     continue;
                 }
+                Vec3 curDrift = AquaticPhysics.sampleObservedFluidDrift(level, wv, curBlock, aquaticProfile.depthStrider());
+                double exitFlowTicks = AquaticPhysics.computeFlowAwareSwimTicks(
+                    aquaticProfile.horizontalSwimBlocksPerTick(true),
+                    new Vec3(nx - cur.key.x(), 0.0, nz - cur.key.z()),
+                    curDrift
+                );
+                // Always keep dry-bank exits passable so she is never trapped inside a stream, capping upstream penalty
+                double clampedExitTicks = Double.isFinite(exitFlowTicks)
+                    ? Math.min(28.0, exitFlowTicks)
+                    : 28.0;
                 type = StepType.SWIM_EXIT;
-                stepCost = aquaticProfile.horizontalSwimTicksPerBlock(false)
+                stepCost = clampedExitTicks
                     + (dy > 0.2 ? MovementPhysics.JUMP_ONE_BLOCK_COST : 0.0) + 2.0;
             } else if (dy > MAX_AUTO_STEP) {
                 // Continuous Swept-Volume Jump Verification:
@@ -1082,8 +1112,18 @@ public final class Pathfinder {
         StepType stepType;
         double stepCost;
         if (landInWater) {
+            Vec3 landDrift = AquaticPhysics.sampleObservedFluidDrift(level, wv, landPos, aquaticProfile.depthStrider());
+            Vec3 edgeDrift = curInWater
+                ? landDrift.add(AquaticPhysics.sampleObservedFluidDrift(level, wv, curBlock, aquaticProfile.depthStrider())).scale(0.5)
+                : landDrift;
+            double flowTicks = AquaticPhysics.computeFlowAwareSwimTicks(
+                aquaticProfile.horizontalSwimBlocksPerTick(true),
+                new Vec3(dx, dy, dz),
+                edgeDrift
+            );
+            if (!Double.isFinite(flowTicks)) return;
             stepType = StepType.SWIM_SURFACE;
-            stepCost = aquaticProfile.horizontalSwimTicksPerBlock(true) * MovementPhysics.DIAGONAL_FACTOR;
+            stepCost = flowTicks;
         } else {
             boolean door = isInteractiveDoorOrGate(level, wv, landPos, caps.botRef());
             stepType = door ? StepType.OPEN_DOOR
@@ -1165,9 +1205,28 @@ public final class Pathfinder {
             boolean isBreathPoint = !targetIsWater || isWaterBreathPoint(level, wv, targetPos);
             double horizCost = (d[0] != 0 || d[2] != 0) ? hTicks : 0.0;
             double vertCost = d[1] > 0 ? upTicks : (d[1] < 0 ? downTicks : 0.0);
-            double moveTicks = (horizCost > 0.0 && vertCost > 0.0)
+            double baseMoveTicks = (horizCost > 0.0 && vertCost > 0.0)
                 ? Math.hypot(horizCost, vertCost)
                 : (horizCost + vertCost);
+            double moveTicks = baseMoveTicks;
+            if (targetIsWater) {
+                Vec3 tgtDrift = AquaticPhysics.sampleObservedFluidDrift(level, wv, targetPos, profile.depthStrider());
+                if (tgtDrift.lengthSqr() > 1e-8) {
+                    Vec3 deltaVec = new Vec3(d[0], d[1], d[2]);
+                    double baseSpeed = deltaVec.length() / Math.max(0.5, baseMoveTicks);
+                    double flowMoveTicks = AquaticPhysics.computeFlowAwareSwimTicks(baseSpeed, deltaVec, tgtDrift);
+                    if (!Double.isFinite(flowMoveTicks)) {
+                        // Allow last-resort vertical ascent only when already submerged seeking air; never route up waterfalls normally!
+                        if (curSubmerged && d[0] == 0 && d[2] == 0 && d[1] > 0) {
+                            moveTicks = 42.0;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        moveTicks = flowMoveTicks;
+                    }
+                }
+            }
 
             int nextAirTicks;
             if (profile.infiniteBreath() || isBreathPoint) {

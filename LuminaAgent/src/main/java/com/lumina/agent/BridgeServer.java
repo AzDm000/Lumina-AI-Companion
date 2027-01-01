@@ -33,6 +33,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -1225,6 +1226,34 @@ public final class BridgeServer {
                 furnObj.addProperty(e.getKey(), e.getValue());
             }
             root.add("believedHomeFurnace", furnObj);
+        }
+        List<EphemeralBlockTracker.FootprintEntry> fieldWs = EphemeralBlockTracker.listTrackedWorkstations(
+            bot.serverLevel(), botBp, 64.0
+        );
+        if (!fieldWs.isEmpty()) {
+            fieldWs.sort(Comparator.<EphemeralBlockTracker.FootprintEntry, Boolean>comparing(
+                    EphemeralBlockTracker.FootprintEntry::isFurnace).reversed()
+                .thenComparingDouble(e -> botBp.distSqr(e.pos())));
+            JsonArray wsArr = new JsonArray();
+            int cap = Math.min(8, fieldWs.size());
+            for (int i = 0; i < cap; i++) {
+                EphemeralBlockTracker.FootprintEntry fe = fieldWs.get(i);
+                BlockPos fp = fe.pos();
+                JsonObject wo = new JsonObject();
+                wo.addProperty("type", fe.blockId);
+                wo.addProperty("x", fp.getX());
+                wo.addProperty("y", fp.getY());
+                wo.addProperty("z", fp.getZ());
+                wo.addProperty("dist", Math.round(Math.sqrt(botBp.distSqr(fp)) * 10.0) / 10.0);
+                if (fe.isFurnace()) {
+                    boolean lit = bot.serverLevel().getBlockState(fp)
+                        .getOptionalValue(net.minecraft.world.level.block.AbstractFurnaceBlock.LIT).orElse(false);
+                    wo.addProperty("lit", lit);
+                }
+                wo.addProperty("released", fe.scopeReleased);
+                wsArr.add(wo);
+            }
+            root.add("fieldWorkstations", wsArr);
         }
 
         JsonObject equipped = new JsonObject();

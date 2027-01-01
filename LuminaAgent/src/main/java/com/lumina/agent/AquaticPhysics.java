@@ -11,6 +11,9 @@ import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FlowingFluid;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -28,6 +31,12 @@ public final class AquaticPhysics {
 
     public static final int INFINITE_BREATH_TICKS = 100_000;
     public static final int DEFAULT_MAX_AIR_SUPPLY = 300; // 15 seconds vanilla air bar
+    /** Vanilla terminal horizontal water flow drift (~0.014 / (1 - 0.80) blocks/tick) for unit getFlow(). */
+    public static final double BASE_WATER_FLOW_DRIFT_PER_TICK = 0.070;
+    /** Vanilla downward push in a falling waterfall column (blocks/tick). */
+    public static final double FALLING_WATER_SINK_PER_TICK = 0.055;
+    /** Minimum viable net ground-track speed (blocks/tick) before an upstream edge is treated as stalled. */
+    public static final double MIN_UPSTREAM_GROUND_SPEED = 0.025;
 
     private AquaticPhysics() {}
 
@@ -276,6 +285,119 @@ public final class AquaticPhysics {
                 && !above.getFluidState().is(FluidTags.WATER);
         }
         return false;
+    }
+
+    /**
+     * Converts vanilla {@link FluidState#getFlow} and {@link FlowingFluid#FALLING} into physical drift velocity
+     * (blocks/tick), discounted smoothly by Depth Strider enchantment level.
+     */
+    public static Vec3 computeFluidDriftVelocity(Vec3 vanillaFlow, boolean fallingWater, int depthStrider) {
+        if (vanillaFlow == null) vanillaFlow = Vec3.ZERO;
+        double dsScale = 1.0 - 0.18 * Math.min(3, Math.max(0, depthStrider));
+        double vx = vanillaFlow.x * BASE_WATER_FLOW_DRIFT_PER_TICK * dsScale;
+        double vz = vanillaFlow.z * BASE_WATER_FLOW_DRIFT_PER_TICK * dsScale;
+        double vy = (fallingWater ? -FALLING_WATER_SINK_PER_TICK : vanillaFlow.y * BASE_WATER_FLOW_DRIFT_PER_TICK) * dsScale;
+        return new Vec3(vx, vy, vz);
+    }
+
+    /** Zero-X-Ray fluid drift sampler for Pathfinder & MovementExecutor (only inspects known/open-sky water cells). */
+    public static Vec3 sampleObservedFluidDrift(
+        ServerLevel level, @Nullable SubjectiveWorldView wv, BlockPos pos, int depthStrider
+    ) {
+        if (level == null || pos == null) return Vec3.ZERO;
+        if (wv != null && !wv.isKnownOrOpenSky(level, pos.getX(), pos.getY(), pos.getZ())) {
+            return Vec3.ZERO;
+        }
+        FluidState fs = level.getFluidState(pos);
+        if (!fs.is(FluidTags.WATER)) return Vec3.ZERO;
+        Vec3 rawFlow = fs.getFlow(level, pos);
+        boolean falling = fs.hasProperty(FlowingFluid.FALLING) && fs.getValue(FlowingFluid.FALLING);
+        if (rawFlow.lengthSqr() < 1e-6 && !falling) return Vec3.ZERO;
+        return computeFluidDriftVelocity(rawFlow, falling, depthStrider);
+    }
+
+    /**
+     * Exact Zermelo river-crossing travel-time model (ticks to traverse {@code stepDelta} in flowing water):
+     * {@code v_eff(u) = v_swim * sqrt(1 - (||v_flow_perp|| / v_swim)^2) + (v_flow . u)}.
+     * Returns {@link Double#POSITIVE_INFINITY} when opposing/cross current stalls or reverses forward progress.
+     */
+    public static double computeFlowAwareSwimTicks(double baseSwimSpeed, Vec3 stepDelta, Vec3 flowDrift) {
+        if (stepDelta == null) return 1.0;
+        double dist = stepDelta.length();
+        if (dist < 1e-5) return 1.0;
+        double vSwim = Math.max(0.05, baseSwimSpeed);
+        if (flowDrift == null || flowDrift.lengthSqr() < 1e-8) {
+            return dist / vSwim;
+        }
+        Vec3 u = stepDelta.scale(1.0 / dist);
+        double vAlong = flowDrift.dot(u);
+        Vec3 vPerp = flowDrift.subtract(u.scale(vAlong));
+        double perpRatioSq = vPerp.lengthSqr() / (vSwim * vSwim);
+        if (perpRatioSq >= 1.0) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double vEff = vSwim * Math.sqrt(1.0 - perpRatioSq) + vAlong;
+        if (vEff <= MIN_UPSTREAM_GROUND_SPEED) {
+            return Double.POSITIVE_INFINITY;
+        }
+        return dist / vEff;
+    }
+
+    /**
+     * Zermelo Crab-Angle Feedforward Heading:
+     * Cancels perpendicular lateral current drift {@code v_flow_perp} while preserving >=0.626 forward alignment
+     * (so sprint-swim {@code forwardInput > 0.55} stays engaged and river-bank exits hit cleanly without overshooting).
+     */
+    public static Vec3 computeZermeloHeading(Vec3 worldDelta, Vec3 flowDrift, double swimSpeed) {
+        if (worldDelta == null) return Vec3.ZERO;
+        double hLen = Math.hypot(worldDelta.x, worldDelta.z);
+        if (hLen < 1e-4) return worldDelta;
+        double ux = worldDelta.x / hLen;
+        double uz = worldDelta.z / hLen;
+        if (flowDrift == null) {
+            return new Vec3(ux, 0.0, uz);
+        }
+        double fx = flowDrift.x;
+        double fz = flowDrift.z;
+        double along = fx * ux + fz * uz;
+        double px = fx - along * ux;
+        double pz = fz - along * uz;
+        double pLen = Math.hypot(px, pz);
+        if (pLen < 1e-4) {
+            return new Vec3(ux, 0.0, uz);
+        }
+        double vSwim = Math.max(0.08, swimSpeed);
+        double sinPhi = Math.min(0.78, pLen / vSwim);
+        double cosPhi = Math.sqrt(Math.max(0.0, 1.0 - sinPhi * sinPhi));
+        double cx = cosPhi * ux - sinPhi * (px / pLen);
+        double cz = cosPhi * uz - sinPhi * (pz / pLen);
+        return new Vec3(cx, 0.0, cz);
+    }
+
+    /**
+     * Shallow-Water Anti-Bounce Invariant:
+     * Never hold jump in shallow flowing streams (<0.55m deep, eye dry, flat floor, unobstructed) —
+     * leaving ground drops riverbed traction and causes the current to flush the bot backward!
+     */
+    public static boolean shouldKeepAfloatInSurfaceWater(
+        boolean eyeInWater, double fluidHeight, boolean horizontalCollision, boolean stepHigher
+    ) {
+        return eyeInWater || fluidHeight > 0.55 || horizontalCollision || stepHigher;
+    }
+
+    /**
+     * Physics-driven upstream sprint-swim engagement:
+     * Automatically activates sprint-swim (~2x thrust via vanilla 0.90 vs 0.80 water drag) whenever swimming
+     * against a measurable opposing current in swimmable water with sufficient hunger.
+     */
+    public static boolean shouldAutoSprintUpstream(
+        double fluidHeight, Vec3 stepDeltaHoriz, Vec3 flowDrift, int foodLevel
+    ) {
+        if (foodLevel <= 6 || fluidHeight < 0.35 || stepDeltaHoriz == null || flowDrift == null) return false;
+        double hLen = Math.hypot(stepDeltaHoriz.x, stepDeltaHoriz.z);
+        if (hLen < 1e-4) return false;
+        double opposing = -(flowDrift.x * (stepDeltaHoriz.x / hLen) + flowDrift.z * (stepDeltaHoriz.z / hLen));
+        return opposing >= 0.015;
     }
 
     private static int getEnchantmentLevel(ItemStack stack, String pathName) {

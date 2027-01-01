@@ -101,4 +101,8 @@ try {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
+// 5. Verify S1 <-> S2 fieldWorkstations snapshot integration exists in Brain prompt formatter
+const indexSrc = fs.readFileSync(new URL('./index.js', import.meta.url), 'utf8');
+assert.ok(indexSrc.includes('st.fieldWorkstations'), 'LuminaBrain state formatter must render S1 fieldWorkstations');
+
 console.log('ALL SMOKE TESTS PASSED');

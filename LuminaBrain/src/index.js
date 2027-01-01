@@ -223,6 +223,10 @@ function summarizeState(st) {
   const l3Str = Object.entries(l3Obj).map(([k, v]) => `${k}x${v}`).join(', ');
   const furnObj = st.believedHomeFurnace || {};
   const furnStr = Object.entries(furnObj).map(([k, v]) => `${k}x${v}`).join(', ');
+  const fieldWsStr = (st.fieldWorkstations || [])
+    .slice(0, 6)
+    .map(w => `${w.type}(${w.x},${w.y},${w.z},${w.dist}m${w.lit ? ',燃' : ''})`)
+    .join(', ');
   const insec = Number(st.siteInsecurity || 0);
   const insecStr = insec >= 0.25 ? ` | 基地不安全度=${insec.toFixed(2)}` : '';
   const sc = st.spatialContext;
@@ -232,7 +236,7 @@ function summarizeState(st) {
   const blockQueueStr = (st.activeBlockTask && st.activeBlockTask !== 'none')
     ? ` | 方块任务=${st.activeBlockTask}`
     : '';
-  const homeMeta = `\n基地&自治: ${st.homestead || '尚未建家'}${insecStr} | 当前自主项目=${st.activeProject || 'none'}${blockQueueStr}${l3Str ? ` | 记忆中基地多容器汇总=[${l3Str}]` : ''}${furnStr ? ` | 记忆中基地熔炉=[${furnStr}]` : ''}`;
+  const homeMeta = `\n基地&自治: ${st.homestead || '尚未建家'}${insecStr} | 当前自主项目=${st.activeProject || 'none'}${blockQueueStr}${l3Str ? ` | 记忆中基地多容器汇总=[${l3Str}]` : ''}${furnStr ? ` | 记忆中基地熔炉=[${furnStr}]` : ''}${fieldWsStr ? ` | 自放野外工作站=[${fieldWsStr}]` : ''}`;
   return `位置=${st.dimension}(${st.x},${st.y},${st.z}) HP=${st.hp}/${st.maxHp} 饱食=${st.food} 模式=${st.gameMode} 行为=${st.goal}${combatMeta} 主意图=${st.primaryIntent || 'WANDER_EXPLORE'}${st.riding ? ` 骑乘=${st.riding}` : ''}\n当前穿戴与手持=[${equipStr}]\n策略: follow=${st.followTarget || '无'} | hunt=${st.huntMode || 'RETALIATE_ONLY'} | 方块=${st.solidBlocks ?? 0} | 食物=${st.hasFood ? '有' : '无'}${spatialStr}${homeMeta}${goalsStr ? `\n活跃目标契约=[${goalsStr}]` : ''}\n全部背包与装备=[${invStr}]\n掉落物=[${droppedStr || '无'}]\n附近实体=[${nearbyStr || '无'}]${gridStr}`;
 }
 

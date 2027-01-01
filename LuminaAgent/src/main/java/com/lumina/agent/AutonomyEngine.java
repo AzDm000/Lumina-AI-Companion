@@ -1253,28 +1253,10 @@ public final class AutonomyEngine {
     private static BlockPos findAccessibleNearbyCraftingTable(
         ServerLevel level, AgentPlayer bot, HomesteadManager hm, int radius
     ) {
-        SubjectiveWorldView wv = bot.getController().getWorldView();
-        BlockPos origin = bot.blockPosition();
-        BlockPos best = null;
-        double bestDistSq = Double.POSITIVE_INFINITY;
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dy = -3; dy <= 3; dy++) {
-                for (int dz = -radius; dz <= radius; dz++) {
-                    int dSq = dx * dx + dy * dy + dz * dz;
-                    if (dSq >= bestDistSq) continue;
-                    BlockPos p = origin.offset(dx, dy, dz);
-                    if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())) continue;
-                    if (!(wv.getBelievedState(level, p).getBlock() instanceof CraftingTableBlock)) continue;
-                    if (!(level.getBlockState(p).getBlock() instanceof CraftingTableBlock)) continue;
-                    if (!CompatBridge.canInteractBlockInClaim(bot, p)) continue;
-                    // Reject sealed/unreachable external tables when close enough to audit standability
-                    if (dSq <= 100 && hm.findAccessibleStandPosFor(level, p, origin) == null) continue;
-                    bestDistSq = dSq;
-                    best = p.immutable();
-                }
-            }
-        }
-        return best;
+        // Unified Single Source of Truth: delegates to WorldBeliefStore's 3D dy=+-12 + episodic recall finder!
+        return hm.getBeliefStore().findUsableWorkstation(
+            level, bot, WorldBeliefStore.WorkstationKind.CRAFTING_TABLE, radius, null
+        );
     }
 
     @Nullable
@@ -1331,7 +1313,7 @@ public final class AutonomyEngine {
                 && (!level.hasChunkAt(owned) || level.getBlockState(owned).getBlock() instanceof AbstractFurnaceBlock)) {
                 fPos = owned;
             } else {
-                fPos = findEmptyOrOwnedNearbyFurnace(level, bot, 14);
+                fPos = findEmptyOrOwnedNearbyFurnace(level, bot, 20);
             }
         }
         if (fPos == null) {

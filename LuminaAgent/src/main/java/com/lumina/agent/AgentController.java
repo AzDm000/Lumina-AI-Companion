@@ -1296,16 +1296,21 @@ public final class AgentController {
         }
 
         // I. RAII Scoped Resource Destructor & Leave-No-Trace Ephemeral Block Cleanup
-        //    Released WORKSTATION scopes (field furnaces/tables) run at 0.45 utility so they drain & reclaim
-        //    immediately upon project exit before launching a new unrelated project; terrain pillars stay at 0.26~0.34.
+        //    Shares the exact same continuous risk-reachability gate as AUTONOMY (abolishes legacy bestCombatTarget==null
+        //    hard mutex!) and prices reclaim urgency continuously by retained asset value (field furnace > table > pillar).
         EphemeralBlockTracker.FootprintEntry cleanupEntry = null;
-        if (recentCombatTicks <= 40 && bestCombatTarget == null) {
+        boolean allowCleanupCompetition = !urgentFlee && !bot.isPassenger()
+            && (bestCombatTarget == null ? recentCombatTicks <= 40 : (uCombat < 0.65 && (recentCombatTicks <= 40 || bestTargetREff < 0.35)));
+        if (allowCleanupCompetition) {
             cleanupEntry = EphemeralBlockTracker.selectNextCleanupTarget(bot);
             if (cleanupEntry != null) {
-                double cleanDist = bot.position().distanceTo(Vec3.atCenterOf(cleanupEntry.pos()));
-                double rawClean = cleanupEntry.isWorkstation()
-                    ? 0.45
-                    : (0.26 + 0.08 * UtilityCurves.linear(10.0 - cleanDist, 0.0, 10.0));
+                BlockPos cleanPos = cleanupEntry.pos();
+                double cleanDist = bot.position().distanceTo(Vec3.atCenterOf(cleanPos));
+                boolean isFurnace = cleanupEntry.isFurnace();
+                boolean isLitFurnace = isFurnace && bot.serverLevel().hasChunkAt(cleanPos)
+                    && bot.serverLevel().getBlockState(cleanPos)
+                        .getOptionalValue(net.minecraft.world.level.block.AbstractFurnaceBlock.LIT).orElse(false);
+                double rawClean = computeCleanupUtility(cleanupEntry.isWorkstation(), isFurnace, isLitFurnace, cleanDist);
                 double uClean = applyBehaviorHysteresis(ActiveBehavior.CLEANUP_FOOTPRINT, rawClean);
                 if (uClean > bestUtility) {
                     bestUtility = uClean;
@@ -3014,9 +3019,9 @@ public final class AgentController {
 
     /**
      * Pure continuous Combat Utility U_combat in [0, 1]:
-     * Modulates threat urgency smoothly by Effective Threat Reachability R_eff(e) and bb.wCombat so
-     * trapped/unreachable ground NPCs fall naturally below fishing/autonomy without step rules,
-     * while Players (R_eff=1), rushing mobs, ranged mobs with LOS, and explicit orders dominate cleanly.
+     * Zero-floor Hill modulation W(r) = r^1.35 / (r^1.35 + 0.18*(1-r)) ensures unreachable water-pit NPCs
+     * drop smoothly below IDLE (0.08) instead of staring from cliffs or blocking workstation reclaim,
+     * while approaching/aiming/close threats and Players (R_eff=1) dominate cleanly.
      */
     static double computeCombatUtility(
         boolean isExplicit, boolean isThreat, double dist, double rEff, double survivalBarrier, double wCombat
@@ -3028,10 +3033,27 @@ public final class AgentController {
             raw = 0.84 + prox + survivalBarrier * 0.14;
         } else {
             double base = isThreat ? 0.74 : 0.58;
-            double threatWeight = 0.14 + 0.86 * r;
+            double rPow = Math.pow(r, 1.35);
+            double threatWeight = r <= 1e-6 ? 0.0 : (rPow / (rPow + 0.18 * (1.0 - r)));
             raw = (base + prox) * threatWeight + survivalBarrier * 0.18 * r;
         }
         return UtilityCurves.clamp01(raw * Math.min(1.2, Math.max(0.0, wCombat)));
+    }
+
+    /**
+     * Continuous Asset-Value RAII Cleanup Utility:
+     * Prioritizes draining & recovering self-placed field furnaces (potentially holding smelted iron)
+     * above launching unrelated exploration/escape projects, while keeping crafting tables and terrain pillars balanced.
+     */
+    static double computeCleanupUtility(boolean isWorkstation, boolean isFurnace, boolean isLitFurnace, double dist) {
+        if (isFurnace) {
+            double base = isLitFurnace ? 0.70 : 0.64;
+            return UtilityCurves.clamp01(base - 0.12 * UtilityCurves.linear(dist, 8.0, 48.0));
+        }
+        if (isWorkstation) {
+            return UtilityCurves.clamp01(0.48 + 0.06 * UtilityCurves.linear(14.0 - dist, 0.0, 14.0));
+        }
+        return UtilityCurves.clamp01(0.26 + 0.08 * UtilityCurves.linear(10.0 - dist, 0.0, 10.0));
     }
 
     static double applyHysteresisForTest(ActiveBehavior current, ActiveBehavior candidate, double rawUtility) {

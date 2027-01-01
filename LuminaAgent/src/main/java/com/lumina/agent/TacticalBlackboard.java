@@ -266,6 +266,7 @@ public final class TacticalBlackboard {
         public long lastActivityUpdateMs = 0L;
         public long lastTrueHurtMeMs = 0L;
         public boolean observedInWater = false;
+        public boolean observedInFlowingWater = false;
 
         public ThreatProfile profile = new ThreatProfile(2.5, false, 0.35, 0.4, 0.23, false, false);
         public final OpponentProfile habits = new OpponentProfile();
@@ -919,20 +920,27 @@ public final class TacticalBlackboard {
                     perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_ENTER_LOS, b.uuid, observedPos, frontal, faintParticleOnly ? 0.5f : 1.0f, now);
                     b.habits.lastEnterLosMs = now;
                 }
-                boolean aimingRanged = !faintParticleOnly && isAimingRanged(le);
+                Vec3 toBotDir = bot.position().subtract(observedPos);
+                double curDist3d = toBotDir.length();
+                Vec3 toBotUnit = curDist3d > 0.2 ? toBotDir.scale(1.0 / curDist3d) : Vec3.ZERO;
+                boolean facingMe = curDist3d <= 5.0 || isPlayer
+                    || (curDist3d > 0.2 && le.getLookAngle().dot(toBotUnit) > 0.55);
+                boolean aimingRanged = !faintParticleOnly && isAimingRanged(le) && facingMe
+                    && (isPlayer || curDist3d <= 18.0);
                 b.observedInWater = le.isInWater();
+                b.observedInFlowingWater = b.observedInWater
+                    && level.getFluidState(le.blockPosition()).getFlow(level, le.blockPosition()).lengthSqr() > 0.04;
                 // Continuous empirical engagement activity update (zero step timers!):
-                // Charges rapidly on true damage exchange, ranged aim, or real 3D closing speed; decays smoothly when stuck.
-                double curDist3d = bot.position().distanceTo(observedPos);
+                // Charges rapidly on true damage exchange, ranged aim toward bot, or sustained 3D closing speed;
+                // filters out 1-tick flowing-water bobbing jitter by relying on EMA laggedVel when submerged.
                 double dtActSec = b.lastActivityUpdateMs > 0L
                     ? Math.max(0.05, Math.min(1.5, (now - b.lastActivityUpdateMs) / 1000.0))
                     : 0.05;
                 double deltaCloseRate = Double.isNaN(b.lastActivityDist) ? 0.0 : (b.lastActivityDist - curDist3d) / dtActSec;
-                Vec3 toBotDir = bot.position().subtract(observedPos);
-                double velCloseRate = toBotDir.lengthSqr() > 0.04
-                    ? observedVel.dot(toBotDir.normalize()) * 20.0
-                    : 0.0;
-                double netCloseSpeed = Math.max(deltaCloseRate, velCloseRate);
+                double laggedVelCloseRate = curDist3d > 0.2 ? b.laggedVel.dot(toBotUnit) * 20.0 : 0.0;
+                double netCloseSpeed = b.observedInWater
+                    ? Math.min(laggedVelCloseRate, Math.max(laggedVelCloseRate * 0.7, deltaCloseRate))
+                    : Math.max(deltaCloseRate, laggedVelCloseRate);
                 boolean recentExchange = (now - b.lastTrueHurtMeMs) <= 3_500L || (now - b.lastSelfDamageAtMs) <= 3_500L;
                 b.engagementActivity = updateEngagementActivity(b.engagementActivity, netCloseSpeed, aimingRanged, recentExchange, dtActSec);
                 b.lastActivityDist = curDist3d;
@@ -1226,24 +1234,46 @@ public final class TacticalBlackboard {
     }
 
     /**
-     * Pure continuous exponential relaxation for empirical engagement activity a_interact in [0.15, 1.0]:
-     * Fast charge (tau=0.5s) on real closing, ranged aim, or damage exchange; smooth decay (tau=5.5s) when stalled.
+     * Pure continuous exponential relaxation for empirical engagement activity a_interact in [0.02, 1.0]:
+     * Fast charge (tau=0.5s) on real closing, ranged aim toward bot, or damage exchange; smooth decay (tau=5.5s)
+     * down to 0.02 when trapped/swept away by water without closing or hitting.
      */
     public static double updateEngagementActivity(
         double prevActivity, double netCloseSpeedBlocksPerSec, boolean aimingRanged, boolean recentExchange, double dtSec
     ) {
         double dt = Math.max(0.01, Math.min(2.0, dtSec));
         boolean activePress = recentExchange || aimingRanged || netCloseSpeedBlocksPerSec >= 0.45;
-        double target = activePress ? 1.0 : 0.15;
+        double target = activePress ? 1.0 : 0.02;
         double tau = activePress ? 0.50 : 5.50;
         double next = target + (prevActivity - target) * Math.exp(-dt / tau);
-        return Math.max(0.15, UtilityCurves.clamp01(next));
+        return Math.max(0.02, UtilityCurves.clamp01(next));
+    }
+
+    /** Backward-compatible 10-arg overload (still-water default). */
+    public static double computeEffectiveThreatReachability(
+        double dist3d,
+        double botY,
+        double targetY,
+        boolean botInWater,
+        boolean targetInWater,
+        boolean hasPhysicalAttackLine,
+        boolean imminentExplosive,
+        double enemyReach,
+        double capabilityManifold,
+        double engagementActivity
+    ) {
+        return computeEffectiveThreatReachability(
+            dist3d, botY, targetY, botInWater, targetInWater, false, 0.0,
+            hasPhysicalAttackLine, imminentExplosive, enemyReach, capabilityManifold, engagementActivity
+        );
     }
 
     /**
      * Unified Continuous Effective Threat Reachability R_eff(e) in [0, 1]:
      * - Inside-envelope immediate threat I_in: never discounted by v_close or water (protects point-blank attackers & swelling Creepers!).
-     * - Capability manifold kappa_cap: Players (1.0) bypass terrain barriers; ground NPCs (0.0) scale by terrain * engagementActivity.
+     * - Melee terrain projection: vertical climb damping * water/flowing-current drag.
+     * - Ranged ballistic projection: steep uphill angle sin(theta_up), long-range dispersion, and flowing-water instability.
+     * - Orthogonal multiplication by empirical engagementActivity (Players cap>=0.99 remain full 1.0).
      */
     public static double computeEffectiveThreatReachability(
         double dist3d,
@@ -1251,6 +1281,8 @@ public final class TacticalBlackboard {
         double targetY,
         boolean botInWater,
         boolean targetInWater,
+        boolean targetInFlowingWater,
+        double radialClosingSpeed,
         boolean hasPhysicalAttackLine,
         boolean imminentExplosive,
         double enemyReach,
@@ -1266,16 +1298,28 @@ public final class TacticalBlackboard {
 
         double climbGap = Math.max(0.0, botY - targetY);
         double verticalFactor = Math.exp(-0.55 * Math.max(0.0, climbGap - 1.0));
-        double waterBarrier = (targetInWater && !botInWater) ? 0.45 : 1.0;
+        double waterBarrier;
+        if (targetInWater && !botInWater) {
+            // Flowing current sweeping a mob away or stalling it at cavern bottom damps melee threat further
+            waterBarrier = (targetInFlowingWater && radialClosingSpeed <= 0.05) ? 0.18 : 0.35;
+        } else {
+            waterBarrier = 1.0;
+        }
         double rTerrain = UtilityCurves.clamp01(verticalFactor * waterBarrier);
 
         double cap = UtilityCurves.clamp01(capabilityManifold);
-        double act = Math.max(0.15, UtilityCurves.clamp01(engagementActivity));
-        // Orthogonal separation of Terrain Penetration vs Empirical Engagement:
-        // - Players (cap >= 0.99) can snap-aim, pearl, or bridge instantaneously -> full external reach (1.0).
-        // - Ranged/Flying NPCs bypass water/elevation barriers via cap, yet STILL scale by empirical engagement
-        //   activity so a distant idle Trident Drowned / Skeleton that isn't aiming or approaching won't stall fishing!
-        double rEffTerrain = cap + (1.0 - cap) * rTerrain;
+        double effectiveCap = cap;
+        if (cap > 0.0 && cap < 0.89) {
+            // Ranged NPC (e.g. Skeleton/Drowned): steep uphill cavern shots + long-range dispersion + flowing-water drift
+            double sinUp = climbGap / Math.max(1.0, dist3d);
+            double uphillFactor = Math.exp(-1.10 * Math.max(0.0, sinUp - 0.35));
+            double rangeFactor = Math.exp(-0.045 * Math.max(0.0, dist3d - 14.0));
+            double flowFactor = (targetInFlowingWater && !botInWater) ? 0.55 : 1.0;
+            effectiveCap = UtilityCurves.clamp01(cap * uphillFactor * rangeFactor * flowFactor);
+        }
+
+        double act = Math.max(0.02, UtilityCurves.clamp01(engagementActivity));
+        double rEffTerrain = effectiveCap + (1.0 - effectiveCap) * rTerrain;
         double externalReach = (cap >= 0.99) ? 1.0 : (rEffTerrain * act);
 
         return UtilityCurves.clamp01(Math.max(insideEnvelope, externalReach));
@@ -1292,10 +1336,23 @@ public final class TacticalBlackboard {
         double cap = prof.capabilityManifold(hasRangedLos);
         boolean boom = prof.isImminentExplosion(target);
         double act = belief != null ? belief.engagementActivity : 1.0;
-        return computeEffectiveThreatReachability(
-            dist3d, bot.getY(), target.getY(), bot.isInWater(), target.isInWater(),
+        boolean inFlow = belief != null
+            ? belief.observedInFlowingWater
+            : (target.isInWater() && bot.serverLevel().getFluidState(target.blockPosition())
+                .getFlow(bot.serverLevel(), target.blockPosition()).lengthSqr() > 0.04);
+        Vec3 toBot = bot.position().subtract(target.position());
+        double radialClose = (belief != null && toBot.lengthSqr() > 0.04)
+            ? belief.laggedVel.dot(toBot.normalize()) * 20.0
+            : 0.0;
+        double rEff = computeEffectiveThreatReachability(
+            dist3d, bot.getY(), target.getY(), bot.isInWater(), target.isInWater(), inFlow, radialClose,
             hasPhysicalAttackLine, boom, prof.effectiveReach(), cap, act
         );
+        // Real damage safety floor: if this attacker genuinely hit us within 4s (e.g. lucky uphill arrow), never discount it!
+        if (belief != null && (System.currentTimeMillis() - belief.lastTrueHurtMeMs) <= 4_000L) {
+            rEff = Math.max(rEff, 0.85);
+        }
+        return rEff;
     }
 
     /** Convenience overload computing R_eff(e) directly from an EntityBelief (used by Danger Ring). */
@@ -1306,10 +1363,16 @@ public final class TacticalBlackboard {
         Vec3 pos = b.predictedPos(nowMs);
         double dist3d = bot.position().distanceTo(pos);
         double cap = b.profile.capabilityManifold(b.visibleNow);
-        return computeEffectiveThreatReachability(
-            dist3d, bot.getY(), pos.y, bot.isInWater(), b.observedInWater,
+        Vec3 toBot = bot.position().subtract(pos);
+        double radialClose = toBot.lengthSqr() > 0.04 ? b.laggedVel.dot(toBot.normalize()) * 20.0 : 0.0;
+        double rEff = computeEffectiveThreatReachability(
+            dist3d, bot.getY(), pos.y, bot.isInWater(), b.observedInWater, b.observedInFlowingWater, radialClose,
             b.visibleNow, false, b.profile.effectiveReach(), cap, b.engagementActivity
         );
+        if ((nowMs - b.lastTrueHurtMeMs) <= 4_000L) {
+            rEff = Math.max(rEff, 0.85);
+        }
+        return rEff;
     }
 
     /**

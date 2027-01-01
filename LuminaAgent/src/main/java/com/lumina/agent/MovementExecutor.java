@@ -1119,51 +1119,86 @@ public final class MovementExecutor {
         );
     }
 
+    /** Samples local vanilla water drift velocity at the bot's feet/submerged column (zero X-Ray). */
+    private static Vec3 sampleBotFluidDrift(ServerLevel level, AgentPlayer bot) {
+        int ds = AquaticPhysics.AquaticProfile.fromBot(bot).depthStrider();
+        BlockPos bp = bot.blockPosition();
+        Vec3 drift = AquaticPhysics.sampleObservedFluidDrift(level, null, bp, ds);
+        if (drift.lengthSqr() < 1e-8) {
+            drift = AquaticPhysics.sampleObservedFluidDrift(level, null, bp.below(), ds);
+        }
+        return drift;
+    }
+
     /**
-     * Conflict-free surface swimming: fuses forward swim propulsion and surface buoyancy maintenance
-     * into ONE MOVE(60) + LOOK(>=58) intent so nav_move never fights swim_float or passive gaze!
+     * Conflict-free surface swimming with Zermelo crab-angle flow compensation, upstream sprint-swim
+     * auto-engagement, and shallow-stream anti-bounce grounding.
      */
     private void tickSwimSurfaceStep(
         AgentPlayer bot, GazeController gaze, Pathfinder.PathStep step,
         Vec3 targetCenter, boolean sprint, ChannelArbiter arbiter
     ) {
-        Vec3 lookPoint = new Vec3(targetCenter.x, step.surfaceY() + 0.70, targetCenter.z);
-        int lookPrio = sprint ? 68 : 58;
+        ServerLevel level = bot.serverLevel();
+        Vec3 delta = targetCenter.subtract(bot.position());
+        Vec3 drift = sampleBotFluidDrift(level, bot);
+        double waterHeight = bot.getFluidHeight(FluidTags.WATER);
+        boolean autoUpstreamSprint = AquaticPhysics.shouldAutoSprintUpstream(
+            waterHeight, delta, drift, bot.getFoodData().getFoodLevel()
+        );
+        boolean effectiveSprint = sprint || autoUpstreamSprint;
+        double swimSpeed = AquaticPhysics.AquaticProfile.fromBot(bot).horizontalSwimBlocksPerTick(effectiveSprint);
+        Vec3 crabDir = AquaticPhysics.computeZermeloHeading(delta, drift, swimSpeed);
+
+        Vec3 lookPoint = drift.lengthSqr() > 1e-6 && crabDir.horizontalDistanceSqr() > 0.01
+            ? new Vec3(bot.getX() + crabDir.x * 2.5, step.surfaceY() + 0.70, bot.getZ() + crabDir.z * 2.5)
+            : new Vec3(targetCenter.x, step.surfaceY() + 0.70, targetCenter.z);
+        int lookPrio = effectiveSprint ? 68 : 58;
         dispatch(arbiter, ChannelArbiter.Channel.LOOK, lookPrio, 0, "swim_surface",
             () -> gaze.trackPoint(bot, lookPoint, 0.95f, false));
         dispatch(arbiter, ChannelArbiter.Channel.MOVE, 60, 0, "swim_surface", () -> {
-            projectWorldMoveToInputs(bot, targetCenter.subtract(bot.position()), sprint, false);
-            boolean keepAfloat = bot.isEyeInFluid(FluidTags.WATER)
-                || bot.getY() < step.surfaceY() + 0.08
-                || bot.horizontalCollision;
+            projectWorldMoveToInputs(bot, crabDir, effectiveSprint, false);
+            boolean stepHigher = step.surfaceY() > bot.getY() + 0.25;
+            boolean keepAfloat = AquaticPhysics.shouldKeepAfloatInSurfaceWater(
+                bot.isEyeInFluid(FluidTags.WATER), waterHeight, bot.horizontalCollision, stepHigher
+            );
             bot.setJumping(keepAfloat);
         });
     }
 
     /**
-     * True 3D volumetric underwater locomotion (SWIM_3D):
+     * True 3D volumetric underwater locomotion (SWIM_3D) with Zermelo horizontal flow compensation:
      * - Ascend: jump key + slight upward pitch
      * - Descend: release jump + pitch-guided sprint-swim (Pose.SWIMMING) + shift sink when steep
-     * - Cruise: gentle velocity-damped buoyancy hold
+     * - Cruise: gentle velocity-damped buoyancy hold + automatic upstream sprint against currents
      */
     private void tickSwim3DStep(
         AgentPlayer bot, GazeController gaze, Pathfinder.PathStep step,
         Vec3 targetCenter, boolean sprint, ChannelArbiter arbiter
     ) {
-        double dy = targetCenter.y - bot.getY();
-        double hDistSq = sq(targetCenter.x - bot.getX()) + sq(targetCenter.z - bot.getZ());
+        ServerLevel level = bot.serverLevel();
+        Vec3 delta = targetCenter.subtract(bot.position());
+        double dy = delta.y;
+        double hDistSq = sq(delta.x) + sq(delta.z);
+        Vec3 drift = sampleBotFluidDrift(level, bot);
+        boolean wantDive = dy < -0.18;
+        boolean wantAscend = dy > 0.18;
+        boolean steepDive = wantDive && hDistSq < 0.9;
+        boolean autoUpstreamSprint = !steepDive && AquaticPhysics.shouldAutoSprintUpstream(
+            bot.getFluidHeight(FluidTags.WATER), delta, drift, bot.getFoodData().getFoodLevel()
+        );
+        boolean allowSprintSwim = !steepDive && hDistSq > 0.25 && (sprint || wantDive || autoUpstreamSprint);
+        double swimSpeed = AquaticPhysics.AquaticProfile.fromBot(bot).horizontalSwimBlocksPerTick(allowSprintSwim);
+        Vec3 crabDir = hDistSq > 0.04 ? AquaticPhysics.computeZermeloHeading(delta, drift, swimSpeed) : delta;
+
         double lookYOffset = dy < -0.25 ? 0.15 : (dy > 0.25 ? 0.85 : 0.55);
-        Vec3 lookPoint = new Vec3(targetCenter.x, targetCenter.y + lookYOffset, targetCenter.z);
+        Vec3 lookPoint = drift.lengthSqr() > 1e-6 && crabDir.horizontalDistanceSqr() > 0.01
+            ? new Vec3(bot.getX() + crabDir.x * 2.5, targetCenter.y + lookYOffset, bot.getZ() + crabDir.z * 2.5)
+            : new Vec3(targetCenter.x, targetCenter.y + lookYOffset, targetCenter.z);
 
         dispatch(arbiter, ChannelArbiter.Channel.LOOK, 64, 0, "swim_3d",
             () -> gaze.trackPoint(bot, lookPoint, 1.05f, false));
         dispatch(arbiter, ChannelArbiter.Channel.MOVE, 62, 0, "swim_3d", () -> {
-            boolean wantDive = dy < -0.18;
-            boolean wantAscend = dy > 0.18;
-            boolean steepDive = wantDive && hDistSq < 0.9;
-            // Allow native Pose.SWIMMING pitch-guided diving on angled underwater moves even if caller passed sprint=false
-            boolean allowSprintSwim = !steepDive && hDistSq > 0.25 && (sprint || wantDive);
-            projectWorldMoveToInputs(bot, targetCenter.subtract(bot.position()), allowSprintSwim, steepDive);
+            projectWorldMoveToInputs(bot, crabDir, allowSprintSwim, steepDive);
             if (wantAscend) {
                 bot.setShiftKeyDown(false);
                 bot.setJumping(true);
@@ -1292,20 +1327,37 @@ public final class MovementExecutor {
     }
 
     /**
-     * Explicit water-to-dry-bank exit: drives steadily into the shore block while holding jump
-     * so the 0.9m hitbox hops cleanly out of water without snagging on shoreline edges.
+     * Explicit water-to-dry-bank exit with Zermelo flow compensation and bank-edge jump gating:
+     * drives smoothly into the shore tile (sprinting upstream if fighting flow), holding jump ONLY once
+     * near the bank edge / submerged so she doesn't prematurely hop mid-stream and get flushed backward.
      */
     private void tickSwimExitStep(
         AgentPlayer bot, GazeController gaze, Pathfinder.PathStep step,
         Vec3 targetCenter, ChannelArbiter arbiter
     ) {
-        Vec3 lookPoint = new Vec3(targetCenter.x, targetCenter.y + 0.75, targetCenter.z);
+        ServerLevel level = bot.serverLevel();
+        Vec3 delta = targetCenter.subtract(bot.position());
+        double hDistSq = sq(delta.x) + sq(delta.z);
+        Vec3 drift = sampleBotFluidDrift(level, bot);
+        double waterHeight = bot.getFluidHeight(FluidTags.WATER);
+        boolean upstreamSprint = hDistSq > 0.49 && !bot.horizontalCollision
+            && AquaticPhysics.shouldAutoSprintUpstream(waterHeight, delta, drift, bot.getFoodData().getFoodLevel());
+        double swimSpeed = AquaticPhysics.AquaticProfile.fromBot(bot).horizontalSwimBlocksPerTick(upstreamSprint);
+        Vec3 crabDir = AquaticPhysics.computeZermeloHeading(delta, drift, swimSpeed);
+
+        Vec3 lookPoint = drift.lengthSqr() > 1e-6 && crabDir.horizontalDistanceSqr() > 0.01
+            ? new Vec3(bot.getX() + crabDir.x * 2.5, targetCenter.y + 0.75, bot.getZ() + crabDir.z * 2.5)
+            : new Vec3(targetCenter.x, targetCenter.y + 0.75, targetCenter.z);
         dispatch(arbiter, ChannelArbiter.Channel.LOOK, 66, 1, "swim_exit",
             () -> gaze.trackPoint(bot, lookPoint, 1.05f, false));
         dispatch(arbiter, ChannelArbiter.Channel.MOVE, 66, 1, "swim_exit", () -> {
-            projectWorldMoveToInputs(bot, targetCenter.subtract(bot.position()), false, false);
+            projectWorldMoveToInputs(bot, crabDir, upstreamSprint, false);
             bot.setShiftKeyDown(false);
-            bot.setJumping(bot.isInWater() || targetCenter.y > bot.getY() + 0.15);
+            boolean nearBankEdge = hDistSq <= 1.25 || bot.horizontalCollision;
+            boolean needsHop = (nearBankEdge && (bot.isInWater() || targetCenter.y > bot.getY() + 0.15))
+                || bot.isEyeInFluid(FluidTags.WATER)
+                || waterHeight > 0.55;
+            bot.setJumping(needsHop);
         });
     }
 

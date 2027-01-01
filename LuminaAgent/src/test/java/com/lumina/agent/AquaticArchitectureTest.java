@@ -213,4 +213,72 @@ class AquaticArchitectureTest {
         assertTrue(brightEscapeScore > darkEscapeScore + 5.0,
             "Upward escape should strongly prefer brighter skyLight exit direction");
     }
+
+    @Test
+    void testZermeloFlowingWaterKinematicsAndAntiBounce() {
+        net.minecraft.world.phys.Vec3 eastStep = new net.minecraft.world.phys.Vec3(1.0, 0.0, 0.0);
+        net.minecraft.world.phys.Vec3 upStep = new net.minecraft.world.phys.Vec3(0.0, 1.0, 0.0);
+        net.minecraft.world.phys.Vec3 flowEast = AquaticPhysics.computeFluidDriftVelocity(
+            new net.minecraft.world.phys.Vec3(1.0, 0.0, 0.0), false, 0
+        );
+        net.minecraft.world.phys.Vec3 flowWest = AquaticPhysics.computeFluidDriftVelocity(
+            new net.minecraft.world.phys.Vec3(-1.0, 0.0, 0.0), false, 0
+        );
+        net.minecraft.world.phys.Vec3 flowNorth = AquaticPhysics.computeFluidDriftVelocity(
+            new net.minecraft.world.phys.Vec3(0.0, 0.0, -1.0), false, 0
+        );
+        net.minecraft.world.phys.Vec3 waterfallDrift = AquaticPhysics.computeFluidDriftVelocity(
+            new net.minecraft.world.phys.Vec3(0.0, -1.0, 0.0), true, 0
+        );
+
+        double vSprint = AquaticPhysics.AquaticProfile.UNENCHANTED_FULL_AIR.horizontalSwimBlocksPerTick(true);
+        double tStill = AquaticPhysics.computeFlowAwareSwimTicks(vSprint, eastStep, net.minecraft.world.phys.Vec3.ZERO);
+        double tDown = AquaticPhysics.computeFlowAwareSwimTicks(vSprint, eastStep, flowEast);
+        double tCross = AquaticPhysics.computeFlowAwareSwimTicks(vSprint, eastStep, flowNorth);
+        double tUp = AquaticPhysics.computeFlowAwareSwimTicks(vSprint, eastStep, flowWest);
+
+        assertTrue(tDown < tStill && tStill < tCross && tCross < tUp,
+            String.format("Expected tDown(%.2f) < tStill(%.2f) < tCross(%.2f) < tUp(%.2f)", tDown, tStill, tCross, tUp));
+
+        // Slow non-sprint wading against strong current stalls (INF), while Depth Strider III unlocks upstream travel
+        double tWadeUpstream = AquaticPhysics.computeFlowAwareSwimTicks(0.085, eastStep, flowWest);
+        assertFalse(Double.isFinite(tWadeUpstream), "Slow wading against strong opposing flow must be marked stalled/INF");
+        net.minecraft.world.phys.Vec3 flowWestDs3 = AquaticPhysics.computeFluidDriftVelocity(
+            new net.minecraft.world.phys.Vec3(-1.0, 0.0, 0.0), false, 3
+        );
+        double vDs3 = new AquaticPhysics.AquaticProfile(3, 0, false, 0, false, false, 300, 300).horizontalSwimBlocksPerTick(true);
+        double tDs3Up = AquaticPhysics.computeFlowAwareSwimTicks(vDs3, eastStep, flowWestDs3);
+        assertTrue(Double.isFinite(tDs3Up) && tDs3Up < tUp,
+            "Depth Strider III must smoothly reduce upstream cost (" + tDs3Up + " < " + tUp + ")");
+
+        // Falling waterfall penalizes vertical upward swim heavily compared to still upward swim
+        double tUpStill = AquaticPhysics.computeFlowAwareSwimTicks(1.0 / 7.5, upStep, net.minecraft.world.phys.Vec3.ZERO);
+        double tUpWaterfall = AquaticPhysics.computeFlowAwareSwimTicks(1.0 / 7.5, upStep, waterfallDrift);
+        assertTrue(tUpWaterfall > tUpStill * 1.5,
+            "Swimming vertically up a falling waterfall must cost far more than still ascent");
+
+        // Zermelo crab-angle feedforward cancels perpendicular lateral drift while preserving >0.55 forward alignment
+        net.minecraft.world.phys.Vec3 crab = AquaticPhysics.computeZermeloHeading(eastStep, flowNorth, vSprint);
+        assertTrue(crab.x >= 0.62, "Crab heading must preserve >=0.62 forward alignment for sprint-swim (got " + crab.x + ")");
+        assertEquals(0.0, vSprint * crab.z + flowNorth.z, 1e-6,
+            "Crab heading must exactly cancel perpendicular cross-current drift");
+        // Pure head-on flow introduces zero spurious sideways drift
+        net.minecraft.world.phys.Vec3 headOn = AquaticPhysics.computeZermeloHeading(eastStep, flowWest, vSprint);
+        assertEquals(1.0, headOn.x, 1e-6);
+        assertEquals(0.0, headOn.z, 1e-6);
+
+        // Shallow-water anti-bounce: stay grounded in 0.35m shallow flow, float in >0.55m deep water or at wall/step
+        assertFalse(AquaticPhysics.shouldKeepAfloatInSurfaceWater(false, 0.35, false, false),
+            "Must NOT hop in 0.35m shallow flowing stream on flat floor");
+        assertTrue(AquaticPhysics.shouldKeepAfloatInSurfaceWater(false, 0.65, false, false),
+            "Must float in >0.55m deep water");
+        assertTrue(AquaticPhysics.shouldKeepAfloatInSurfaceWater(false, 0.35, true, false),
+            "Must jump when colliding horizontally against a bank edge");
+
+        // Auto-sprint upstream triggers against opposing flow in swimmable water with sufficient hunger
+        assertTrue(AquaticPhysics.shouldAutoSprintUpstream(0.50, eastStep, flowWest, 18));
+        assertFalse(AquaticPhysics.shouldAutoSprintUpstream(0.50, eastStep, flowEast, 18), "Downstream does not need upstream sprint");
+        assertFalse(AquaticPhysics.shouldAutoSprintUpstream(0.50, eastStep, flowWest, 6), "Starving bot cannot sprint");
+        assertFalse(AquaticPhysics.shouldAutoSprintUpstream(0.20, eastStep, flowWest, 18), "Ankle-deep water should wade grounded");
+    }
 }

@@ -615,7 +615,7 @@ class RefactorConvergenceInvariantsTest {
         for (int i = 0; i < 15; i++) {
             act = TacticalBlackboard.updateEngagementActivity(act, 0.0, false, false, 1.0);
         }
-        assertTrue(act < 0.22 && act >= 0.15, "Stalled target activity must smoothly relax toward 0.15 (got " + act + ")");
+        assertTrue(act < 0.12 && act >= 0.02, "Stalled target activity must smoothly relax toward 0.02 (got " + act + ")");
         double recharged = TacticalBlackboard.updateEngagementActivity(act, 2.0, false, false, 1.0);
         assertTrue(recharged > 0.85, "Real closing speed must rapidly recharge engagement activity (got " + recharged + ")");
 
@@ -1170,5 +1170,56 @@ class RefactorConvergenceInvariantsTest {
             "Progress on a different block must not mask stall on current target");
         assertTrue(AgentController.isExplicitBreakActivelyProgressing(true, false),
             "Active container draining before break must keep explicit task alive");
+    }
+
+    @Test
+    void cavernHighVantageThreatWorkstationRecallAndCleanupInvariants() {
+        // 1. Water-swept melee mob 12m below cavern ledge must yield near-zero R_eff and uCombat << IDLE(0.08)
+        double rPitZombie = TacticalBlackboard.computeEffectiveThreatReachability(
+            15.0, -3.0, -15.0, false, true, true, -0.5, true, false, 2.5, 0.0, 0.04
+        );
+        double uPitZombie = AgentController.computeCombatUtility(false, true, 15.0, rPitZombie, 0.0, 1.0);
+        assertTrue(rPitZombie < 0.005, "Water-swept pit zombie R_eff must approach 0 (got " + rPitZombie + ")");
+        assertTrue(uPitZombie < 0.02, "Water-swept pit zombie uCombat must drop far below IDLE 0.08 (got " + uPitZombie + ")");
+
+        // 2. Steep uphill cavern skeleton swept in flowing water must NOT lock out AUTONOMY (uCombat < 0.65)
+        double rPitSkeletonAiming = TacticalBlackboard.computeEffectiveThreatReachability(
+            15.0, -3.0, -15.0, false, true, true, -0.3, true, false, 2.5, 0.85, 1.0
+        );
+        double rPitSkeletonSweptIdle = TacticalBlackboard.computeEffectiveThreatReachability(
+            15.0, -3.0, -15.0, false, true, true, -0.6, true, false, 2.5, 0.85, 0.04
+        );
+        double uPitSkelAim = AgentController.computeCombatUtility(false, true, 15.0, rPitSkeletonAiming, 0.0, 1.0);
+        double uPitSkelIdle = AgentController.computeCombatUtility(false, true, 15.0, rPitSkeletonSweptIdle, 0.0, 1.0);
+        assertTrue(rPitSkeletonAiming < 0.35 && uPitSkelAim < 0.58,
+            "Steep uphill flowing-water skeleton must be attenuated below AUTONOMY lockout (r=" + rPitSkeletonAiming + ", u=" + uPitSkelAim + ")");
+        assertTrue(uPitSkelIdle < 0.04,
+            "Swept idle pit skeleton must drop below IDLE 0.08 (got " + uPitSkelIdle + ")");
+
+        // 3. Elevated Vantage Hold invariant: never freeze MOVE when melee-out-of-range on a cavern cliff!
+        assertTrue(CombatBehavior.shouldHoldElevatedVantage(true, 3.0, false),
+            "Active pillar melee within strike reach (3.0m) should hold elevated perch");
+        assertTrue(CombatBehavior.shouldHoldElevatedVantage(true, 12.0, true),
+            "High-ground ranged mode should hold elevated perch");
+        assertFalse(CombatBehavior.shouldHoldElevatedVantage(true, 12.0, false),
+            "Melee-only bot on cliff 12m above mob MUST NOT hold frozen perch staring down");
+
+        // 4. 3D Workstation Commute-vs-Rebuild cost prevents duplicate tables/furnaces across cavern ledges
+        double table6UpCost = WorldBeliefStore.computeWorkstation3DCost(4.0, 6.0, 0.0, true, false, false);
+        double table6DownCost = WorldBeliefStore.computeWorkstation3DCost(4.0, 0.0, 6.0, true, false, false);
+        double litFurnace10UpCost = WorldBeliefStore.computeWorkstation3DCost(6.0, 10.0, 0.0, true, true, false);
+        assertTrue(table6UpCost > table6DownCost, "Climbing up 6m must cost strictly more than descending 6m");
+        assertTrue(table6UpCost <= 24.0, "Self-placed table 6m up ledge must be reused instead of crafting duplicates (cost=" + table6UpCost + ")");
+        assertTrue(litFurnace10UpCost <= 5.0, "Self-placed lit field furnace 10m up must dominate rebuilding (cost=" + litFurnace10UpCost + ")");
+
+        // 5. Asset-value RAII cleanup hierarchy: lit furnace > unlit furnace > crafting table > terrain pillar
+        double uLitFurn = AgentController.computeCleanupUtility(true, true, true, 10.0);
+        double uFurn = AgentController.computeCleanupUtility(true, true, false, 10.0);
+        double uTable = AgentController.computeCleanupUtility(true, false, false, 10.0);
+        double uPillar = AgentController.computeCleanupUtility(false, false, false, 10.0);
+        assertTrue(uLitFurn > uFurn && uFurn > uTable && uTable > uPillar,
+            String.format("Cleanup utility must follow asset value: lit=%.2f > furn=%.2f > table=%.2f > pillar=%.2f",
+                uLitFurn, uFurn, uTable, uPillar));
+        assertTrue(uFurn >= 0.60, "Field furnace reclaim must outbid launching new low-urgency expeditions");
     }
 }

@@ -73,6 +73,10 @@ public final class EphemeralBlockTracker {
         public boolean isWorkstation() {
             return ReclaimClass.WORKSTATION.name().equals(reclaimClass);
         }
+
+        public boolean isFurnace() {
+            return "furnace".equals(blockId) || "blast_furnace".equals(blockId) || "smoker".equals(blockId);
+        }
     }
 
     private static final List<FootprintEntry> ENTRIES = new CopyOnWriteArrayList<>();
@@ -342,12 +346,36 @@ public final class EphemeralBlockTracker {
         }
         if (candidates.isEmpty()) return null;
 
-        // Reclaim released WORKSTATION resources first (drain & recover field furnaces/tables),
-        // then Top-Down (highest Y first) LIFO for terrain pillars/bridges!
-        candidates.sort(Comparator.<FootprintEntry, Boolean>comparing(FootprintEntry::isWorkstation).reversed()
+        // Reclaim released WORKSTATION resources first (field furnaces before crafting tables so smelted iron
+        // is drained & recovered immediately!), then Top-Down (highest Y first) LIFO for terrain pillars/bridges!
+        candidates.sort(Comparator.<FootprintEntry, Boolean>comparing(FootprintEntry::isFurnace).reversed()
+            .thenComparing(Comparator.<FootprintEntry, Boolean>comparing(FootprintEntry::isWorkstation).reversed())
             .thenComparing(Comparator.<FootprintEntry>comparingInt(a -> a.y).reversed())
             .thenComparing(Comparator.comparingLong((FootprintEntry a) -> a.placedAtMs).reversed()));
         return candidates.get(0);
+    }
+
+    /**
+     * Episodic Recall of self-placed field workstations (furnaces, crafting tables) still physically present
+     * in loaded chunks within {@code maxDist} of {@code origin}. Zero X-Ray: only returns blocks the bot placed herself.
+     */
+    public static List<FootprintEntry> listTrackedWorkstations(ServerLevel level, BlockPos origin, double maxDist) {
+        if (level == null || origin == null || ENTRIES.isEmpty()) return List.of();
+        String dim = level.dimension().location().toString();
+        double maxDistSq = maxDist * maxDist;
+        List<FootprintEntry> out = new ArrayList<>();
+        for (FootprintEntry e : ENTRIES) {
+            if (!e.isWorkstation() || !dim.equals(e.dimension)) continue;
+            BlockPos p = e.pos();
+            if (origin.distSqr(p) > maxDistSq) continue;
+            if (!level.hasChunkAt(p)) continue;
+            BlockState cur = level.getBlockState(p);
+            if (cur.isAir()) continue;
+            String curId = BuiltInRegistries.BLOCK.getKey(cur.getBlock()).getPath();
+            if (!curId.equals(e.blockId)) continue;
+            out.add(e);
+        }
+        return out;
     }
 
     private static boolean isUnsafeDropBelow(ServerLevel level, BlockPos footBlock) {

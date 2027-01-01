@@ -144,9 +144,25 @@ public final class WorldBeliefStore {
     }
 
     /**
-     * Single Zero-X-Ray Workstation Finder: strictly requires voxel/sector perception
-     * ({@link SubjectiveWorldView#isKnownOrOpenSky} or direct LOS), claim permission, and shared
-     * {@link #isFurnaceOccupiedByOther} filtering.
+     * Unified 3D Workstation Commute-vs-Rebuild Marginal Cost J(w):
+     * Accounts for asymmetric vertical climbing friction (2.2x up, 0.8x down) and sunk-asset credit
+     * for self-placed/lit field workstations so stepping down a 5-block cavern ledge never causes duplicate crafting.
+     */
+    static double computeWorkstation3DCost(
+        double horizDist, double dyUp, double dyDown, boolean isOwned, boolean isLitOwnedFurnace, boolean isSmokerFood
+    ) {
+        double travel = Math.max(0.0, horizDist) + 2.2 * Math.max(0.0, dyUp) + 0.8 * Math.max(0.0, dyDown);
+        double ownedCredit = isLitOwnedFurnace ? 28.0 : (isOwned ? 14.0 : 0.0);
+        double smokerBonus = isSmokerFood ? 4.0 : 0.0;
+        return travel - ownedCredit - smokerBonus;
+    }
+
+    /**
+     * Single Zero-X-Ray 3D Workstation Finder:
+     * 1) Episodic Recall of self-placed field workstations from {@link EphemeralBlockTracker} (survives cavern
+     *    elevation changes & restarts up to 36m in loaded chunks);
+     * 2) O(1) column-sky-cached 3D subjective scan ({@code dyRange = ±12}) with shared claim & occupancy filtering;
+     * 3) Unified 3D commute-vs-rebuild marginal cost {@link #computeWorkstation3DCost}.
      */
     @Nullable
     public BlockPos findUsableWorkstation(
@@ -167,10 +183,32 @@ public final class WorldBeliefStore {
         int oz = origin.getZ();
         BlockPos best = null;
         double bestScore = Double.POSITIVE_INFINITY;
-        int dyRange = (kind == WorkstationKind.CRAFTING_TABLE) ? 3 : 4;
-        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        // Max acceptable J(w) before crafting a brand-new temporary workstation becomes cheaper than commuting back
+        double maxAcceptableCost = (kind == WorkstationKind.CRAFTING_TABLE) ? 24.0 : 48.0;
 
-        // Zero-raycast, column-sky-cached O(1) subjective scan (eliminates 30k+ level.clip/tick cave spikes!):
+        // 1. Episodic Recall of self-placed field workstations (zero X-Ray: bot physically placed them!)
+        double episodicRadius = Math.max(radius, kind == WorkstationKind.CRAFTING_TABLE ? 28.0 : 38.0);
+        for (EphemeralBlockTracker.FootprintEntry fe : EphemeralBlockTracker.listTrackedWorkstations(level, origin, episodicRadius)) {
+            BlockPos p = fe.pos();
+            BlockState live = level.getBlockState(p);
+            if (!matchesKind(live, kind)) continue;
+            if (!hasClaimPermission(bot, kind, p)) continue;
+            boolean lit = live.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
+            boolean isLitFurnace = (kind == WorkstationKind.FURNACE_ANY || kind == WorkstationKind.FURNACE_FOOD) && lit;
+            boolean isSmokerFood = kind == WorkstationKind.FURNACE_FOOD
+                && BuiltInRegistries.BLOCK.getKey(live.getBlock()).getPath().contains("smoker");
+            double horiz = Math.hypot(p.getX() - ox, p.getZ() - oz);
+            double dy = p.getY() - oy;
+            double score = computeWorkstation3DCost(horiz, Math.max(0.0, dy), Math.max(0.0, -dy), true, isLitFurnace, isSmokerFood);
+            if (score <= maxAcceptableCost && score < bestScore) {
+                bestScore = score;
+                best = p.immutable();
+            }
+        }
+
+        // 2. Zero-raycast, column-sky-cached O(1) 3D subjective scan (dyRange=+-12 matches natural cavern ledges!)
+        int dyRange = (kind == WorkstationKind.LIT_CAMPFIRE) ? 6 : 12;
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
         for (int dx = -radius; dx <= radius; dx++) {
             int wx = ox + dx;
             for (int dz = -radius; dz <= radius; dz++) {
@@ -186,43 +224,45 @@ public final class WorldBeliefStore {
                     if (!matchesKind(st, kind)) continue;
 
                     BlockPos p = mp.immutable();
-                    // Re-verify live state only on rare matched candidates
                     BlockState live = level.getBlockState(p);
                     if (!matchesKind(live, kind)) continue;
-
-                    boolean claimOk = switch (kind) {
-                        case CRAFTING_TABLE, LIT_CAMPFIRE -> CompatBridge.canInteractBlockInClaim(bot, p);
-                        case FURNACE_ANY -> CompatBridge.canEditClaim(bot, p);
-                        case FURNACE_FOOD -> CompatBridge.canOpenContainerInClaim(bot, p);
-                    };
-                    if (!claimOk) continue;
+                    if (!hasClaimPermission(bot, kind, p)) continue;
 
                     boolean isOwned = (ownedSessionPos != null && p.equals(ownedSessionPos))
                         || homesteadManager.isOwnedSmeltingPos(p)
                         || p.equals(homesteadManager.getOwnedCraftingTablePos())
                         || EphemeralBlockTracker.isSelfPlaced(level, p);
 
+                    boolean litExterior = live.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
                     if (kind == WorkstationKind.FURNACE_ANY || kind == WorkstationKind.FURNACE_FOOD) {
                         if (!isOwned && isFurnaceOccupiedByOther(p, nowMs)) continue;
-                        boolean litExterior = live.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
                         if (!isOwned && litExterior) continue;
                     }
 
-                    double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                    double bonus = isOwned ? -8.0 : 0.0;
-                    if (kind == WorkstationKind.FURNACE_FOOD) {
-                        String id = BuiltInRegistries.BLOCK.getKey(live.getBlock()).getPath();
-                        if (id.contains("smoker")) bonus -= 4.0;
-                    }
-                    double score = dist + bonus;
-                    if (score < bestScore) {
+                    boolean isLitOwnedFurnace = isOwned && litExterior
+                        && (kind == WorkstationKind.FURNACE_ANY || kind == WorkstationKind.FURNACE_FOOD);
+                    boolean isSmokerFood = kind == WorkstationKind.FURNACE_FOOD
+                        && BuiltInRegistries.BLOCK.getKey(live.getBlock()).getPath().contains("smoker");
+                    double horiz = Math.hypot(dx, dz);
+                    double score = computeWorkstation3DCost(
+                        horiz, Math.max(0.0, dy), Math.max(0.0, -dy), isOwned, isLitOwnedFurnace, isSmokerFood
+                    );
+                    if (score <= maxAcceptableCost && score < bestScore) {
                         bestScore = score;
-                        best = p.immutable();
+                        best = p;
                     }
                 }
             }
         }
         return best;
+    }
+
+    private static boolean hasClaimPermission(AgentPlayer bot, WorkstationKind kind, BlockPos p) {
+        return switch (kind) {
+            case CRAFTING_TABLE, LIT_CAMPFIRE -> CompatBridge.canInteractBlockInClaim(bot, p);
+            case FURNACE_ANY -> CompatBridge.canEditClaim(bot, p);
+            case FURNACE_FOOD -> CompatBridge.canOpenContainerInClaim(bot, p);
+        };
     }
 
     private static boolean matchesKind(BlockState st, WorkstationKind kind) {
