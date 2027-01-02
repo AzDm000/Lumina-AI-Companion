@@ -100,7 +100,8 @@ export async function executeToolCall(fn, args, ctx) {
       y: args.y,
       z: args.z,
       reason: args.reason || 'brain_break',
-      requester
+      requester,
+      force: Boolean(args.force)
     });
   } else if (fn === 'place_block') {
     toolOut = await bridge.request('place_block', { x: args.x, y: args.y, z: args.z, item: args.item || '', reason: args.reason || 'brain_place' });

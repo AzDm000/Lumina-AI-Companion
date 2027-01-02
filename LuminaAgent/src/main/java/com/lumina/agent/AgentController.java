@@ -370,6 +370,10 @@ public final class AgentController {
         bb.interactPlayerName = playerName;
         bb.lastInteractMs = System.currentTimeMillis();
         playerRecedingTicks = 0;
+        var sp = bot.getServer().getPlayerList().getPlayerByName(playerName);
+        if (sp != null) {
+            tacticalBlackboard.notifySocialInteraction(sp.getUUID());
+        }
     }
 
     public String requestDimensionTravel(String dimId, boolean autonomous) {
@@ -1834,27 +1838,42 @@ public final class AgentController {
         };
     }
 
-    /** Emits debounced factual social-perception cues (sustained staring / trailing) to System 2 Brain. */
+    /**
+     * Emits habituation-gated social-perception cues (staring / trailing) to System 2 Brain:
+     * - Suppressed during combat, flee, food/block tasks, or recent combat;
+     * - Persistently habituated per player UUID across 14s LOS dropouts (distant watch capped to 1/episode!).
+     */
     private void maybeEmitSocialPerceptionCues(long now) {
-        // Do not emit suspicious staring/trailing alarms while actively executing a player's block task
         if (blockTasks.getBlockTaskType() != BlockTaskType.NONE) return;
+        if (recentCombatTicks > 0
+            || activeBehavior == ActiveBehavior.COMBAT
+            || activeBehavior == ActiveBehavior.FLEE
+            || activeBehavior == ActiveBehavior.SEEK_LOS
+            || activeBehavior == ActiveBehavior.FORAGE_FOOD
+            || activeBehavior == ActiveBehavior.PILLAR_UP) {
+            return;
+        }
         for (TacticalBlackboard.EntityBelief b : tacticalBlackboard.getAllBeliefs()) {
             if (!b.isPlayer || !b.visibleNow) continue;
-            // Looking at a companion you are actively following is normal cooperation, not suspicious staring!
             if (b.uuid.equals(bb.followTargetUuid)) continue;
             String req = blockTasks.getBlockTaskRequester();
             if (!req.isBlank() && b.name.equalsIgnoreCase(req)) continue;
-            if (now - b.social.lastSocialCueEmitMs < 45_000L) continue;
-            if (b.social.continuousStareSec >= 4.2 && b.social.gazeAtMeEma >= 0.55) {
-                b.social.lastSocialCueEmitMs = now;
-                BridgeServer.emitActionEvent(bot, "social_cue",
-                    String.format("玩家 %s 持续凝视着你（约 %.1f 秒，距离 %.1f 格）",
-                        b.name, b.social.continuousStareSec, bot.position().distanceTo(b.lastKnownPos)));
-            } else if (b.social.isTrailing() && b.social.trailingDurationSec >= 6.5) {
-                b.social.lastSocialCueEmitMs = now;
-                BridgeServer.emitActionEvent(bot, "social_cue",
-                    String.format("玩家 %s 持续尾随在你身后移动（约 %.1f 秒）",
-                        b.name, b.social.trailingDurationSec));
+            double dist = bot.position().distanceTo(b.lastKnownPos);
+            if (b.social.isTrailing() && b.social.trailingDurationSec >= 6.5) {
+                if (tacticalBlackboard.canEmitSocialCue(b.uuid, "trailing", dist, now)) {
+                    b.social.lastSocialCueEmitMs = now;
+                    BridgeServer.emitActionEvent(bot, "social_cue",
+                        String.format("玩家 %s 持续尾随在你身后移动（约 %.1f 秒，距离 %.1f 格）",
+                            b.name, b.social.trailingDurationSec, dist));
+                }
+            } else if (b.social.continuousStareSec >= 4.2 && b.social.gazeAtMeEma >= 0.55) {
+                String cueKind = dist > 8.0 ? "distant_watch" : "close_stare";
+                if (tacticalBlackboard.canEmitSocialCue(b.uuid, cueKind, dist, now)) {
+                    b.social.lastSocialCueEmitMs = now;
+                    BridgeServer.emitActionEvent(bot, "social_cue",
+                        String.format("玩家 %s 持续凝视着你（约 %.1f 秒，距离 %.1f 格）",
+                            b.name, b.social.continuousStareSec, dist));
+                }
             }
         }
     }

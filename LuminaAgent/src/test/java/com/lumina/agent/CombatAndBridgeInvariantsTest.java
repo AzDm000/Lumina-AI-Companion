@@ -404,5 +404,25 @@ class CombatAndBridgeInvariantsTest {
             "Cornered cliff-ledge bot with winnable 1v1 margin must NOT panic-flee (got " + uFleeCorneredWinnable + ")");
         assertTrue(uFleeOpenOutmatched > 0.72,
             "Outmatched bot on open ground must decisively flee (got " + uFleeOpenOutmatched + ")");
+
+        // 7. Persistent SocialHabituation exponential cooldown, distant_watch episode cap, and novelty reset
+        assertEquals(60_000L, TacticalBlackboard.computeSocialHabituationCooldownMs(0.0, 60_000L, 600_000L));
+        assertEquals(120_000L, TacticalBlackboard.computeSocialHabituationCooldownMs(1.0, 60_000L, 600_000L));
+        assertEquals(240_000L, TacticalBlackboard.computeSocialHabituationCooldownMs(2.0, 60_000L, 600_000L));
+        assertEquals(600_000L, TacticalBlackboard.computeSocialHabituationCooldownMs(5.0, 60_000L, 600_000L));
+
+        TacticalBlackboard tbb = new TacticalBlackboard();
+        java.util.UUID observer = java.util.UUID.randomUUID();
+        long t0 = 1_000_000L;
+        assertTrue(tbb.canEmitSocialCue(observer, "distant_watch", 14.0, t0), "First distant watch emits");
+        assertFalse(tbb.canEmitSocialCue(observer, "distant_watch", 14.0, t0 + 180_000L),
+            "Repeated distant watch in same episode must be capped at 1 even after 3 min");
+        assertTrue(tbb.canEmitSocialCue(observer, "trailing", 12.0, t0 + 10_000L),
+            "Escalating from distant_watch to trailing must break habituation immediately");
+        assertFalse(tbb.canEmitSocialCue(observer, "close_stare", 5.0, t0 + 20_000L),
+            "Non-escalating close_stare within cooldown must stay suppressed");
+        tbb.notifySocialInteraction(observer);
+        assertTrue(tbb.canEmitSocialCue(observer, "distant_watch", 14.0, t0 + 250_000L),
+            "Genuine player interaction resets distant_watch episode cap");
     }
 }

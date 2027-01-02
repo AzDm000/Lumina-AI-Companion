@@ -13,12 +13,22 @@ const ACTIVE_CONVO_WINDOW_MS = 45_000;
 const OBJECTIVE_ACTION_EVENTS = new Set([
   'passive_move', 'player_moving_away',
   'hungry_no_food', 'pvp_low_supply', 'journey_completed', 'co_ride_mismatch',
-  'surprise_intrusion', 'surprise_blocked', 'unseen_harassment', 'social_cue',
+  'surprise_intrusion', 'surprise_blocked', 'unseen_harassment', 'social_cue', 'harvest_poach',
   'dimension_arrived', 'travel_blocked_by_claim',
   'chest_theft_discovered', 'chest_gift_discovered', 'homestead_relocated',
   'homestead_insecurity_alert', 'trapped_distress',
   'homestead_compromised', 'trapped_in_enclosure'
 ]);
+
+const SILENT_CMD_ERROR_CODES = new Set(['bot_dead_or_respawning', 'bot_offline', 'stale_life_epoch']);
+
+export function isNonActionableCmdFailure(ev, botAlive = true) {
+  if (!ev || ev.ok) return true;
+  if (!botAlive) return true;
+  if (ev.errorCode && SILENT_CMD_ERROR_CODES.has(String(ev.errorCode))) return true;
+  const detail = String(ev.detail || '').toLowerCase();
+  return detail.includes('dead/respawning') || detail.includes('sleeping/offline') || detail.includes('stale_epoch');
+}
 
 const HIGH_PRIORITY_ALERTS = new Set([
   'trapped_distress', 'trapped_in_enclosure', 'homestead_compromised',
@@ -48,6 +58,8 @@ export function createEventRouter(ctx) {
       activeConvoPlayers,
       getBotOnline,
       setBotOnline,
+      getBotAlive = () => true,
+      setBotAlive = () => {},
       bumpEpoch,
       getBotEpoch,
       getLatestState,
@@ -61,9 +73,11 @@ export function createEventRouter(ctx) {
 
     if (ev.type === 'lifecycle') {
       if (ev.state === 'respawned') {
+        setBotAlive(true);
         bumpEpoch();
+        memory.purgeTransientNotes('respawned');
         console.log(`[Lifecycle] Deepseek respawned in-place! (epoch -> ${getBotEpoch()}, s1LifeEpoch=${bridge.lifeEpoch})`);
-        refreshState().catch(() => {});
+        refreshState(800).catch(() => {});
         if (pendingDeathFeedback && (Date.now() - pendingDeathFeedback.ts) < 15_000) {
           const d = pendingDeathFeedback;
           pendingDeathFeedback = null;
@@ -73,13 +87,15 @@ export function createEventRouter(ctx) {
             userPrompt: `你刚才${killerLabel}击败了，刚刚原地复活站起来。如果周围有玩家或值得回应，可自然简短说一句反应；若独自一人且无须多言可直接回复 SILENT。`,
             isAdminTurn: false,
             focusPlayers: d.killerName ? [d.killerName] : [],
-            ambientMode: false
+            ambientMode: false,
+            forceFreshState: true
           });
         }
         return;
       }
       const online = ev.state === 'online';
       setBotOnline(online);
+      setBotAlive(online);
       bumpEpoch();
       scheduler.clearAll();
       if (!online) {
@@ -87,6 +103,7 @@ export function createEventRouter(ctx) {
         console.log(`[Lifecycle] Deepseek entered 0-token sleep (${ev.reason}).`);
       } else {
         console.log('[Lifecycle] Deepseek woke up online!');
+        memory.purgeTransientNotes('online');
         memory.recordSystem('[服务器重启/重新连线边界：重启前的临时等待或移动口头任务已重置，请严格以最新状态快照中的 activeProject 与当前实时行动为准]');
         pushAllKnownHabits();
         refreshState().catch(() => {});
@@ -128,9 +145,11 @@ export function createEventRouter(ctx) {
     if (ev.type === 'death') {
       const preDeathState = getLatestState();
       if (ev.state) applyState(ev.state);
+      setBotAlive(false);
       bumpEpoch();
       delegations.reset();
-      scheduler.clearP1();
+      scheduler.clearAll();
+      memory.purgeTransientNotes('death');
       if (ev.killerName) {
         const nextMod = memory.updateCombatHistoryMod(ev.killerName, false);
         sendPlayerProfile(ev.killerName, { historyMod: nextMod, state: preDeathState || getLatestState(), persistObserved: true });
@@ -207,6 +226,10 @@ export function createEventRouter(ctx) {
 
     if (ev.type === 'cmd_result') {
       if (!ev.ok) {
+        if (isNonActionableCmdFailure(ev, getBotAlive())) {
+          console.log(`[CmdResult] Ignored non-actionable failure (${ev.errorCode || 'state_fence'}): ${ev.detail}`);
+          return;
+        }
         console.warn(`[CmdResult] FAILED: ${ev.detail}`);
         const now = Date.now();
         if (now - lastFailureFeedbackMs > 6000) {
@@ -314,14 +337,21 @@ export function createEventRouter(ctx) {
         return;
       }
 
-      if (ev.event === 'social_cue' && (Number(latestState?.pendingBlockTasks || 0) > 0 || delegations.isActive())) {
-        return;
+      if (ev.event === 'social_cue') {
+        const curGoal = latestState?.goal;
+        if (!getBotAlive()
+          || curGoal === 'COMBAT' || curGoal === 'FLEE' || curGoal === 'SEEK_LOS'
+          || Number(latestState?.pendingBlockTasks || 0) > 0
+          || delegations.isActive()) {
+          return;
+        }
       }
       if (!OBJECTIVE_ACTION_EVENTS.has(ev.event)) return;
 
-      const dedupMs = ev.event === 'hungry_no_food' ? 60_000
+      const dedupMs = ev.event === 'social_cue' ? 120_000
+        : ev.event === 'hungry_no_food' ? 60_000
         : ev.event === 'pvp_low_supply' ? 40_000
-        : (ev.event === 'trapped_distress' || ev.event === 'trapped_in_enclosure') ? 60_000
+        : (ev.event === 'trapped_distress' || ev.event === 'trapped_in_enclosure') ? 120_000
         : ev.event === 'homestead_compromised' ? 60_000
         : ev.event === 'homestead_insecurity_alert' ? 300_000
         : ev.event === 'surprise_intrusion' ? 90_000
@@ -329,14 +359,18 @@ export function createEventRouter(ctx) {
       if (scheduler.shouldDedupe(`action:${ev.event}`, dedupMs)) return;
 
       if (NOTEWORTHY_ACTIONS.has(ev.event)) {
-        memory.addNote(`[${ev.event}] ${String(ev.detail || '').slice(0, 110)}`);
+        memory.addNote(`[${ev.event}] ${String(ev.detail || '').slice(0, 110)}`, {
+          category: ev.event,
+          key: ev.event
+        });
       }
       const priority = HIGH_PRIORITY_ALERTS.has(ev.event) ? 0 : 1;
       enqueueTurn(priority, {
         triggerLabel: `感知事件(${ev.event})`,
         userPrompt: `客观感知事件 [${ev.event}]：${ev.detail}。请结合当前处境与在场玩家自主决定是否调用工具、表达或回复 SILENT。`,
         isAdminTurn: false,
-        ambientMode: priority > 0
+        ambientMode: priority > 0,
+        socialMode: ev.event === 'social_cue'
       });
     }
   };

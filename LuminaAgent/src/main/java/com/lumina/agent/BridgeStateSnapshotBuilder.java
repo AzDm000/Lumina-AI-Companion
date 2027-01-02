@@ -86,12 +86,17 @@ final class BridgeStateSnapshotBuilder {
         root.addProperty("stateSeq", curKey.stateSeq());
         if (!online) {
             root.addProperty("online", false);
+            root.addProperty("alive", false);
+            root.addProperty("respawning", false);
             cachedSnapshotKey = curKey;
             cachedSnapshotPayload = root;
             cachedSnapshotAtMs = nowMs;
             return root.deepCopy();
         }
+        boolean alive = bot.isAlive() && !bot.isDeadOrDying();
         root.addProperty("online", true);
+        root.addProperty("alive", alive);
+        root.addProperty("respawning", !alive);
         root.addProperty("dimension", bot.serverLevel().dimension().location().toString());
         root.addProperty("x", Math.round(bot.getX() * 10.0) / 10.0);
         root.addProperty("y", Math.round(bot.getY() * 10.0) / 10.0);
@@ -115,6 +120,10 @@ final class BridgeStateSnapshotBuilder {
         root.addProperty("homestead", hm.describeStatus());
         root.addProperty("siteInsecurity", Math.round(hm.getSiteInsecurity() * 100.0) / 100.0);
         root.addProperty("activeProject", bot.getController().getAutonomyEngine().describeActiveProject());
+        String recentAbort = bot.getController().getAutonomyEngine().getRecentProjectAbort(nowMs);
+        if (recentAbort != null) {
+            root.addProperty("recentProjectAbort", recentAbort);
+        }
         root.addProperty("pendingBlockTasks", bot.getController().getPendingBlockTaskCount());
         root.addProperty("activeBlockTask", bot.getController().describeActiveBlockTask());
 
@@ -223,6 +232,27 @@ final class BridgeStateSnapshotBuilder {
             allInv.addProperty(entry.getKey(), entry.getValue());
         }
         root.add("inventory", allInv);
+
+        // Tool harvest-tier capabilities so S2 Brain knows exactly which ores are harvestable without trial-and-error!
+        int bestPickTier = 0;
+        String bestPickId = "none";
+        var inv = bot.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.getItem() instanceof net.minecraft.world.item.PickaxeItem) {
+                int tier = ItemValuationService.toolTierInt(st);
+                if (tier > bestPickTier) {
+                    bestPickTier = tier;
+                    bestPickId = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
+                }
+            }
+        }
+        JsonObject toolCaps = new JsonObject();
+        toolCaps.addProperty("bestPickaxe", bestPickId);
+        toolCaps.addProperty("pickaxeTier", bestPickTier);
+        toolCaps.addProperty("canMineIron", bestPickTier >= 2);
+        toolCaps.addProperty("canMineDiamond", bestPickTier >= 3);
+        root.add("toolCaps", toolCaps);
     }
 
     private static int appendPerceivedEntities(JsonObject root, AgentPlayer bot, long nowMs) {
@@ -322,6 +352,14 @@ final class BridgeStateSnapshotBuilder {
                     }
                     if (belief.profile.isImminentExplosion(le)) {
                         eo.addProperty("imminentExplosion", true);
+                    }
+                    if (belief.isHostile() && !(e instanceof ServerPlayer)) {
+                        boolean hasLine = belief.visibleNow && CombatBehavior.hasPhysicalAttackLine(bot, le);
+                        double rEff = TacticalBlackboard.computeEffectiveThreatReachability(bot, le, belief, hasLine);
+                        eo.addProperty("rEff", Math.round(rEff * 100.0) / 100.0);
+                        if (rEff < 0.20) {
+                            eo.addProperty("unreachable", true);
+                        }
                     }
                 } else {
                     eo.addProperty("hpBand", "healthy");

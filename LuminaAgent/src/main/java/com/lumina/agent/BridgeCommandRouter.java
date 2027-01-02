@@ -38,16 +38,19 @@ final class BridgeCommandRouter {
 
         AgentPlayer bot = AgentLifecycleManager.getBot();
         if (bot == null || bot.isRemoved() || bot.isDeadOrDying()) {
-            BridgeServer.sendCmdResult(session, msg, false, bot != null && bot.isDeadOrDying()
-                ? "Deepseek is dead/respawning"
-                : "Deepseek is currently sleeping/offline");
+            boolean dead = bot != null && bot.isDeadOrDying();
+            BridgeServer.sendCmdResult(session, msg, false,
+                dead ? "Deepseek is dead/respawning" : "Deepseek is currently sleeping/offline",
+                dead ? "bot_dead_or_respawning" : "bot_offline");
             return;
         }
 
         Long reqEpoch = BridgeJson.getLongOrNull(msg, "lifeEpoch");
         long curEpoch = BridgeServer.currentLifeEpoch();
         if (!BridgeAuthGuard.isCommandEpochValid(type, reqEpoch, curEpoch)) {
-            BridgeServer.sendCmdResult(session, msg, false, "stale_epoch: expected=" + curEpoch + " got=" + reqEpoch);
+            BridgeServer.sendCmdResult(session, msg, false,
+                "stale_epoch: expected=" + curEpoch + " got=" + reqEpoch,
+                "stale_life_epoch");
             return;
         }
 

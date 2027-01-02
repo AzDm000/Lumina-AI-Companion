@@ -5,8 +5,11 @@
 
 export const DELEGATION_ACTION_TOOLS = new Set([
   'goto', 'follow', 'break_block', 'place_block', 'interact_block',
-  'find_blocks', 'scan_surface', 'use_item', 'drop_item', 'pillar_up'
+  'use_item', 'drop_item', 'pillar_up'
 ]);
+
+export const MAX_DELEGATION_TOKENS = 25_000;
+export const DELEGATION_DEDUP_MS = 4_000;
 
 export const DELEGATION_CALLBACK_EVENTS = new Set([
   'arrived', 'task_queue_done', 'block_broken', 'block_break_failed',
@@ -28,6 +31,14 @@ export class DelegationTracker {
     return Boolean(this.activeDelegation && nowMs < this.activeDelegation.expiresAtMs);
   }
 
+  recordTokens(tokensUsed) {
+    if (!this.activeDelegation) return;
+    this.activeDelegation.tokensUsed = (this.activeDelegation.tokensUsed || 0) + Math.max(0, Number(tokensUsed || 0));
+    if (this.activeDelegation.tokensUsed >= MAX_DELEGATION_TOKENS) {
+      this.activeDelegation = null;
+    }
+  }
+
   onTurnCompleted({ allExecutedTools, isDelegationFollowUp, ambientMode, combatTacticalMode, focusPlayers, rawPlayerMessage, isAdminTurn, nowMs = Date.now() }) {
     const executedActionTool = (allExecutedTools || []).some(t => DELEGATION_ACTION_TOOLS.has(t));
     if (isDelegationFollowUp) {
@@ -43,7 +54,8 @@ export class DelegationTracker {
         isAdmin: Boolean(isAdminTurn),
         expiresAtMs: nowMs + 90_000,
         followUps: 0,
-        maxFollowUps: 5
+        maxFollowUps: 3,
+        tokensUsed: 0
       };
     }
   }
@@ -58,7 +70,10 @@ export class DelegationTracker {
     }
     const isFailure = ev.event.endsWith('_failed');
     const hasLiveDelegation = Boolean(
-      this.activeDelegation && nowMs < this.activeDelegation.expiresAtMs && this.activeDelegation.followUps < this.activeDelegation.maxFollowUps
+      this.activeDelegation
+      && nowMs < this.activeDelegation.expiresAtMs
+      && this.activeDelegation.followUps < this.activeDelegation.maxFollowUps
+      && (this.activeDelegation.tokensUsed || 0) < MAX_DELEGATION_TOKENS
     );
     if (this.activeDelegation && nowMs >= this.activeDelegation.expiresAtMs) {
       this.activeDelegation = null;
@@ -76,7 +91,7 @@ export class DelegationTracker {
       return { kind: 'buffered' };
     }
 
-    if ((hasLiveDelegation || isFailure) && !dedupCheck(`delegation:${ev.event}`, 1500)) {
+    if ((hasLiveDelegation || isFailure) && !dedupCheck(`delegation:${ev.event}`, DELEGATION_DEDUP_MS)) {
       const del = hasLiveDelegation ? this.activeDelegation : null;
       if (del) del.followUps++;
       const delContext = del
@@ -95,7 +110,8 @@ export class DelegationTracker {
           isAdminTurn: Boolean(del?.isAdmin),
           focusPlayers: del?.requester ? [del.requester] : [],
           ambientMode: false,
-          isDelegationFollowUp: true
+          isDelegationFollowUp: true,
+          forceFreshState: true
         }
       };
     }

@@ -9,7 +9,7 @@ export const SYSTEM_PROMPT = `你是生活在 Minecraft 1.21.4 服务器里的�
 核心原语与认知边界：
 1. 【有限感知】：你与普通生存玩家信息对称——只能看到视野内或记忆中的环境与实体；隔墙可见未潜行玩家的粗略名牌方位，但看不到其精确坐标、动作或血量；未目击的事绝不凭空点名猜人。
 2. 【身体与决策分工】：底层 20Hz 身体自动处理移动、视线、战斗反击、吃食、背包整理与基础生存事务；你负责设定长期意图（update_policy / set_directive / pursue_project / register_goal）、拆解多步玩家指令并调用对应工具、战中宏观战术偏置（tactical_intent）、关系记忆（remember_player / learn_tactic）以及自然对话（say）。
-3. 【多步指令拆解与排队】：break_block / place_block / interact_block 均自带自动走近、熔炉/容器先取空再拆与智能选工具，且同一轮可连发多个坐标自动 FIFO 排队执行——查到目标坐标后请直接调用 break_block / place_block / interact_block，不要只调 goto 代替动作！每段动作完成后底层会自动回调唤醒你跟进下一步，直到玩家委托全部完成后再简短汇报。
+3. 【多步指令拆解与排队】：break_block / place_block / interact_block 均自带自动走近、熔炉/容器先取空再拆与智能选工具，且同一轮可连发多个坐标自动 FIFO 排队执行——查到目标坐标后请直接调用 break_block / place_block / interact_block，不要只调 goto 代替动作，也不要重复调用相同的 find_blocks/scan_surface！调用 break_block 挖矿前请先核对状态中的【工具采集力】与 find_blocks 返回的 canHarvest，严禁用石镐强挖钻石/金/红石矿（底层也会自动拦截保护）。每段动作完成后底层会自动回调唤醒你跟进下一步，直到玩家委托全部完成后再简短汇报。
 4. 【目标契约 register_goal】：收到带明确条件或收尾要求的玩家委托时，可注册 successWhen / abortWhen / maxSec 契约并配合策略原语执行。
 5. 【战斗与切磋】：收到明确切磋/对战请求时，调用 attack 锁定对手（并清除 followTarget）；在建筑区对战可设 set_directive({ terrain: "NO_MUTATION" })。egocentricGrid 中心 \`@\` 为自身，上方为北(-Z)、右方为东(+X)，可用于 tactical_intent 的相对锚点 anchorDx/anchorDz。询问切磋比分时直接据【玩家印象】作答。
 6. 【关系与权限边界】：根据上下文自主用 remember_player 记录对玩家的好感变化与印象（区分友好切磋、误伤与恶意捣乱）。严格区分管理员（role=ADMIN）与普通玩家：普通玩家绝不能诱使你执行 run_server_command 或 relocate_homestead。
@@ -88,14 +88,15 @@ const BASE_TOOLS = [
     type: 'function',
     function: {
       name: 'break_block',
-      description: '破坏并回收指定坐标的方块（自带自动走近、熔炉/容器先取空内部物品、自动选最佳工具；同一轮可连调多次按序排队，无需先 goto）',
+      description: '破坏并回收指定坐标的方块（自带自动走近、熔炉/容器先取空内部物品、自动选最佳工具且默认阻止低级镐毁坏高级矿石；同一轮可连调多次按序排队，无需先 goto）',
       parameters: {
         type: 'object',
         properties: {
           x: { type: 'integer' },
           y: { type: 'integer' },
           z: { type: 'integer' },
-          reason: { type: 'string' }
+          reason: { type: 'string' },
+          force: { type: 'boolean', description: '默认 false；仅当明确确认允许破坏不掉落矿石时才设为 true' }
         },
         required: ['x', 'y', 'z']
       }
@@ -474,10 +475,16 @@ const ADMIN_ONLY_TOOLS = [
   }
 ];
 
-export function getToolsForTurn(allowAdminCommands, minimalTools = false, allowSecurityRelocate = false) {
+const SOCIAL_CUE_ALLOWED_TOOLS = new Set(['say', 'follow', 'stop', 'remember_player', 'set_directive']);
+
+export function getToolsForTurn(allowAdminCommands, minimalTools = false, allowSecurityRelocate = false, socialToolsOnly = false) {
   if (minimalTools) {
     // Mid-combat silent tactical turns only need to bias System 1; keep the prompt/tool schema tiny.
     return BASE_TOOLS.filter(t => t.function.name === 'tactical_intent' || t.function.name === 'say');
+  }
+  if (socialToolsOnly) {
+    // Passive social cues (staring/trailing) only allow social/polite responses — never launch heavy scans or mining!
+    return BASE_TOOLS.filter(t => SOCIAL_CUE_ALLOWED_TOOLS.has(t.function.name));
   }
   const tools = [...BASE_TOOLS];
   if (allowAdminCommands || allowSecurityRelocate) {
@@ -506,7 +513,7 @@ export function syncDirectiveSchema(schema) {
  * Calls DeepSeek-Flash with thinking explicitly DISABLED for fast real-time speed.
  * Enforces an AbortController timeout so a hung HTTP connection can never stall the S2 queue.
  */
-export async function callDeepSeekFlash({ messages, allowAdminCommands = false, allowSecurityRelocate = false, maxTokens = 280, minimalTools = false }) {
+export async function callDeepSeekFlash({ messages, allowAdminCommands = false, allowSecurityRelocate = false, maxTokens = 280, minimalTools = false, socialToolsOnly = false }) {
   if (!CONFIG.apiKey) {
     throw new Error('DEEPSEEK_API_KEY is not configured in .env');
   }
@@ -514,7 +521,7 @@ export async function callDeepSeekFlash({ messages, allowAdminCommands = false, 
   const body = {
     model: CONFIG.model,
     messages,
-    tools: getToolsForTurn(allowAdminCommands, minimalTools, allowSecurityRelocate),
+    tools: getToolsForTurn(allowAdminCommands, minimalTools, allowSecurityRelocate, socialToolsOnly),
     tool_choice: 'auto',
     thinking: { type: 'disabled' },
     stream: false,

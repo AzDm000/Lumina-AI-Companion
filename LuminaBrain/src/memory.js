@@ -51,6 +51,25 @@ function writeJson(file, data) {
   }
 }
 
+const TRANSIENT_NOTE_CATEGORIES = new Set(['trapped_distress', 'trapped_in_enclosure']);
+const DEFAULT_TRANSIENT_TTL_MS = 10 * 60 * 1000; // 10 min TTL for trapped/enclosure distress
+
+function formatRelativeAge(ts, nowMs = Date.now()) {
+  if (!ts || !Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
+  return `${Math.floor(diffSec / 86400)}天前`;
+}
+
+function inferNoteCategory(rawNote) {
+  if (rawNote?.category) return String(rawNote.category);
+  const txt = String(rawNote?.text || '');
+  const m = txt.match(/^\[([a-z0-9_]+)\]/i);
+  return m ? m[1].toLowerCase() : 'general';
+}
+
 export class MemoryStore {
   constructor() {
     this.playersFile = path.join(CONFIG.dataDir, 'players.json');
@@ -65,8 +84,44 @@ export class MemoryStore {
     if (!this.tactics.some(t => t.id === 'fair_survival_unstuck')) {
       this.tactics.push(DEFAULT_TACTICS[0]);
     }
-    this.notes = readJson(this.notesFile, []);
+    const rawNotes = readJson(this.notesFile, []);
+    this.notes = this._migrateAndSanitizeNotes(rawNotes, Date.now());
     this.recentChat = []; // Rolling short-term buffer (players + Deepseek's own speech/actions)
+  }
+
+  /** Startup hygiene migration: deduplicates poisoned legacy notes (e.g. 26x [trapped_distress]) & prunes expired TTLs. */
+  _migrateAndSanitizeNotes(rawNotes, nowMs = Date.now()) {
+    if (!Array.isArray(rawNotes) || rawNotes.length === 0) return [];
+    let dirty = false;
+    const dedupByKey = new Map();
+    const out = [];
+    for (const item of rawNotes) {
+      if (!item || !item.text) { dirty = true; continue; }
+      const ts = Number(item.ts || nowMs);
+      const category = inferNoteCategory(item);
+      const key = item.key ? String(item.key) : (category !== 'general' ? category : null);
+      const ttlMs = item.ttlMs != null
+        ? Number(item.ttlMs)
+        : (TRANSIENT_NOTE_CATEGORIES.has(category) ? DEFAULT_TRANSIENT_TTL_MS : 0);
+      if (ttlMs > 0 && (nowMs - ts) > ttlMs) {
+        dirty = true;
+        continue;
+      }
+      const norm = { ts, category, key, ttlMs, text: String(item.text).slice(0, 140) };
+      if (key) {
+        if (dedupByKey.has(`${category}:${key}`)) dirty = true;
+        dedupByKey.set(`${category}:${key}`, norm);
+      } else {
+        out.push(norm);
+      }
+    }
+    for (const v of dedupByKey.values()) out.push(v);
+    out.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    const trimmed = out.slice(-30);
+    if (dirty || trimmed.length !== rawNotes.length) {
+      try { writeJson(this.notesFile, trimmed); } catch (_) {}
+    }
+    return trimmed;
   }
 
   recordChat(sender, text, isAdmin) {
@@ -262,11 +317,36 @@ export class MemoryStore {
     return entry;
   }
 
-  addNote(text) {
+  addNote(text, opts = {}) {
     if (!text) return;
-    this.notes.push({ ts: Date.now(), text: text.slice(0, 140) });
+    const nowMs = opts.nowMs ?? Date.now();
+    const category = opts.category ? String(opts.category).toLowerCase() : inferNoteCategory({ text });
+    const key = opts.key !== undefined ? (opts.key ? String(opts.key) : null) : (category !== 'general' ? category : null);
+    const ttlMs = opts.ttlMs != null
+      ? Number(opts.ttlMs)
+      : (TRANSIENT_NOTE_CATEGORIES.has(category) ? DEFAULT_TRANSIENT_TTL_MS : 0);
+    const entry = { ts: nowMs, category, key, ttlMs, text: String(text).slice(0, 140) };
+
+    if (key) {
+      const idx = this.notes.findIndex(n => n && n.category === category && n.key === key);
+      if (idx >= 0) {
+        this.notes.splice(idx, 1);
+      }
+    }
+    this.notes.push(entry);
     if (this.notes.length > 30) this.notes.shift();
     writeJson(this.notesFile, this.notes);
+  }
+
+  /** Purges transient distress/enclosure notes on respawn, reconnect, death, or surface arrival. */
+  purgeTransientNotes(reason = '') {
+    const before = this.notes.length;
+    this.notes = this.notes.filter(n => n && !TRANSIENT_NOTE_CATEGORIES.has(inferNoteCategory(n)));
+    if (this.notes.length !== before) {
+      writeJson(this.notesFile, this.notes);
+      return before - this.notes.length;
+    }
+    return 0;
   }
 
   formatRecentChatWithTimeMarkers(limit = 12) {
@@ -310,8 +390,17 @@ export class MemoryStore {
     if (relLines.length > 0) {
       parts.push('【玩家印象】\n' + relLines.join('\n'));
     }
-    if (this.notes.length > 0) {
-      parts.push('【记忆备忘】\n' + this.notes.slice(-6).map(n => `- ${n.text}`).join('\n'));
+    const nowMs = Date.now();
+    const liveNotes = this.notes.filter(n => {
+      if (!n || !n.text) return false;
+      const ttl = Number(n.ttlMs || 0);
+      return !(ttl > 0 && n.ts && (nowMs - n.ts) > ttl);
+    });
+    if (liveNotes.length > 0) {
+      parts.push('【记忆备忘】\n' + liveNotes.slice(-6).map(n => {
+        const age = formatRelativeAge(n.ts, nowMs);
+        return age ? `- [${age}] ${n.text}` : `- ${n.text}`;
+      }).join('\n'));
     }
     return parts.join('\n\n');
   }

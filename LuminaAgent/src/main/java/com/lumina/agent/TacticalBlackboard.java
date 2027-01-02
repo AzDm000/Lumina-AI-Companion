@@ -394,7 +394,21 @@ public final class TacticalBlackboard {
         }
     }
 
+    /**
+     * Persistent per-player social habituation (survives 14s EntityBelief out-of-LOS purges!):
+     * Enforces exponential cooldowns T_cd = min(T_max, T_0 * 2^floor(h)), caps passive distant watching
+     * to 1 episode, and resets novelty ONLY on escalation, genuine approach (>4m closer), or real interaction.
+     */
+    static final class SocialHabituation {
+        double level = 0.0;
+        long lastEmitMs = 0L;
+        double lastEmitDist = Double.POSITIVE_INFINITY;
+        int distantWatchEpisodes = 0;
+        String lastCueKind = "";
+    }
+
     private final Map<UUID, EntityBelief> beliefs = new ConcurrentHashMap<>();
+    private final Map<UUID, SocialHabituation> socialHabituations = new ConcurrentHashMap<>();
     private final Map<UUID, Long> witnessedPlayersMs = new ConcurrentHashMap<>();
     private final Map<String, Long> confirmedDefeatedMs = new ConcurrentHashMap<>();
     private final Map<String, Double> playerHistoryMods = new ConcurrentHashMap<>();
@@ -1274,6 +1288,68 @@ public final class TacticalBlackboard {
         double tau = target > prevActivity ? 0.50 : 5.50;
         double next = target + (prevActivity - target) * Math.exp(-dt / tau);
         return Math.max(0.02, UtilityCurves.clamp01(next));
+    }
+
+    /** Exponential social-cue habituation cooldown: 60s -> 120s -> 240s -> 480s -> 600s cap. */
+    static long computeSocialHabituationCooldownMs(double habituationLevel, long baseMs, long maxMs) {
+        double exp = Math.min(4.0, Math.floor(Math.max(0.0, habituationLevel)));
+        long scaled = (long) (baseMs * Math.pow(2.0, exp));
+        return Math.min(maxMs, Math.max(baseMs, scaled));
+    }
+
+    private static int cueSeverityRank(String cueKind) {
+        if ("trailing".equals(cueKind)) return 2;
+        if ("close_stare".equals(cueKind)) return 1;
+        return 0; // distant_watch
+    }
+
+    /** Resets passive-observation habituation when a player genuinely interacts (chat, damage, trade). */
+    public void notifySocialInteraction(@Nullable UUID playerUuid) {
+        if (playerUuid == null) return;
+        SocialHabituation sh = socialHabituations.get(playerUuid);
+        if (sh != null) {
+            sh.level = 0.0;
+            sh.distantWatchEpisodes = 0;
+            sh.lastEmitDist = Double.POSITIVE_INFINITY;
+        }
+    }
+
+    /**
+     * Stateful social-cue habituation gate: prevents 21x repetitive stare/trailing LLM storms when a player
+     * observes from a ravine ledge while preserving immediate responsiveness to genuine approach or escalation!
+     */
+    public boolean canEmitSocialCue(UUID playerUuid, String cueKind, double dist, long nowMs) {
+        SocialHabituation sh = socialHabituations.computeIfAbsent(playerUuid, k -> new SocialHabituation());
+        if (sh.lastEmitMs > 0L) {
+            long silentMs = Math.max(0L, nowMs - sh.lastEmitMs);
+            if (silentMs > 0L) {
+                // Smooth 10-minute habituation half-life during sustained silence
+                sh.level *= Math.pow(0.5, silentMs / 600_000.0);
+                if (silentMs >= 600_000L) {
+                    sh.distantWatchEpisodes = 0;
+                }
+            }
+            boolean escalated = cueSeverityRank(cueKind) > cueSeverityRank(sh.lastCueKind);
+            boolean approached = Double.isFinite(sh.lastEmitDist) && dist < sh.lastEmitDist - 4.0;
+            if (escalated || approached) {
+                sh.level = Math.max(0.0, sh.level - 1.5);
+            }
+            if ("distant_watch".equals(cueKind) && sh.distantWatchEpisodes >= 1 && !approached) {
+                return false;
+            }
+            long cdMs = computeSocialHabituationCooldownMs(sh.level, 60_000L, 600_000L);
+            if (!escalated && (nowMs - sh.lastEmitMs) < cdMs) {
+                return false;
+            }
+        }
+        sh.lastEmitMs = nowMs;
+        sh.lastEmitDist = dist;
+        sh.lastCueKind = cueKind;
+        sh.level = Math.min(5.0, sh.level + 1.0);
+        if ("distant_watch".equals(cueKind)) {
+            sh.distantWatchEpisodes++;
+        }
+        return true;
     }
 
     /** Backward-compatible 10-arg overload (still-water default). */

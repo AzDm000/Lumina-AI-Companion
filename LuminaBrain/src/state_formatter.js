@@ -53,8 +53,13 @@ export function findHabitsInState(state, playerName) {
 
 export function computeStateFingerprint(st) {
   if (!st || !st.online) return 'offline';
+  // Quantize to 2-block spatial cells & integer HP so minor cliff/strafe jitter doesn't defeat read-only dedup!
+  const qx = Math.floor(Number(st.x || 0) / 2) * 2;
+  const qy = Math.floor(Number(st.y || 0) / 2) * 2;
+  const qz = Math.floor(Number(st.z || 0) / 2) * 2;
+  const qhp = Math.round(Number(st.hp || 0));
   const invKeys = Object.entries(st.inventory || {}).sort().map(([k, v]) => `${k}:${v}`).join(',');
-  return `${st.dimension}|${st.x},${st.y},${st.z}|${st.hp}|${st.food}|${st.goal}|${invKeys}`;
+  return `${st.dimension}|${qx},${qy},${qz}|${qhp}|${st.food}|${st.goal}|${invKeys}`;
 }
 
 export function isDirectMention(text, botName = '', botAliases = []) {
@@ -94,6 +99,8 @@ export function summarizeState(st, { combatSlim = false } = {}) {
       if (e.riding) tags.push(`乘:${e.riding}`);
       if (e.lookingAtMe) tags.push('看着我');
       if (e.imminentExplosion) tags.push('即将爆炸!');
+      if (e.unreachable) tags.push('不可达');
+      else if (e.rEff != null && Number(e.rEff) < 0.45) tags.push(`可达:${Number(e.rEff).toFixed(2)}`);
       if (e.hpBand) tags.push(`状态:${e.hpBand}`);
       if (e.social) tags.push(`社交:${e.social}`);
       if (e.habits) tags.push(`习惯:${e.habits}`);
@@ -135,6 +142,11 @@ export function summarizeState(st, { combatSlim = false } = {}) {
   const blockQueueStr = (st.activeBlockTask && st.activeBlockTask !== 'none')
     ? ` | 方块任务=${st.activeBlockTask}`
     : '';
-  const homeMeta = `\n基地&自治: ${st.homestead || '尚未建家'}${insecStr} | 当前自主项目=${st.activeProject || 'none'}${blockQueueStr}${l3Str ? ` | 记忆中基地多容器汇总=[${l3Str}]` : ''}${furnStr ? ` | 记忆中基地熔炉=[${furnStr}]` : ''}${fieldWsStr ? ` | 自放野外工作站=[${fieldWsStr}]` : ''}`;
-  return `位置=${st.dimension}(${st.x},${st.y},${st.z}) HP=${st.hp}/${st.maxHp} 饱食=${st.food} 模式=${st.gameMode} 行为=${st.goal}${combatMeta} 主意图=${st.primaryIntent || 'WANDER_EXPLORE'}${st.riding ? ` 骑乘=${st.riding}` : ''}\n当前穿戴与手持=[${equipStr}]\n策略: follow=${st.followTarget || '无'} | hunt=${st.huntMode || 'RETALIATE_ONLY'} | 方块=${st.solidBlocks ?? 0} | 食物=${st.hasFood ? '有' : '无'}${spatialStr}${homeMeta}${goalsStr ? `\n活跃目标契约=[${goalsStr}]` : ''}\n全部背包与装备=[${invStr}]\n掉落物=[${droppedStr || '无'}]\n附近实体=[${nearbyStr || '无'}]${gridStr}`;
+  const abortStr = st.recentProjectAbort ? ` | 近期项目受阻=${st.recentProjectAbort}` : '';
+  const tc = st.toolCaps;
+  const toolCapStr = tc
+    ? ` | 工具采集力=${tc.bestPickaxe || 'none'}(T${tc.pickaxeTier ?? 0}${tc.canMineDiamond ? ',可采钻石' : (tc.canMineIron ? ',可采铁/不可采钻石与金红石' : ',不可采铁与钻石')})`
+    : '';
+  const homeMeta = `\n基地&自治: ${st.homestead || '尚未建家'}${insecStr} | 当前自主项目=${st.activeProject || 'none'}${abortStr}${blockQueueStr}${l3Str ? ` | 记忆中基地多容器汇总=[${l3Str}]` : ''}${furnStr ? ` | 记忆中基地熔炉=[${furnStr}]` : ''}${fieldWsStr ? ` | 自放野外工作站=[${fieldWsStr}]` : ''}`;
+  return `位置=${st.dimension}(${st.x},${st.y},${st.z}) HP=${st.hp}/${st.maxHp} 饱食=${st.food} 模式=${st.gameMode} 行为=${st.goal}${combatMeta} 主意图=${st.primaryIntent || 'WANDER_EXPLORE'}${st.riding ? ` 骑乘=${st.riding}` : ''}\n当前穿戴与手持=[${equipStr}]${toolCapStr}\n策略: follow=${st.followTarget || '无'} | hunt=${st.huntMode || 'RETALIATE_ONLY'} | 方块=${st.solidBlocks ?? 0} | 食物=${st.hasFood ? '有' : '无'}${spatialStr}${homeMeta}${goalsStr ? `\n活跃目标契约=[${goalsStr}]` : ''}\n全部背包与装备=[${invStr}]\n掉落物=[${droppedStr || '无'}]\n附近实体=[${nearbyStr || '无'}]${gridStr}`;
 }

@@ -491,11 +491,20 @@ public final class BridgeServer {
     }
 
     static void sendCmdResult(BridgeSession session, JsonObject req, boolean ok, String detail) {
+        sendCmdResult(session, req, ok, detail, null);
+    }
+
+    static void sendCmdResult(BridgeSession session, JsonObject req, boolean ok, String detail, @Nullable String errorCode) {
         JsonObject res = new JsonObject();
         res.addProperty("type", "cmd_result");
         if (req.has("id")) res.add("id", req.get("id"));
+        Long reqEpoch = BridgeJson.getLongOrNull(req, "lifeEpoch");
+        if (reqEpoch != null) res.addProperty("reqLifeEpoch", reqEpoch);
         res.addProperty("ok", ok);
         res.addProperty("detail", detail);
+        if (errorCode != null && !errorCode.isBlank()) {
+            res.addProperty("errorCode", errorCode);
+        }
         res.addProperty("lifeEpoch", LIFE_EPOCH.get());
         res.addProperty("stateSeq", STATE_SEQ.get());
         session.send(res);

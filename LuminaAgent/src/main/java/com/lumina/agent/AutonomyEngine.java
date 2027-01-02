@@ -2571,7 +2571,7 @@ public final class AutonomyEngine {
                         "player=" + poacher.name + " block=" + attr.blockId() + " count=" + poacher.social.observedPoachCount);
                     if (poacher.social.isActivePoacher() && nowMs - poacher.social.lastSocialCueEmitMs >= 25_000L) {
                         poacher.social.lastSocialCueEmitMs = nowMs;
-                        BridgeServer.emitActionEvent(bot, "social_cue",
+                        BridgeServer.emitActionEvent(bot, "harvest_poach",
                             String.format("玩家 %s 站在你刚挖的 %s 旁直接捡走了你挖出的掉落物（已观察到 %d 次），已停止继续在此处白打工",
                                 poacher.name, attr.blockId(), poacher.social.observedPoachCount));
                     }

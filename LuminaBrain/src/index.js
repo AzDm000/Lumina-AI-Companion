@@ -24,14 +24,16 @@ const scheduler = new TurnScheduler({
 });
 
 let botOnline = false;
+let botAlive = true;
 let botEpoch = 1;
 let latestState = null;
 let lastStateTs = 0;
 
-// StateFingerprintGate: stops consecutive identical read-only turns from spin-burning tokens
+// StateFingerprintGate & Intra-Turn Read-Only Budget: kills spin-burning scan loops!
 let lastReadonlyFingerprint = null;
 let identicalReadonlyStreak = 0;
 const READONLY_TOOLS = new Set(['find_blocks', 'scan_surface']);
+const MAX_READONLY_CALLS_PER_TURN = 2;
 const activeConvoPlayers = new Map();
 
 function sendPlayerProfile(playerName, { historyMod = null, affinity = null, state = latestState, persistObserved = false } = {}) {
@@ -66,6 +68,14 @@ function applyState(st) {
   if (latestState?.dimension && st.dimension && latestState.dimension !== st.dimension) {
     botEpoch++;
     console.log(`[Lifecycle] Dimension changed ${latestState.dimension} -> ${st.dimension}, epoch -> ${botEpoch}`);
+  }
+  if (st.alive === false || st.respawning === true) {
+    botAlive = false;
+  } else if (st.alive === true) {
+    botAlive = true;
+  }
+  if (st.spatialContext?.skyExposed === true) {
+    memory.purgeTransientNotes('sky_exposed');
   }
   latestState = st;
   lastStateTs = Date.now();
@@ -117,10 +127,16 @@ async function runDecisionTurn({
   focusPlayers = [],
   ambientMode = false,
   combatTacticalMode = false,
+  socialMode = false,
   isDelegationFollowUp = false,
+  forceFreshState = false,
   rawPlayerMessage = ''
 }) {
   if (!botOnline) return;
+  if (!botAlive && !isAdminTurn) {
+    console.log(`[Turn] Skipped "${triggerLabel}" while bot is dead/respawning.`);
+    return;
+  }
   if ((!isAdminTurn || isDelegationFollowUp) && budget.isHardLimited()) {
     console.warn('[Budget] Hard token limit reached; skipping non-admin turn.');
     if (budget.consumeHardLimitNotice()) {
@@ -132,7 +148,9 @@ async function runDecisionTurn({
     return;
   }
 
-  if (!latestState || (Date.now() - lastStateTs > 2500)) {
+  if (forceFreshState || isDelegationFollowUp) {
+    await refreshState(800);
+  } else if (!latestState || (Date.now() - lastStateTs > 2500)) {
     await refreshState(1200);
   }
 
@@ -156,8 +174,12 @@ async function runDecisionTurn({
 
     const allowAdminCmd = Boolean(isAdminTurn && adminTurnId);
     const allowSecurityRelocate = Number(latestState?.siteInsecurity || 0) >= 0.65;
-    const MAX_REACT_STEPS = ambientMode ? 2 : 4;
+    const MAX_REACT_STEPS = socialMode ? 1 : (ambientMode ? 2 : 4);
     const allExecutedTools = [];
+    const turnReadonlyCache = new Map();
+    let readonlyCallsInTurn = 0;
+    let consecutiveReadonlySteps = 0;
+    let mutatingToolExecuted = false;
     let totalTokens = 0;
     let spokeViaTool = false;
     let finalPlainText = '';
@@ -167,15 +189,16 @@ async function runDecisionTurn({
         messages,
         allowAdminCommands: allowAdminCmd,
         allowSecurityRelocate,
-        maxTokens: combatTacticalMode ? 140 : (ambientMode ? 160 : 300),
-        minimalTools: combatTacticalMode
+        maxTokens: combatTacticalMode ? 140 : (socialMode ? 120 : (ambientMode ? 160 : 300)),
+        minimalTools: combatTacticalMode,
+        socialToolsOnly: socialMode
       });
 
       budget.recordUsage(result.usage);
       totalTokens += Number(result.usage?.total_tokens || 0);
 
-      if (!botOnline || startEpoch !== botEpoch) {
-        console.log(`[Turn] Discarded stale response for "${triggerLabel}" (epoch ${startEpoch} != ${botEpoch})`);
+      if (!botOnline || (!botAlive && !isAdminTurn) || startEpoch !== botEpoch) {
+        console.log(`[Turn] Discarded stale response for "${triggerLabel}" (epoch ${startEpoch} != ${botEpoch}, alive=${botAlive})`);
         return;
       }
 
@@ -202,6 +225,25 @@ async function runDecisionTurn({
         }
         allExecutedTools.push(fn);
 
+        if (READONLY_TOOLS.has(fn)) {
+          const normKey = `${fn}:${JSON.stringify(Object.keys(args).sort().reduce((acc, k) => { acc[k] = args[k]; return acc; }, {}))}`;
+          if (mutatingToolExecuted) {
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ ok: false, detail: 'readonly_suppressed_after_mutation: action already queued, wait for S1 callback' }) });
+            continue;
+          }
+          if (turnReadonlyCache.has(normKey)) {
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: turnReadonlyCache.get(normKey) });
+            continue;
+          }
+          if (readonlyCallsInTurn >= MAX_READONLY_CALLS_PER_TURN) {
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ ok: false, detail: 'readonly_turn_budget_exhausted: act on existing scan results or reply' }) });
+            continue;
+          }
+          readonlyCallsInTurn++;
+        } else if (fn !== 'say') {
+          mutatingToolExecuted = true;
+        }
+
         const execRes = await executeToolCall(fn, args, {
           bridge,
           memory,
@@ -217,10 +259,15 @@ async function runDecisionTurn({
         if (execRes.spokeViaTool) spokeViaTool = true;
         if (execRes.needsFollowUpStep) needsFollowUpStep = true;
 
+        const serialized = JSON.stringify(execRes.toolOut).slice(0, 900);
+        if (READONLY_TOOLS.has(fn)) {
+          const normKey = `${fn}:${JSON.stringify(Object.keys(args).sort().reduce((acc, k) => { acc[k] = args[k]; return acc; }, {}))}`;
+          turnReadonlyCache.set(normKey, serialized);
+        }
         messages.push({
           role: 'tool',
           tool_call_id: tc.id,
-          content: JSON.stringify(execRes.toolOut).slice(0, 900)
+          content: serialized
         });
       }
 
@@ -230,10 +277,23 @@ async function runDecisionTurn({
       }
 
       const stepReadonly = result.toolCalls.every(tc => READONLY_TOOLS.has(tc.function?.name));
-      if (stepReadonly && step >= 1 && turnFingerprint === lastReadonlyFingerprint && ++identicalReadonlyStreak >= 2) {
-        console.log('[FingerprintGate] Yielding turn after repeated identical read-only queries');
-        break;
+      if (stepReadonly) {
+        consecutiveReadonlySteps++;
+        if (consecutiveReadonlySteps >= 2) {
+          console.log('[FingerprintGate] Yielding turn after 2 consecutive intra-turn read-only steps');
+          break;
+        }
+        if (step >= 1 && turnFingerprint === lastReadonlyFingerprint && ++identicalReadonlyStreak >= 2) {
+          console.log('[FingerprintGate] Yielding turn after repeated identical read-only queries');
+          break;
+        }
+      } else {
+        consecutiveReadonlySteps = 0;
       }
+    }
+
+    if (isDelegationFollowUp) {
+      delegations.recordTokens(totalTokens);
     }
 
     const wasReadonlyTurn = allExecutedTools.length > 0 && allExecutedTools.every(t => READONLY_TOOLS.has(t)) && !spokeViaTool;
@@ -292,6 +352,8 @@ const handleBridgeEvent = createEventRouter({
   activeConvoPlayers,
   getBotOnline: () => botOnline,
   setBotOnline: v => { botOnline = v; },
+  getBotAlive: () => botAlive,
+  setBotAlive: v => { botAlive = v; },
   bumpEpoch: () => { botEpoch++; },
   getBotEpoch: () => botEpoch,
   getLatestState: () => latestState,
