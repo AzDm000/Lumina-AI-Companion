@@ -143,7 +143,6 @@ public final class AgentController {
     private final Deque<PendingSpeech> speechBuffer = new ArrayDeque<>(4);
 
     private int senseCooldown = 0;
-    private int visualSweepCooldown = 0;
     private int journeySampleCooldown = 0;
     private int recentCombatTicks = 0;
     private long lastPvpSupplyNotifyMs = 0L;
@@ -209,7 +208,6 @@ public final class AgentController {
     private double cleanupBestDistSq = Double.POSITIVE_INFINITY;
     private int cleanupStallTicks = 0;
     private int pillarRemaining = 0;
-    private boolean pillarStepMidair = false;
     private int pillarAirTicks = 0;
     private int pillarStallTicks = 0;
     private int pillarLastY = Integer.MIN_VALUE;
@@ -255,8 +253,6 @@ public final class AgentController {
     @Nullable private BlockPos drainSessionPos = null;
     private int drainSessionStartFp = 0;
 
-    @Nullable private BlockPos forageBerryPos = null;
-    private int forageBerryTimeout = 0;
     private int forageScanCooldown = 0;
     @Nullable private BlockPos forageRoamPos = null;
     private int forageRoamTimeout = 0;
@@ -764,7 +760,6 @@ public final class AgentController {
         this.pillarRemaining = Math.max(1, Math.min(height, 16));
         this.blockTaskItem = itemId;
         this.blockTaskReason = reason != null ? reason : "pillar_up";
-        this.pillarStepMidair = false;
         this.pillarAirTicks = 0;
         this.pillarStallTicks = 0;
         this.pillarLastY = bot.blockPosition().getY();
@@ -2909,15 +2904,6 @@ public final class AgentController {
         }
     }
 
-    void moveDirectlyToward(Vec3 target) {
-        movementExecutor.clear();
-        Vec3 delta = target.subtract(bot.position());
-        if (!arbiter.isChannelBlocked(ChannelArbiter.Channel.LOOK, 40, "move_direct_look")) {
-            gaze.trackPoint(bot, target.add(0, bot.getEyeHeight() * 0.8, 0), 0.80f, false);
-        }
-        moveAlongWorldVector(delta, true, false);
-    }
-
     private boolean canJumpStepAhead(double dirX, double dirZ) {
         ServerLevel level = bot.serverLevel();
         int tx = (int) Math.floor(bot.getX() + dirX * 0.7);
@@ -3559,43 +3545,6 @@ public final class AgentController {
         return best;
     }
 
-    @Nullable
-    private static BlockPos findSafeStandableAdjacent(ServerLevel level, BlockPos target) {
-        int[][] dirs = {{2, 0}, {-2, 0}, {0, 2}, {0, -2}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}};
-        for (int[] d : dirs) {
-            for (int dy = 1; dy >= -1; dy--) {
-                BlockPos p = target.offset(d[0], dy, d[1]);
-                if (Pathfinder.isStandable(level, p, false) && !Pathfinder.isHazard(level, p) && !Pathfinder.isWater(level, p)) {
-                    return p;
-                }
-            }
-        }
-        return null;
-    }
-
-    @Nullable
-    private static BlockPos findNearestRipeBerryBush(ServerLevel level, BlockPos origin, int radius, Map<BlockPos, Long> blacklist) {
-        BlockPos best = null;
-        double bestDistSq = Double.MAX_VALUE;
-        for (int dx = -radius; dx <= radius; dx += 2) {
-            for (int dz = -radius; dz <= radius; dz += 2) {
-                for (int dy = 2; dy >= -2; dy--) {
-                    BlockPos pos = origin.offset(dx, dy, dz);
-                    if (blacklist.containsKey(pos)) continue;
-                    BlockState bs = level.getBlockState(pos);
-                    if (bs.getBlock() instanceof SweetBerryBushBlock && bs.getValue(SweetBerryBushBlock.AGE) >= 2) {
-                        double dSq = pos.distSqr(origin);
-                        if (dSq < bestDistSq) {
-                            bestDistSq = dSq;
-                            best = pos.immutable();
-                        }
-                    }
-                }
-            }
-        }
-        return best;
-    }
-
     private void pickupNearbyItems() {
         if (combat.isTridentReturnLocked() && WeaponArsenal.countEmptyMainSlots(bot.getInventory()) <= 1) {
             return;
@@ -3643,7 +3592,6 @@ public final class AgentController {
         blockTaskQueue.clear();
         completedQueuedActionsInBatch = 0;
         pillarRemaining = 0;
-        pillarStepMidair = false;
         pillarAirTicks = 0;
     }
 

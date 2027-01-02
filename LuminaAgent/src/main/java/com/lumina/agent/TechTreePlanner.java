@@ -1211,14 +1211,8 @@ public final class TechTreePlanner {
                 if (!stepDone) break;
             }
         }
-        // Only craft a Chest if we genuinely do NOT own a homestead chest AND do NOT already carry a chest/barrel!
-        boolean alreadyHasChest = bot.getController().getHomesteadManager().getOwnedChestPos() != null
-            || HomesteadManager.findItemInInventory(inv, s -> s.is(Items.CHEST) || s.is(Items.BARREL)) >= 0;
-        if (!alreadyHasChest && countCarriedTag(inv, ItemTags.PLANKS) >= 8 && hasCraftingTableAvailableOrCarried(level, bot)) {
-            for (CraftRule r : CRAFT_BY_OUTPUT.getOrDefault(Items.CHEST, List.of())) {
-                if (executeCraftRule(level, bot, r)) return true;
-            }
-        }
+        // Pure-vanilla boundary: 3x3 Chest crafting MUST occur physically at a CraftingTable via WorkstationSession,
+        // never remotely in 0-tick player inventory space! Only genuine 2x2 Log -> Planks conversion runs here.
         return craftedAny;
     }
 
@@ -1273,35 +1267,6 @@ public final class TechTreePlanner {
     }
 
     /**
-     * Automatically equips newly forged or looted higher-tier armor pieces onto HEAD/CHEST/LEGS/FEET.
-     */
-    public static void autoEquipArmorUpgrades(AgentPlayer bot) {
-        Inventory inv = bot.getInventory();
-        for (int i = 0; i < 36; i++) {
-            ItemStack cand = inv.getItem(i);
-            if (cand.isEmpty()) continue;
-            Equippable eq = cand.get(DataComponents.EQUIPPABLE);
-            if (eq == null) continue;
-            EquipmentSlot slot = eq.slot();
-            if (slot != EquipmentSlot.HEAD && slot != EquipmentSlot.CHEST
-                && slot != EquipmentSlot.LEGS && slot != EquipmentSlot.FEET) {
-                continue;
-            }
-            ItemStack current = bot.getItemBySlot(slot);
-            if (armorTierScore(cand) > armorTierScore(current)) {
-                ItemStack prev = current.copy();
-                bot.setItemSlot(slot, cand.copyWithCount(1));
-                cand.shrink(1);
-                if (!prev.isEmpty()) {
-                    if (!inv.add(prev)) bot.drop(prev, false);
-                }
-                AgentTelemetryProbe.record("AUTONOMY", "EQUIP_ARMOR", 0L,
-                    "slot=" + slot.getName() + " item=" + BuiltInRegistries.ITEM.getKey(bot.getItemBySlot(slot).getItem()).getPath());
-            }
-        }
-    }
-
-    /**
      * Data-driven armor tier estimator in [0..6] derived from DataComponents.ATTRIBUTE_MODIFIERS
      * (ARMOR + ARMOR_TOUGHNESS + KNOCKBACK_RESISTANCE) and maxDamage — zero item-ID string prefixes!
      */
@@ -1324,8 +1289,8 @@ public final class TechTreePlanner {
             }
         }
         int maxDmg = stack.getMaxDamage();
-        if (kbRes > 0.0 || toughness >= 2.5 || maxDmg >= 400 && toughness > 0.0) return 6; // Netherite-class
-        if (toughness >= 1.5 || maxDmg >= 350) return 5;                                 // Diamond-class
+        if (kbRes > 0.0 || toughness >= 2.5) return 6;       // Netherite-class (kbRes=0.1, toughness=3.0)
+        if (toughness >= 1.5 || maxDmg >= 350) return 5;     // Diamond-class (toughness=2.0)
         // Normalize slot-specific defense (chestplate=8, legs=6, head/feet=3) into effective protection ratio
         double slotMaxIron = switch (slot) {
             case CHEST -> 6.0;
@@ -1708,42 +1673,6 @@ public final class TechTreePlanner {
             }
         }
         return null;
-    }
-
-    public static boolean hasAnySmeltFuel(Inventory inv) {
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!isUsableFurnaceFuel(st)) continue;
-            if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) return true;
-            if (st.is(ItemTags.PLANKS) && countCarriedTag(inv, ItemTags.PLANKS) >= 2) return true;
-            if (st.is(ItemTags.LOGS_THAT_BURN) && countCarriedTag(inv, ItemTags.LOGS_THAT_BURN) >= 1) return true;
-            if (st.is(Items.STICK) && countCarried(inv, Items.STICK) >= 4) return true;
-        }
-        return false;
-    }
-
-    @Nullable
-    public static net.minecraft.core.BlockPos findNearbyBlock(
-        ServerLevel level, net.minecraft.core.BlockPos origin, int r,
-        java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> pred
-    ) {
-        net.minecraft.core.BlockPos best = null;
-        double bestD = Double.MAX_VALUE;
-        for (int dx = -r; dx <= r; dx += 1) {
-            for (int dy = -4; dy <= 4; dy++) {
-                for (int dz = -r; dz <= r; dz += 1) {
-                    net.minecraft.core.BlockPos p = origin.offset(dx, dy, dz);
-                    if (pred.test(level.getBlockState(p))) {
-                        double d = p.distSqr(origin);
-                        if (d < bestD) {
-                            bestD = d;
-                            best = p.immutable();
-                        }
-                    }
-                }
-            }
-        }
-        return best;
     }
 
     public static int countCarried(Inventory inv, Item item) {

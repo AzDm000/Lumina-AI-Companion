@@ -365,7 +365,11 @@ public final class WorldBeliefStore {
             if (ddx * ddx + ddy * ddy + ddz * ddz <= 4) {
                 BlockPos cachedPos = cached.result();
                 if (cachedPos == null) return null;
-                if (level.hasChunkAt(cachedPos) && matchesKind(level.getBlockState(cachedPos), kind)
+                boolean occupiedConflict = (kind == WorkstationKind.FURNACE_ANY || kind == WorkstationKind.FURNACE_FOOD)
+                    && isFurnaceOccupiedByOther(cachedPos, nowMs)
+                    && (ownedSessionPos == null || !cachedPos.equals(ownedSessionPos));
+                if (!occupiedConflict && level.hasChunkAt(cachedPos)
+                    && matchesKind(level.getBlockState(cachedPos), kind)
                     && hasClaimPermission(bot, kind, cachedPos)) {
                     return cachedPos;
                 }
@@ -428,8 +432,8 @@ public final class WorldBeliefStore {
                     if (!hasClaimPermission(bot, kind, p)) continue;
 
                     boolean isOwned = (ownedSessionPos != null && p.equals(ownedSessionPos))
-                        || homesteadManager.isOwnedSmeltingPos(p)
-                        || p.equals(homesteadManager.getOwnedCraftingTablePos())
+                        || (homesteadManager != null && (homesteadManager.isOwnedSmeltingPos(p)
+                            || p.equals(homesteadManager.getOwnedCraftingTablePos())))
                         || EphemeralBlockTracker.isSelfPlaced(level, p);
 
                     boolean litExterior = live.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
@@ -474,16 +478,5 @@ public final class WorldBeliefStore {
             case LIT_CAMPFIRE -> st.getBlock() instanceof CampfireBlock
                 && st.getOptionalValue(CampfireBlock.LIT).orElse(false);
         };
-    }
-
-    /** Unifies furnace-stock visibility for planning across a list of candidate items. */
-    public int countAvailableOrSmelting(Item item, @Nullable List<TechTreePlanner.SmeltRule> smeltRules) {
-        int total = countAvailable(item) + countInOwnedFurnaces(item);
-        if (smeltRules != null) {
-            for (TechTreePlanner.SmeltRule r : smeltRules) {
-                total += inspectPendingSmelt(item, r.acceptedInputs()).rawInputCount();
-            }
-        }
-        return total;
     }
 }

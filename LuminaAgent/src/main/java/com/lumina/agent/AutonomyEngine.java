@@ -191,7 +191,6 @@ public final class AutonomyEngine {
     private int geologicalDigBestY = Integer.MAX_VALUE;
     @Nullable private BlockPos withdrawNavTarget = null;
     private double withdrawNavBestDist = Double.MAX_VALUE;
-    private final Map<BlockPos, Long> abandonedShaftRegions = new HashMap<>();
     private final Map<Long, Long> recentCaveWaypoints = new HashMap<>();
     private static final long CAVE_SECTOR_COOLDOWN_MS = 120_000L;
 
@@ -2116,7 +2115,7 @@ public final class AutonomyEngine {
 
         // 4. Spatial Geological Prior (Zero X-Ray): pick a clean downward target for unified 0.9m Pathfinder MINE_STAIR_DOWN
         boolean inSub = bot.getController().getWorldView().isSubterranean(level, bot.blockPosition());
-        if ((inSub || !isNearAbandonedShaft(bot.blockPosition())) && !isCaveNodeExcluded(bot.blockPosition(), nowMs)
+        if (!isCaveNodeExcluded(bot.blockPosition(), nowMs)
             && startUnifiedGeologicalDig(level, bot, wanted)) {
             shaftBlockedConsecutiveTicks = 0;
             return;
@@ -2376,10 +2375,10 @@ public final class AutonomyEngine {
                     for (int dy = 0; dy <= 2; dy++) {
                         if (dx == 0 && dz == 0 && dy == 0) continue;
                         BlockPos p = origin.offset(dx, dy, dz);
-                        BlockState st = level.getBlockState(p);
+                        BlockState st = wv.getBelievedState(level, p);
                         if (st.isAir() || st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock) continue;
                         if (!isNaturalCaveRock(st) && !st.is(Blocks.DIRT) && !st.is(Blocks.COARSE_DIRT)) continue;
-                        if (!isExposedToDryAir(level, p)) continue;
+                        if (!isExposedToDryAir(level, wv, p)) continue;
                         if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
                             && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) continue;
                         if (!CompatBridge.canEditClaim(bot, p)) continue;
@@ -2790,23 +2789,28 @@ public final class AutonomyEngine {
         BlockPos best = null;
         double bestScore = -1e9;
 
-        // Spiral outward & strictly enforce SubjectiveWorldView + true LOS (ZERO wall-piercing cave X-Ray!)
+        // Spiral outward & strictly enforce SubjectiveWorldView gate BEFORE reading block state (ZERO cave X-Ray!)
+        int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
         for (int r = 1; r <= radius; r++) {
             if (best != null && r > 8) break;
             for (int dx = -r; dx <= r; dx++) {
+                int wx = ox + dx;
                 for (int dz = -r; dz <= r; dz++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
+                    int wz = oz + dz;
+                    if (!level.hasChunk(wx >> 4, wz >> 4)) continue;
+                    int colSkyY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, wx, wz);
                     for (int dy = -6; dy <= 5; dy++) {
-                        BlockPos p = origin.offset(dx, dy, dz);
-                        BlockState st = level.getBlockState(p);
+                        int wy = oy + dy;
+                        if (!wv.isKnownOrOpenSky(wx, wy, wz, colSkyY)) continue;
+                        mp.set(wx, wy, wz);
+                        BlockState st = wv.getBelievedState(level, mp);
                         if (!matchesMineResource(st, wanted)) continue;
-                        boolean dryExposed = isExposedToDryAir(level, p);
-                        boolean waterExposed = !dryExposed && isExposedToWater(level, p);
+                        boolean dryExposed = isExposedToDryAir(level, wv, mp);
+                        boolean waterExposed = !dryExposed && isExposedToWater(level, wv, mp);
                         if (!dryExposed && !waterExposed) continue;
-                        if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
-                            && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
-                            continue;
-                        }
+                        BlockPos p = mp.immutable();
                         if (!CompatBridge.canEditClaim(bot, p)) continue;
                         if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, p, st)) continue;
                         if (wv.sampleAnthropicPotential(level, p) >= 0.22) continue;
@@ -2844,17 +2848,6 @@ public final class AutonomyEngine {
         return best;
     }
 
-    private boolean isNearAbandonedShaft(BlockPos pos) {
-        long now = System.currentTimeMillis();
-        abandonedShaftRegions.entrySet().removeIf(e -> e.getValue() <= now);
-        for (BlockPos bad : abandonedShaftRegions.keySet()) {
-            double dx = pos.getX() - bad.getX();
-            double dz = pos.getZ() - bad.getZ();
-            if (dx * dx + dz * dz <= 24.0 * 24.0) return true;
-        }
-        return false;
-    }
-
     @Nullable
     private BlockPos findNaturalCaveWaypoint(ServerLevel level, AgentPlayer bot, int radius) {
         BlockPos origin = bot.blockPosition();
@@ -2871,7 +2864,7 @@ public final class AutonomyEngine {
             for (int dy = 2; dy >= -14; dy -= 2) {
                 BlockPos p = origin.offset(dx, dy, dz);
                 if (!level.hasChunkAt(p)) continue;
-                if (isNearAbandonedShaft(p) || isCaveNodeExcluded(p, nowMs)) continue;
+                if (isCaveNodeExcluded(p, nowMs)) continue;
                 // Strictly require SubjectiveWorldView known sector or direct visual line (NO X-Ray to unseen y=50 caves!)
                 if (!wv.isKnownOrOpenSky(level, p.getX(), p.getY(), p.getZ())
                     && !SubjectiveWorldView.hasTrueVisualLine(bot, Vec3.atCenterOf(p))) {
@@ -2905,10 +2898,10 @@ public final class AutonomyEngine {
         return best;
     }
 
-    private static boolean isExposedToDryAir(ServerLevel level, BlockPos pos) {
+    private static boolean isExposedToDryAir(ServerLevel level, @Nullable SubjectiveWorldView wv, BlockPos pos) {
         for (Direction d : Direction.values()) {
             BlockPos nb = pos.relative(d);
-            BlockState adj = level.getBlockState(nb);
+            BlockState adj = wv != null ? wv.getBelievedState(level, nb) : level.getBlockState(nb);
             if (adj.getFluidState().is(net.minecraft.tags.FluidTags.WATER)
                 || adj.getFluidState().is(net.minecraft.tags.FluidTags.LAVA)) {
                 continue;
@@ -2920,10 +2913,10 @@ public final class AutonomyEngine {
         return false;
     }
 
-    private static boolean isExposedToWater(ServerLevel level, BlockPos pos) {
+    private static boolean isExposedToWater(ServerLevel level, @Nullable SubjectiveWorldView wv, BlockPos pos) {
         for (Direction d : Direction.values()) {
             BlockPos nb = pos.relative(d);
-            BlockState adj = level.getBlockState(nb);
+            BlockState adj = wv != null ? wv.getBelievedState(level, nb) : level.getBlockState(nb);
             if (adj.getFluidState().is(net.minecraft.tags.FluidTags.WATER)
                 && adj.getCollisionShape(level, nb).isEmpty()) {
                 return true;
@@ -3930,13 +3923,6 @@ public final class AutonomyEngine {
         return best;
     }
 
-    private static boolean isFullIronOrBetterArmor(AgentPlayer bot) {
-        return TechTreePlanner.armorTierScore(bot.getItemBySlot(EquipmentSlot.HEAD)) >= 4
-            && TechTreePlanner.armorTierScore(bot.getItemBySlot(EquipmentSlot.CHEST)) >= 4
-            && TechTreePlanner.armorTierScore(bot.getItemBySlot(EquipmentSlot.LEGS)) >= 4
-            && TechTreePlanner.armorTierScore(bot.getItemBySlot(EquipmentSlot.FEET)) >= 4;
-    }
-
     /** Selects a plank output matching the bot's carried log species (avoids OAK biome-lock clear-cutting!). */
     private static Item pickBiomePlankTarget(Inventory inv) {
         for (int i = 0; i < 36; i++) {
@@ -4009,19 +3995,6 @@ public final class AutonomyEngine {
         return homesteadOf(bot).getBeliefStore().findUsableWorkstation(
             level, bot, WorldBeliefStore.WorkstationKind.FURNACE_ANY, r, activeSmeltFurnacePos
         );
-    }
-
-    @Nullable
-    private static BlockPos findNearbyDoor(ServerLevel level, BlockPos center, int r) {
-        for (int dx = -r; dx <= r; dx++) {
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dz = -r; dz <= r; dz++) {
-                    BlockPos p = center.offset(dx, dy, dz);
-                    if (level.getBlockState(p).getBlock() instanceof DoorBlock) return p;
-                }
-            }
-        }
-        return null;
     }
 
     static void pickupDropsAroundPublic(ServerLevel level, AgentPlayer bot, BlockPos center, double r) {

@@ -197,48 +197,9 @@ public final class MarginalOpportunityEvaluator {
             : new SlotDisplacement(1.0, -1);
     }
 
-    /** Continuous replacement value in {@code [0.05, 1.0]} for bag eviction competition (1.0 = protected non-evictable). */
+    /** Delegates to unified {@link ItemValuationService#estimateEvictableStackValue}. */
     public static double estimateEvictableStackValue(ItemStack st, int totalCobbleStacks) {
-        if (st == null || st.isEmpty()) return 0.0;
-        var item = st.getItem();
-        if (item instanceof SwordItem || item instanceof PickaxeItem || item instanceof AxeItem
-            || item instanceof ShovelItem || item instanceof ArmorItem
-            || st.is(Items.BOW) || st.is(Items.CROSSBOW) || st.is(Items.TRIDENT) || st.is(Items.SHIELD)
-            || st.is(Items.WATER_BUCKET) || st.is(Items.TOTEM_OF_UNDYING)
-            || st.is(Items.GOLDEN_APPLE) || st.is(Items.ENCHANTED_GOLDEN_APPLE)
-            || st.is(Items.TORCH) || st.is(Items.ENDER_PEARL) || st.isEnchanted()) {
-            return 1.0; // Never evict core equipment or utility essentials
-        }
-        String id = BuiltInRegistries.ITEM.getKey(item).getPath();
-        if (id.contains("diamond") || id.contains("netherite") || id.contains("emerald") || id.contains("ancient_debris")) {
-            return 0.92;
-        }
-        if (id.contains("iron") || id.contains("gold") || id.contains("ender") || id.contains("blaze")) {
-            return 0.56;
-        }
-        if (st.has(net.minecraft.core.component.DataComponents.FOOD) && !st.is(Items.ROTTEN_FLESH)
-            && !st.is(Items.SPIDER_EYE) && !st.is(Items.POISONOUS_POTATO)) {
-            return 0.65; // Preserve real food
-        }
-        if (st.is(Items.BONE) || st.is(Items.ROTTEN_FLESH) || st.is(Items.SPIDER_EYE)
-            || st.is(Items.POISONOUS_POTATO) || st.is(Items.WHEAT_SEEDS) || st.is(Items.BEETROOT_SEEDS)
-            || st.is(Items.FEATHER) || st.is(Items.FLINT) || st.is(Items.STICK)
-            || id.contains("flower") || id.contains("poppy") || id.contains("dandelion")
-            || id.contains("sapling") || id.contains("rotten")) {
-            return 0.08;
-        }
-        if (st.is(Items.DIRT) || st.is(Items.GRAVEL) || st.is(Items.SAND)
-            || st.is(Items.ANDESITE) || st.is(Items.DIORITE) || st.is(Items.GRANITE) || st.is(Items.TUFF)
-            || ((st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)) && totalCobbleStacks >= 2)) {
-            return 0.12;
-        }
-        if ((st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE)) && totalCobbleStacks <= 1) {
-            return 1.0; // Protect final escape/pillar scaffold block stack!
-        }
-        if (st.is(Items.COAL) || st.is(Items.RAW_COPPER) || st.is(Items.REDSTONE) || st.is(Items.LAPIS_LAZULI)) {
-            return 0.28;
-        }
-        return 0.35;
+        return ItemValuationService.estimateEvictableStackValue(st, totalCobbleStacks);
     }
 
     /** Computes equipped + carried kit raw-material equivalent in {@code [0, 33]} for tier {@code "diamond"} or {@code "iron"}. */
@@ -247,17 +208,17 @@ public final class MarginalOpportunityEvaluator {
         double total = 0.0;
         int tierRank = "diamond".equals(tierPrefix) ? 3 : 2; // netherite=4, diamond=3, iron=2
 
-        total += armorRank(bot.getItemBySlot(EquipmentSlot.HEAD)) >= tierRank ? 5.0 : 0.0;
-        total += armorRank(bot.getItemBySlot(EquipmentSlot.CHEST)) >= tierRank ? 8.0 : 0.0;
-        total += armorRank(bot.getItemBySlot(EquipmentSlot.LEGS)) >= tierRank ? 7.0 : 0.0;
-        total += armorRank(bot.getItemBySlot(EquipmentSlot.FEET)) >= tierRank ? 4.0 : 0.0;
+        total += ItemValuationService.armorMaterialRank(bot.getItemBySlot(EquipmentSlot.HEAD)) >= tierRank ? 5.0 : 0.0;
+        total += ItemValuationService.armorMaterialRank(bot.getItemBySlot(EquipmentSlot.CHEST)) >= tierRank ? 8.0 : 0.0;
+        total += ItemValuationService.armorMaterialRank(bot.getItemBySlot(EquipmentSlot.LEGS)) >= tierRank ? 7.0 : 0.0;
+        total += ItemValuationService.armorMaterialRank(bot.getItemBySlot(EquipmentSlot.FEET)) >= tierRank ? 4.0 : 0.0;
 
         boolean hasSword = false, hasPick = false, hasAxe = false, hasShovel = false;
         Inventory inv = bot.getInventory();
         for (int i = 0; i < 36; i++) {
             ItemStack st = inv.getItem(i);
             if (st.isEmpty()) continue;
-            int r = toolRank(st);
+            int r = ItemValuationService.toolMaterialRank(st);
             if (r < tierRank) continue;
             if (st.getItem() instanceof SwordItem) hasSword = true;
             else if (st.getItem() instanceof PickaxeItem) hasPick = true;
@@ -269,24 +230,6 @@ public final class MarginalOpportunityEvaluator {
         if (hasAxe) total += 3.0;
         if (hasShovel) total += 1.0;
         return Math.min(FULL_KIT_RAW_COST, total);
-    }
-
-    private static int armorRank(ItemStack st) {
-        if (st.isEmpty()) return 0;
-        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
-        if (id.startsWith("netherite_")) return 4;
-        if (id.startsWith("diamond_")) return 3;
-        if (id.startsWith("iron_")) return 2;
-        return 1;
-    }
-
-    private static int toolRank(ItemStack st) {
-        if (st.isEmpty()) return 0;
-        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
-        if (id.startsWith("netherite_")) return 4;
-        if (id.startsWith("diamond_")) return 3;
-        if (id.startsWith("iron_")) return 2;
-        return 1;
     }
 
     /**

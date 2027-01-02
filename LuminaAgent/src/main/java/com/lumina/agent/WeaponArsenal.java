@@ -96,54 +96,6 @@ public final class WeaponArsenal {
             if (unbreakable || remainingDurability < 0) return 1.0;
             return UtilityCurves.linear(remainingDurability, 2.0, 20.0) * 0.85 + 0.15;
         }
-
-        /** Exposes this weapon + mode as a normalized Affordance descriptor. */
-        public Affordance toAffordance(WeaponMode mode) {
-            return switch (mode) {
-                case MELEE -> new Affordance.SimpleAffordance(
-                    specKey, Affordance.Category.MELEE,
-                    0.5, 2.4, 4.2,
-                    1.0 / Math.max(0.6, attackSpeed),
-                    kind == WeaponKind.AXE ? 0.9 : 0.0,
-                    UtilityCurves.clamp01(knockback * 0.35),
-                    0.0, 0.0, 0.0,
-                    UtilityCurves.clamp01((baseDamage + sharpness * 0.6 + breach * 0.5) / 14.0)
-                );
-                case SHIELD_BREAK -> new Affordance.SimpleAffordance(
-                    specKey, Affordance.Category.SHIELD_BREAK,
-                    0.5, 2.4, 3.9,
-                    1.0 / Math.max(0.6, attackSpeed),
-                    1.0, 0.1, 0.0, 0.0, 0.0,
-                    UtilityCurves.clamp01((baseDamage + sharpness * 0.6) / 14.0)
-                );
-                case THROW_TRIDENT -> new Affordance.SimpleAffordance(
-                    specKey, Affordance.Category.RANGED,
-                    3.6, 12.0, 26.0,
-                    0.55, 0.0, 0.1, 0.0, 0.0, 0.0,
-                    UtilityCurves.clamp01((8.0 + impaling * 1.5 + channeling * 3.0) / 18.0)
-                );
-                case SHOOT_BOW -> new Affordance.SimpleAffordance(
-                    specKey, Affordance.Category.RANGED,
-                    4.0, 14.0, 36.0,
-                    1.0, 0.0, UtilityCurves.clamp01(punch * 0.4),
-                    0.0, 0.0, 0.0,
-                    UtilityCurves.clamp01((9.0 * (1.0 + (power > 0 ? 0.25 * (power + 1) : 0.0)) + flame * 2.5) / 24.0)
-                );
-                case SHOOT_CROSSBOW -> new Affordance.SimpleAffordance(
-                    specKey, Affordance.Category.RANGED,
-                    charged ? 1.5 : 4.5,
-                    13.0, 34.0,
-                    charged ? 0.05 : Math.max(0.25, 1.25 - 0.25 * quickCharge),
-                    piercing > 0 ? 0.95 : 0.0,
-                    0.0, 0.0, 0.0,
-                    multishot > 0 ? 0.4 : 0.0,
-                    UtilityCurves.clamp01((9.0 + piercing * 1.5 + multishot * 3.5) / 18.0)
-                );
-                case USE_UTILITY -> new Affordance.SimpleAffordance(
-                    specKey, Affordance.Category.CONTROL, 0.5, 4.0, 12.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.5, 0.1
-                );
-            };
-        }
     }
 
     public record WeaponChoice(
@@ -222,11 +174,7 @@ public final class WeaponArsenal {
     }
 
     public static int countEmptyMainSlots(Inventory inv) {
-        int empty = 0;
-        for (int i = 0; i < 36; i++) {
-            if (inv.getItem(i).isEmpty()) empty++;
-        }
-        return empty;
+        return ItemValuationService.countEmptyMainSlots(inv);
     }
 
     public static int staticWeaponScore(ItemStack st) {

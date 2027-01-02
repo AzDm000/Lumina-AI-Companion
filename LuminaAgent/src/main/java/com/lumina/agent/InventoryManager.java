@@ -69,22 +69,6 @@ public final class InventoryManager {
         return -1;
     }
 
-    /**
-     * Fair hotbar-only selector (intended to be called inside a ChannelArbiter MAINHAND callback).
-     * If the item is currently in L2 backpack (9..35), queues a safe-window E-key fetch via LoadoutPrepPlanner
-     * instead of performing a 0-tick WORLD swap or bypassing MOVE/MAINHAND arbitration!
-     */
-    public static int selectItemByKeyword(AgentPlayer bot, String query) {
-        int slot = findItemSlotByKeyword(bot.getInventory(), query);
-        if (slot < 0) return -1;
-        if (slot < 9) {
-            bot.getInventory().selected = slot;
-            return slot;
-        }
-        bot.getController().getLoadoutPrep().requestSlotFetch(slot);
-        return -1;
-    }
-
     public static int findWaterBucketInHotbar(Inventory inv) {
         for (int i = 0; i < 9; i++) {
             if (inv.getItem(i).is(Items.WATER_BUCKET)) return i;
@@ -226,21 +210,5 @@ public final class InventoryManager {
 
     public static int weaponScore(ItemStack st) {
         return WeaponArsenal.staticWeaponScore(st);
-    }
-
-    private static int findSpareHotbarSlot(Inventory inv, int preferred) {
-        // First look for an empty hotbar slot
-        for (int i = 0; i < 9; i++) {
-            if (inv.getItem(i).isEmpty()) return i;
-        }
-        // Avoid overwriting slot 0 (weapon)
-        return Math.max(1, Math.min(8, preferred));
-    }
-
-    private static void swapSlots(Inventory inv, int a, int b) {
-        if (a == b) return;
-        ItemStack tmp = inv.getItem(a).copy();
-        inv.setItem(a, inv.getItem(b).copy());
-        inv.setItem(b, tmp);
     }
 }

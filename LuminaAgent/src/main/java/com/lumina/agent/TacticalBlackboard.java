@@ -710,17 +710,6 @@ public final class TacticalBlackboard {
         }
     }
 
-    public Vec3 consumeSidestepPulse() {
-        if (System.currentTimeMillis() - lastSidestepPulseMs < 400L) {
-            return sidestepPulseDir;
-        }
-        return Vec3.ZERO;
-    }
-
-    public static boolean isFrontalToBot(AgentPlayer bot, Vec3 targetEye) {
-        return SubjectiveWorldView.classifyVisionCone(bot, targetEye) == 2;
-    }
-
     public static boolean isCommandInvisibleNaked(LivingEntity le) {
         MobEffectInstance inv = le.getEffect(MobEffects.INVISIBILITY);
         if (inv == null) return false;

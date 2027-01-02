@@ -310,6 +310,7 @@ const BASE_TOOLS = [
           desc: { type: 'string', description: '目标描述' },
           maxSec: { type: 'integer', description: '超时熔断秒数（默认90）' },
           autoStopOnResolve: { type: 'boolean', description: '达成/熔断时是否自动停手/停步并转向目标（默认true）' },
+          isSpar: { type: 'boolean', description: '是否为友好切磋/决斗契约（true 表示允许与对方切磋）' },
           successWhen: {
             type: 'object',
             description: '达成条件谓词：type 可选 SPOTTED_ENTITY / NEAR_VISIBLE / REACH_POS / PLAYER_MOVED / PLAYER_HOLDING / HP_BELOW / ENTITY_DEFEATED / NO_HOSTILES_NEAR / ITEM_COUNT / TIME_OF_DAY',

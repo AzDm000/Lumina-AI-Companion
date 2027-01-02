@@ -644,6 +644,7 @@ public final class BridgeServer {
                 g.desc = getStr(msg, "desc", "");
                 g.maxSec = getInt(msg, "maxSec", 90);
                 g.autoStopOnResolve = getBool(msg, "autoStopOnResolve", true);
+                g.isSpar = getBool(msg, "isSpar", false);
                 g.onSuccessHint = getStr(msg, "onSuccessHint", "");
                 g.onAbortHint = getStr(msg, "onAbortHint", "");
                 if (msg.has("successWhen") && msg.get("successWhen").isJsonObject()) {

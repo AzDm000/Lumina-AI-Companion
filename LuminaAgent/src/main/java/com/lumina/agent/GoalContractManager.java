@@ -45,6 +45,7 @@ public final class GoalContractManager {
         @Nullable public PredicateSpec abortWhen;
         public int maxSec = 90;
         public boolean autoStopOnResolve = true;
+        public boolean isSpar = false;
         public String onSuccessHint = "";
         public String onAbortHint = "";
         public long createdAtMs = System.currentTimeMillis();
@@ -87,6 +88,7 @@ public final class GoalContractManager {
 
     public boolean hasActiveSparGoal() {
         for (GoalContract g : activeGoals) {
+            if (g.isSpar) return true;
             String low = (g.id + " " + g.desc).toLowerCase();
             if (low.contains("spar") || low.contains("pvp") || low.contains("切磋") || low.contains("duel")) {
                 return true;
@@ -163,6 +165,7 @@ public final class GoalContractManager {
                 }
             }
         }
+        BridgeServer.bumpStateSeq();
         BridgeServer.emitGoalResolvedEvent(bot, g.id, g.desc, status, reason, hint);
     }
 
@@ -223,7 +226,7 @@ public final class GoalContractManager {
                 if (e instanceof LivingEntity le && le.isAlive()) {
                     TacticalBlackboard.EntityBelief b = bot.getController().getTacticalBlackboard().getBelief(le.getUUID());
                     if (b != null) {
-                        double estHp = b.estimatedHpRatio() * 20.0;
+                        double estHp = b.estimatedHpRatio() * Math.max(1.0, le.getMaxHealth());
                         yield estHp <= threshold;
                     }
                 }

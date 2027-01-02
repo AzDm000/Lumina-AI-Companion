@@ -166,7 +166,7 @@ public final class ExpeditionEconomics {
         for (int i = 0; i < 36; i++) {
             ItemStack st = inv.getItem(i);
             if (st.isEmpty()) continue;
-            if (HomesteadManager.isSafeQualityFood(level, st)) {
+            if (ItemValuationService.isSafeQualityFood(level, st)) {
                 var fp = st.get(DataComponents.FOOD);
                 if (fp != null) foodNutr += fp.nutrition() * st.getCount();
             }
@@ -197,7 +197,7 @@ public final class ExpeditionEconomics {
         }
         double armorScore = UtilityCurves.clamp01((armorSum / 4.0) / 4.0);
         double combatScore = 0.50 * armorScore + 0.30 * UtilityCurves.clamp01(bestWeaponTier / 2.5) + 0.20 * (hasShield ? 1.0 : 0.0);
-        int emptySlots = HomesteadManager.countEmptyMainSlots(inv);
+        int emptySlots = ItemValuationService.countEmptyMainSlots(inv);
 
         return computeReadiness(
             profile, foodNutr, effectivePickDurability, logEquiv, torchEquiv,
@@ -229,9 +229,9 @@ public final class ExpeditionEconomics {
         boolean hasAnyBucket = TechTreePlanner.countCarried(inv, Items.WATER_BUCKET) > 0
             || TechTreePlanner.countCarried(inv, Items.BUCKET) > 0;
 
-        ironNeed += 3.0 * gearMissingOrWearFactor(bestPick, 3, toolTierInt(bestPick));
-        ironNeed += 2.0 * gearMissingOrWearFactor(bestSword, 3, toolTierInt(bestSword));
-        ironNeed += 3.0 * gearMissingOrWearFactor(bestAxe, 3, toolTierInt(bestAxe));
+        ironNeed += 3.0 * gearMissingOrWearFactor(bestPick, 3, ItemValuationService.toolTierInt(bestPick));
+        ironNeed += 2.0 * gearMissingOrWearFactor(bestSword, 3, ItemValuationService.toolTierInt(bestSword));
+        ironNeed += 3.0 * gearMissingOrWearFactor(bestAxe, 3, ItemValuationService.toolTierInt(bestAxe));
         if (!hasShield) ironNeed += 1.0;
         if (!hasAnyBucket) ironNeed += 3.0;
 
@@ -264,7 +264,7 @@ public final class ExpeditionEconomics {
         for (int i = 0; i < 36; i++) {
             ItemStack st = inv.getItem(i);
             if (!st.isEmpty() && clazz.isInstance(st.getItem())) {
-                int t = toolTierInt(st);
+                int t = ItemValuationService.toolTierInt(st);
                 if (t > bestTier) {
                     bestTier = t;
                     best = st;
@@ -272,16 +272,5 @@ public final class ExpeditionEconomics {
             }
         }
         return best;
-    }
-
-    private static int toolTierInt(@Nullable ItemStack st) {
-        if (st == null || st.isEmpty()) return 0;
-        String id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
-        if (id.startsWith("netherite_")) return 5;
-        if (id.startsWith("diamond_")) return 4;
-        if (id.startsWith("iron_")) return 3;
-        if (id.startsWith("stone_")) return 2;
-        if (id.startsWith("wooden_") || id.startsWith("golden_")) return 1;
-        return 0;
     }
 }

@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.Blocks;
@@ -1453,5 +1454,42 @@ class RefactorConvergenceInvariantsTest {
             "Moving >16m away from last scan origin must refresh fishing spot scan");
         assertTrue(FishingSession.shouldRescanFishingSpot(t0, cavePos, null, cavePos, t0 + 12_500L),
             "Expired 12s TTL must refresh fishing spot scan");
+    }
+
+    @Test
+    void round4SingleSourceValuationAndGoalContractInvariants() {
+        // 1. ItemValuationService single source of truth agrees with HomesteadManager & MarginalOpportunityEvaluator
+        assertEquals(2, ItemValuationService.toolTierInt(new ItemStack(Items.STONE_PICKAXE)));
+        assertEquals(3, ItemValuationService.toolTierInt(new ItemStack(Items.IRON_PICKAXE)));
+        assertEquals(4, ItemValuationService.toolTierInt(new ItemStack(Items.DIAMOND_PICKAXE)));
+        assertEquals(5, ItemValuationService.toolTierInt(new ItemStack(Items.NETHERITE_PICKAXE)));
+        assertEquals(1, ItemValuationService.toolMaterialRank(new ItemStack(Items.STONE_PICKAXE)));
+        assertEquals(2, ItemValuationService.toolMaterialRank(new ItemStack(Items.IRON_PICKAXE)));
+        assertEquals(3, ItemValuationService.toolMaterialRank(new ItemStack(Items.DIAMOND_PICKAXE)));
+        assertEquals(2, ItemValuationService.armorMaterialRank(new ItemStack(Items.IRON_HELMET)));
+        assertEquals(2, ItemValuationService.armorMaterialRank(new ItemStack(Items.IRON_CHESTPLATE)));
+        assertEquals(3, ItemValuationService.armorMaterialRank(new ItemStack(Items.DIAMOND_HELMET)));
+        assertEquals(3, ItemValuationService.armorMaterialRank(new ItemStack(Items.DIAMOND_CHESTPLATE)));
+        assertEquals(3, ItemValuationService.armorMaterialRank(new ItemStack(Items.DIAMOND_LEGGINGS)));
+        assertEquals(4, ItemValuationService.armorMaterialRank(new ItemStack(Items.NETHERITE_HELMET)));
+        assertEquals(4, ItemValuationService.armorMaterialRank(new ItemStack(Items.NETHERITE_CHESTPLATE)));
+        assertEquals(
+            ItemValuationService.estimateEvictableStackValue(new ItemStack(Items.DIAMOND_BLOCK), 1),
+            MarginalOpportunityEvaluator.estimateEvictableStackValue(new ItemStack(Items.DIAMOND_BLOCK), 1),
+            1e-9
+        );
+        assertTrue(ItemValuationService.estimateEvictableStackValue(new ItemStack(Items.DIAMOND_BLOCK), 2) >= 0.90,
+            "Diamond blocks must never be classified as low-value eviction clutter");
+
+        // 2. GoalContractManager explicit isSpar boolean works even without magic keywords in desc/id
+        GoalContractManager gcm = new GoalContractManager();
+        GoalContractManager.GoalContract spar = new GoalContractManager.GoalContract();
+        spar.id = "custom_match_1";
+        spar.desc = "friendly match";
+        spar.isSpar = true;
+        gcm.register(null, spar);
+        assertTrue(gcm.hasActiveSparGoal(), "Explicit isSpar=true must mark spar goal without keyword matching");
+        assertTrue(gcm.cancel("custom_match_1"));
+        assertFalse(gcm.hasActiveSparGoal());
     }
 }

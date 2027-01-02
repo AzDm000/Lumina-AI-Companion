@@ -796,44 +796,33 @@ public final class FoodProvisioner {
     @Nullable
     private static BlockPos findNearestRipeBerry(ServerLevel level, AgentPlayer bot, int radius, Map<BlockPos, Long> blacklist) {
         BlockPos origin = bot.blockPosition();
+        SubjectiveWorldView wv = bot.getController().getWorldView();
+        int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
-        for (BlockPos p : BlockPos.betweenClosed(origin.offset(-radius, -3, -radius), origin.offset(radius, 3, radius))) {
-            BlockState st = level.getBlockState(p);
-            if (st.getBlock() instanceof SweetBerryBushBlock && st.getValue(SweetBerryBushBlock.AGE) >= 2) {
-                if (blacklist.containsKey(p)) continue;
-                double d = p.distSqr(origin);
-                if (d < bestDist && findSafeAdjacentStand(level, p) != null) {
-                    bestDist = d;
-                    best = p.immutable();
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        for (int dx = -radius; dx <= radius; dx++) {
+            int wx = ox + dx;
+            for (int dz = -radius; dz <= radius; dz++) {
+                int wz = oz + dz;
+                if (!level.hasChunk(wx >> 4, wz >> 4)) continue;
+                int colSkyY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, wx, wz);
+                for (int dy = -3; dy <= 3; dy++) {
+                    int wy = oy + dy;
+                    if (!wv.isKnownOrOpenSky(wx, wy, wz, colSkyY)) continue;
+                    mp.set(wx, wy, wz);
+                    BlockState st = wv.getBelievedState(level, mp);
+                    if (st.getBlock() instanceof SweetBerryBushBlock && st.getValue(SweetBerryBushBlock.AGE) >= 2) {
+                        if (blacklist.containsKey(mp)) continue;
+                        double d = mp.distSqr(origin);
+                        if (d < bestDist && findSafeAdjacentStand(level, mp) != null) {
+                            bestDist = d;
+                            best = mp.immutable();
+                        }
+                    }
                 }
             }
         }
         return best;
-    }
-
-    private interface ItemPred {
-        boolean test(ItemStack st);
-    }
-
-    private static int countMatching(Inventory inv, ItemPred pred) {
-        int total = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && pred.test(st)) total += st.getCount();
-        }
-        return total;
-    }
-
-    private static void consumeMatching(Inventory inv, ItemPred pred, int needed) {
-        int rem = needed;
-        for (int i = 0; i < 36 && rem > 0; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && pred.test(st)) {
-                int take = Math.min(rem, st.getCount());
-                st.shrink(take);
-                rem -= take;
-            }
-        }
     }
 }

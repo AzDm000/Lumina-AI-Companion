@@ -74,10 +74,6 @@ public final class PerceptionQueue {
     /** Drains all events whose perceptual latency has elapsed and updates perceived state cache. */
     public List<PerceivedEvent> drainReady(long nowMs) {
         List<PerceivedEvent> ready = null;
-        while (!queue.isEmpty() && queue.peekFirst().deliverAtMs() <= nowMs) {
-            // Note: queue may be slightly out of order due to frontal vs blind delays; scan cleanly
-            break;
-        }
         if (!queue.isEmpty()) {
             var it = queue.iterator();
             while (it.hasNext()) {

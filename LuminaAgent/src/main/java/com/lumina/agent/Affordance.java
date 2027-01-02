@@ -36,17 +36,6 @@ public interface Affordance {
         AIM_TARGET_BALLISTIC
     }
 
-    /**
-     * Reserved terrain-mutation action flags.
-     * TODO: PvP block breaking/cover placement is intentionally disabled in current scope;
-     * enable and wire through SensitiveAuditManager when extending PvP terrain destruction.
-     */
-    enum TerrainAction {
-        NONE,
-        BREAK_BLOCK,
-        PLACE_COVER
-    }
-
     String id();
     Category category();
     double minRange();
@@ -60,7 +49,6 @@ public interface Affordance {
     double controlValue();
     double burstValue();
     default UsePolicy usePolicy() { return UsePolicy.AIM_TARGET_BALLISTIC; }
-    default TerrainAction terrainAction() { return TerrainAction.NONE; }
 
     /** Evaluates normalized utility [0, 1] for this affordance in the given combat context. */
     static double scoreUtility(Affordance a, double dist, double selfHpRatio, double enemyShieldBias, boolean needEscape, boolean needHeal) {

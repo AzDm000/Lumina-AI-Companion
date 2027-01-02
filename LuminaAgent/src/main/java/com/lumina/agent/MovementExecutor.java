@@ -1510,45 +1510,6 @@ public final class MovementExecutor {
         arbiter.submit(channel, priority, lockTicks, owner, claimsUseItem, action);
     }
 
-    private static void ensureMatchingToolInHotbar(AgentPlayer bot, BlockState state) {
-        var inv = bot.getInventory();
-        java.util.function.Predicate<ItemStack> pred = null;
-        if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_PICKAXE)) {
-            pred = s -> s.getItem() instanceof net.minecraft.world.item.PickaxeItem;
-        } else if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_AXE)) {
-            pred = s -> s.getItem() instanceof net.minecraft.world.item.AxeItem;
-        } else if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_SHOVEL)) {
-            pred = s -> s.getItem() instanceof net.minecraft.world.item.ShovelItem;
-        }
-        if (pred == null) return;
-        for (int i = 0; i < 9; i++) {
-            if (pred.test(inv.getItem(i))) return; // Already in L1 hotbar!
-        }
-        int bestL2 = -1;
-        double bestTier = -1.0;
-        for (int i = 9; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (pred.test(st)) {
-                double t = HomesteadManager.toolTierScore(st);
-                if (t > bestTier) {
-                    bestTier = t;
-                    bestL2 = i;
-                }
-            }
-        }
-        if (bestL2 >= 9) {
-            HomesteadManager.promoteToHotbar(inv, bestL2);
-        }
-    }
-
-    private static int findAnyBuildingBlock(AgentPlayer bot) {
-        for (int i = 0; i < 9; i++) {
-            ItemStack st = bot.getInventory().getItem(i);
-            if (!st.isEmpty() && st.getItem() instanceof BlockItem) return i;
-        }
-        return -1;
-    }
-
     private void pruneFailedWaypoints(long nowTick) {
         failedWaypoints.entrySet().removeIf(e -> e.getValue() <= nowTick);
     }

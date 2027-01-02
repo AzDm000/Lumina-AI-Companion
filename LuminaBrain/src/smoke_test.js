@@ -101,11 +101,16 @@ try {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-// 5. Verify S1 <-> S2 fieldWorkstations snapshot integration & admin-batch isolation in Brain
+// 5. Verify S1 <-> S2 fieldWorkstations, social cues, combatSlim & admin-batch isolation in Brain
 const indexSrc = fs.readFileSync(new URL('./index.js', import.meta.url), 'utf8');
 assert.ok(indexSrc.includes('st.fieldWorkstations'), 'LuminaBrain state formatter must render S1 fieldWorkstations');
+assert.ok(indexSrc.includes('e.social'), 'LuminaBrain state formatter must render S1 nearby[].social');
+assert.ok(indexSrc.includes('combatSlim'), 'combatTacticalMode must use slim state formatting');
+assert.equal(indexSrc.includes('creeperSwelling'), false, 'Legacy creeperSwelling drift field must be removed');
 assert.ok(indexSrc.includes('const playerBatch = batch.filter(m => !m.isAdmin)'), 'flushAmbientQueue must isolate PLAYER and ADMIN batches');
 assert.ok(indexSrc.includes('unknown_tool:'), 'Unknown tool calls must return ok=false rather than silent ok=true');
+const deepseekSrc = fs.readFileSync(new URL('./deepseek.js', import.meta.url), 'utf8');
+assert.ok(deepseekSrc.includes('isSpar'), 'register_goal tool schema must expose explicit isSpar boolean');
 
 // 6. Verify MemoryStore preserves corrupt JSON backup and protects builtin tactic from FIFO eviction
 const tmpCorrupt = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-brain-corrupt-'));

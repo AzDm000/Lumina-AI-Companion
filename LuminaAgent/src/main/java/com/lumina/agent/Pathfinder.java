@@ -851,7 +851,9 @@ public final class Pathfinder {
                         if (mine.mineTicks() <= 90 && MovementPhysics.canSafelyBreakWithoutDestroyingOre(obstacle, mine)) {
                             double startup = cur.usedMutation ? 0.0 : MovementPhysics.MUTATION_MODE_STARTUP_PENALTY;
                             double anthroPenalty = miningAnthroPenalty(phi);
-                            double lightBonus = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, frontFeet) * 0.4;
+                            double lightBonus = (wv == null || wv.isKnownOrOpenSky(level, frontFeet.getX(), frontFeet.getY(), frontFeet.getZ()))
+                                ? level.getBrightness(net.minecraft.world.level.LightLayer.SKY, frontFeet) * 0.4
+                                : 0.0;
                             double stepCost = Math.max(6.0, startup + mine.mineTicks() + MovementPhysics.WALK_ONE_BLOCK_COST + anthroPenalty - lightBonus);
                             pushNeighbor(cur, nx, nz, frontFeet.getY(), StepType.MINE_THROUGH, 0, false, FallMitigation.Strategy.NONE,
                                 frontFeet.immutable(), null, mine.bestToolSlot(), false, true, stepCost, goal, goalSurf, open, bestG, closed);
@@ -900,7 +902,9 @@ public final class Pathfinder {
                                 // Tier 1 only runs AFTER Tier 0 proved no walk-around path exists; use lean startup tax for vertical goals
                                 double startup = cur.usedMutation ? 0.0 : 8.0;
                                 double anthroPenalty = miningAnthroPenalty(phi);
-                                double lightBonus = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, destFeet) * 0.6;
+                                double lightBonus = (wv == null || wv.isKnownOrOpenSky(level, destFeet.getX(), destFeet.getY(), destFeet.getZ()))
+                                    ? level.getBrightness(net.minecraft.world.level.LightLayer.SKY, destFeet) * 0.6
+                                    : 0.0;
                                 double stepCost = Math.max(8.0, startup + mineTicks * 0.65 + MovementPhysics.JUMP_ONE_BLOCK_COST
                                     + MovementPhysics.WALK_ONE_BLOCK_COST + anthroPenalty - lightBonus);
                                 pushNeighbor(cur, nx, nz, destFeet.getY(), StepType.MINE_STAIR_UP, 0, false, FallMitigation.Strategy.NONE,

@@ -953,70 +953,14 @@ public final class HomesteadManager {
     // L1 / L2 / L3 Valuation & Deposit / Withdraw Economics
     // =========================================================================
 
-    /**
-     * Data-driven item rarity/value estimator using Minecraft 1.21.4 DataComponents
-     * (RARITY, ENCHANTMENTS, TOOL, EQUIPPABLE, ATTRIBUTE_MODIFIERS, FOOD, maxDamage) — zero string-prefix hacks!
-     */
+    /** Delegates to single source of truth {@link ItemValuationService#itemRarityValue(ItemStack)}. */
     public static double itemRarityValue(ItemStack stack) {
-        if (stack.isEmpty()) return 0.0;
-        double val = 0.15;
-
-        // 1. Official Rarity component (EPIC/RARE/UNCOMMON) + Enchantment glow
-        Rarity rarity = stack.getRarity();
-        if (rarity == Rarity.EPIC) val = Math.max(val, 22.0);
-        else if (rarity == Rarity.RARE) val = Math.max(val, 14.0);
-        else if (rarity == Rarity.UNCOMMON) val = Math.max(val, 8.5);
-        if (stack.isEnchanted()) val += 4.5;
-
-        // 2. Equipable armor & weapons/tools derived directly from physical attributes & durability
-        int armorTier = TechTreePlanner.armorTierScore(stack);
-        if (armorTier >= 6) val = Math.max(val, 22.0);
-        else if (armorTier >= 5) val = Math.max(val, 16.0);
-        else if (armorTier >= 4) val = Math.max(val, 6.5);
-        else if (armorTier >= 2) val = Math.max(val, 3.0);
-
-        if (stack.has(DataComponents.TOOL) || stack.getItem() instanceof SwordItem || stack.getItem() instanceof TridentItem) {
-            double tt = toolTierScore(stack);
-            if (tt >= 5.0) val = Math.max(val, 22.0);
-            else if (tt >= 4.0) val = Math.max(val, 16.0);
-            else if (tt >= 3.0) val = Math.max(val, 6.5);
-            else if (tt >= 2.0) val = Math.max(val, 1.8);
-        }
-
-        // 3. Key survival, storage & compact mineral resources via ItemTags / DataComponents
-        if (stack.is(Items.NETHERITE_BLOCK)) val = Math.max(val, 60.0);
-        else if (stack.is(Items.DIAMOND_BLOCK)) val = Math.max(val, 45.0);
-        else if (stack.is(Items.EMERALD_BLOCK)) val = Math.max(val, 32.0);
-        else if (stack.is(Items.IRON_BLOCK) || stack.is(Items.GOLD_BLOCK) || stack.is(Items.SHULKER_BOX)
-            || BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath().endsWith("_shulker_box")) val = Math.max(val, 18.0);
-        else if (stack.is(Items.NETHERITE_INGOT) || stack.is(Items.NETHERITE_SCRAP) || stack.is(Items.ANCIENT_DEBRIS)) val = Math.max(val, 22.0);
-        else if (stack.is(Items.DIAMOND)) val = Math.max(val, 12.0);
-        else if (stack.is(Items.TOTEM_OF_UNDYING) || stack.is(Items.GOLDEN_APPLE)) val = Math.max(val, 9.0);
-        else if (stack.is(Items.EMERALD) || stack.is(Items.ENDER_PEARL) || stack.is(Items.BLAZE_ROD)
-            || stack.is(Items.GHAST_TEAR) || stack.is(Items.OBSIDIAN)) val = Math.max(val, 5.0);
-        else if (stack.is(Items.IRON_INGOT)) val = Math.max(val, 2.6);
-        else if (stack.is(Items.RAW_IRON) || stack.is(Items.GOLD_INGOT) || stack.is(Items.RAW_GOLD)) val = Math.max(val, 2.2);
-        else if (stack.has(DataComponents.FOOD)) val = Math.max(val, 0.85);
-        else if (stack.is(ItemTags.COALS) || stack.is(ItemTags.ARROWS)) val = Math.max(val, 0.55);
-        return val;
+        return ItemValuationService.itemRarityValue(stack);
     }
 
-    /**
-     * L2 -> L3 Deposit Utility:
-     * U_deposit(i) = Pi_inv * w_bulk(i) + w_surplus(i) - tau_distrust * V_rarity_norm(i)
-     * When tau_distrust spikes after a theft, high-rarity items get U_deposit < 0 so she keeps
-     * iron ingots, diamonds, and golden apples safely on her own body (L2 RAM)!
-     */
+    /** Delegates to single source of truth {@link ItemValuationService#evaluateDepositUtility}. */
     public static double evaluateDepositUtility(ItemStack stack, double invFullness, double trustDeficit) {
-        if (stack.isEmpty()) return -1.0;
-        double rarity = itemRarityValue(stack);
-        double rarityNorm = Math.min(1.8, rarity / 7.5);
-        boolean bulkMaterial = rarity < 2.0 && (stack.getItem() instanceof BlockItem
-            || stack.is(Items.COBBLESTONE) || stack.is(Items.COBBLED_DEEPSLATE)
-            || stack.is(Items.DIRT) || stack.is(ItemTags.PLANKS) || stack.is(ItemTags.LOGS));
-        double bulkWeight = bulkMaterial ? 0.85 : 0.45;
-        double stackFill = (double) stack.getCount() / Math.max(1, stack.getMaxStackSize());
-        return invFullness * bulkWeight + 0.22 * stackFill - trustDeficit * rarityNorm * 1.15;
+        return ItemValuationService.evaluateDepositUtility(stack, invFullness, trustDeficit);
     }
 
     /**
@@ -1056,261 +1000,34 @@ public final class HomesteadManager {
         return depositableStacks >= 3;
     }
 
-    /** Protects active L1 weapons, best tools, shield, MLG bucket, torches, and personal rations from L3 eviction. */
+    /** Delegates to single source of truth {@link ItemValuationService#computeEssentialCarrySlots}. */
     public static Set<Integer> computeEssentialCarrySlots(AgentPlayer bot) {
-        Inventory inv = bot.getInventory();
-        Set<Integer> keep = new HashSet<>();
-        int bestSword = -1, bestAxe = -1, bestPick = -1, bestShovel = -1, bestRanged = -1, bestTrident = -1, shield = -1, waterBucket = -1, emptyBucket = -1, rod = -1;
-        double swordScore = -1, axeScore = -1, pickScore = -1, shovelScore = -1, rangedScore = -1, tridentScore = -1, shieldScore = -1, rodScore = -1;
-        int keptFoodNutr = 0, keptTorches = 0, keptBlocks = 0, keptArrows = 0, keptPearls = 0, keptWind = 0;
-
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.isEmpty()) continue;
-            Item it = st.getItem();
-            if (it instanceof SwordItem) {
-                double sc = InventoryManager.weaponScore(st);
-                if (sc > swordScore) { swordScore = sc; bestSword = i; }
-            } else if (it instanceof AxeItem) {
-                double sc = InventoryManager.weaponScore(st);
-                if (sc > axeScore) { axeScore = sc; bestAxe = i; }
-            } else if (it instanceof TridentItem) {
-                double sc = InventoryManager.weaponScore(st);
-                if (sc > tridentScore) { tridentScore = sc; bestTrident = i; }
-            } else if (it instanceof PickaxeItem) {
-                double sc = toolTierScore(st) * 10.0 + (st.isEnchanted() ? 3.0 : 0.0)
-                    + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 0.0);
-                if (sc > pickScore) { pickScore = sc; bestPick = i; }
-            } else if (it instanceof net.minecraft.world.item.ShovelItem) {
-                double sc = toolTierScore(st) * 10.0 + (st.isEnchanted() ? 3.0 : 0.0);
-                if (sc > shovelScore) { shovelScore = sc; bestShovel = i; }
-            } else if (it instanceof BowItem || it instanceof CrossbowItem) {
-                double sc = (it instanceof BowItem ? 10.0 : 9.5) + (st.isEnchanted() ? 5.0 : 0.0)
-                    + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 0.0);
-                if (sc > rangedScore) { rangedScore = sc; bestRanged = i; }
-            } else if (it instanceof ShieldItem) {
-                double sc = (st.isEnchanted() ? 5.0 : 0.0)
-                    + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 1.0);
-                if (sc > shieldScore) { shieldScore = sc; shield = i; }
-            } else if (st.is(Items.WATER_BUCKET) && waterBucket < 0) {
-                waterBucket = i;
-            } else if (st.is(Items.BUCKET) && emptyBucket < 0) {
-                emptyBucket = i;
-            } else if (it instanceof FishingRodItem) {
-                double sc = (st.isEnchanted() ? 5.0 : 0.0)
-                    + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 1.0);
-                if (sc > rodScore) { rodScore = sc; rod = i; }
-            } else if (st.is(Items.TORCH) && keptTorches < 24) {
-                keep.add(i);
-                keptTorches += st.getCount();
-            } else if (st.is(ItemTags.ARROWS) && keptArrows < 128) {
-                keep.add(i);
-                keptArrows += st.getCount();
-            } else if (st.is(Items.ENDER_PEARL) && keptPearls < 16) {
-                keep.add(i);
-                keptPearls += st.getCount();
-            } else if (st.is(Items.WIND_CHARGE) && keptWind < 64) {
-                keep.add(i);
-                keptWind += st.getCount();
-            } else if (st.is(Items.GOLDEN_APPLE) || st.is(Items.ENCHANTED_GOLDEN_APPLE) || st.is(Items.TOTEM_OF_UNDYING)) {
-                keep.add(i);
-            } else if (isSafeQualityFood(bot.serverLevel(), st) && keptFoodNutr < 96) {
-                var fp = st.get(DataComponents.FOOD);
-                if (fp != null && fp.nutrition() >= 4) {
-                    keep.add(i);
-                    keptFoodNutr += fp.nutrition() * st.getCount();
-                }
-            } else if (it instanceof BlockItem bi && keptBlocks < 32
-                && (st.is(Items.COBBLESTONE) || st.is(Items.DIRT) || st.is(ItemTags.PLANKS))
-                && bi.getBlock().defaultBlockState().isSolidRender()) {
-                keep.add(i);
-                keptBlocks += st.getCount();
-            }
-        }
-        if (bestSword >= 0) keep.add(bestSword);
-        if (bestAxe >= 0) keep.add(bestAxe);
-        if (bestTrident >= 0) keep.add(bestTrident);
-        if (bestPick >= 0) keep.add(bestPick);
-        if (bestShovel >= 0) keep.add(bestShovel);
-        if (bestRanged >= 0) keep.add(bestRanged);
-        if (shield >= 0) keep.add(shield);
-        if (waterBucket >= 0) keep.add(waterBucket);
-        else if (emptyBucket >= 0) keep.add(emptyBucket);
-        if (rod >= 0) keep.add(rod);
-
-        // Precursor Food Protection: when ready-to-eat rations are low (<96 nutr), protect cookable raw meat/fish
-        // (raw beef, pork, mutton, cod, salmon, potato) by their expected cooked nutrition so L2 never evicts them!
-        if (keptFoodNutr < 96) {
-            for (int i = 0; i < 36 && keptFoodNutr < 96; i++) {
-                if (keep.contains(i)) continue;
-                ItemStack st = inv.getItem(i);
-                if (isCookableRawFood(bot.serverLevel(), st)) {
-                    var fp = st.get(DataComponents.FOOD);
-                    int estCookedNutr = fp != null ? Math.max(5, fp.nutrition() * 2) : 6;
-                    keep.add(i);
-                    keptFoodNutr += estCookedNutr * st.getCount();
-                }
-            }
-        }
-        return keep;
+        return ItemValuationService.computeEssentialCarrySlots(bot);
     }
 
-    /**
-     * Generalized L2 Backpack Cache Replacement Policy:
-     * When all 36 main slots are full (and L3 chest storage isn't yet available or immediate capacity is needed
-     * to accept a harvested log/sapling/ore or a crafted output like planks/chest), evicts the single lowest
-     * Marginal Retention Value slot (true clutter like rotten_flesh/spider_eye/flowers first, then redundant
-     * excess stacks such as a 7th stack of spectral arrows or 2nd water bucket, never irreplaceable uniques).
-     */
+    /** Delegates to single source of truth {@link ItemValuationService#ensureL2CapacityFor}. */
     public static boolean ensureL2CapacityFor(AgentPlayer bot, @Nullable ItemStack neededOrIncoming) {
-        Inventory inv = bot.getInventory();
-        if (neededOrIncoming != null && !neededOrIncoming.isEmpty()) {
-            if (AutonomyEngine.canInventoryAccept(inv, neededOrIncoming)) return true;
-        } else {
-            if (countEmptyMainSlots(inv) >= 1) return true;
-        }
-
-        Set<Integer> essential = computeEssentialCarrySlots(bot);
-        Map<Item, Integer> itemStackCounts = new HashMap<>();
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty()) {
-                itemStackCounts.merge(st.getItem(), 1, Integer::sum);
-            }
-        }
-
-        int bestEvictSlot = -1;
-        double lowestKeepValue = Double.MAX_VALUE;
-        for (int i = 0; i < 36; i++) {
-            if (essential.contains(i)) continue;
-            ItemStack st = inv.getItem(i);
-            if (st.isEmpty() || st.isEnchanted()) continue;
-            if (neededOrIncoming != null && !neededOrIncoming.isEmpty() && st.is(neededOrIncoming.getItem())) continue;
-            if (isProtectedProjectMaterial(st)) continue;
-
-            int stacksOfSame = itemStackCounts.getOrDefault(st.getItem(), 1);
-            double rarity = itemRarityValue(st);
-            // Raw cookable meat/fish are smelting precursors (worth ~cooked food value), never throw before junk/surplus!
-            if (isCookableRawFood(bot.serverLevel(), st)) {
-                rarity = Math.max(rarity, 1.35);
-            }
-            // Never auto-evict irreplaceable high-tier items or unique mid-high valuables
-            if (rarity >= 9.0) continue;
-            if (rarity >= 4.5 && stacksOfSame <= 1) continue;
-
-            double fillFactor = 0.35 + 0.65 * ((double) st.getCount() / Math.max(1, st.getMaxStackSize()));
-            double redundancyDiscount = stacksOfSame >= 2 ? (1.0 / (stacksOfSame * stacksOfSame)) : 1.0;
-            double junkBias = isLowValueClutter(st) ? -3.0 : 0.0;
-            double keepValue = rarity * fillFactor * redundancyDiscount + junkBias;
-
-            if (keepValue < lowestKeepValue) {
-                lowestKeepValue = keepValue;
-                bestEvictSlot = i;
-            }
-        }
-
-        if (bestEvictSlot >= 0 && lowestKeepValue < 1.8) {
-            return InventoryManager.dropSlotAsEvictedTrash(bot, bestEvictSlot);
-        }
-        return false;
+        return ItemValuationService.ensureL2CapacityFor(bot, neededOrIncoming);
     }
 
-    private static boolean isProtectedProjectMaterial(ItemStack st) {
-        return st.is(ItemTags.LOGS) || st.is(ItemTags.PLANKS) || st.is(ItemTags.SAPLINGS)
-            || st.is(Items.CHEST) || st.is(Items.BARREL) || st.is(Items.CRAFTING_TABLE)
-            || st.is(Items.FURNACE) || st.is(Items.BLAST_FURNACE) || st.is(Items.SMOKER)
-            || st.is(Items.CAMPFIRE) || st.is(Items.TORCH)
-            || st.is(Items.IRON_ORE) || st.is(Items.DEEPSLATE_IRON_ORE)
-            || st.is(Items.RAW_IRON) || st.is(Items.IRON_INGOT) || st.is(Items.DIAMOND)
-            || st.is(Items.COAL) || st.is(Items.CHARCOAL)
-            || st.getItem() instanceof BedItem
-            || (st.getItem() instanceof BlockItem bi && bi.getBlock() instanceof DoorBlock);
-    }
-
-    /** Excludes negative-effect / rotten / raw foods so rotten_flesh (nutrition=4!) is NEVER mistaken for ready rations. */
+    /** Delegates to single source of truth {@link ItemValuationService#isSafeQualityFood}. */
     public static boolean isSafeQualityFood(ServerLevel level, ItemStack st) {
-        if (st.isEmpty() || !st.has(DataComponents.FOOD)) return false;
-        if (st.is(Items.ROTTEN_FLESH) || st.is(Items.SPIDER_EYE) || st.is(Items.POISONOUS_POTATO)
-            || st.is(Items.PUFFERFISH) || st.is(Items.CHORUS_FRUIT) || st.is(Items.SUSPICIOUS_STEW)) {
-            return false;
-        }
-        return !FoodProvisioner.isRawCookable(level, st);
+        return ItemValuationService.isSafeQualityFood(level, st);
     }
 
-    /** True for raw meat/fish/potatoes that can be smelted into quality cooked rations (never rotten/poisonous). */
+    /** Delegates to single source of truth {@link ItemValuationService#isCookableRawFood}. */
     public static boolean isCookableRawFood(ServerLevel level, ItemStack st) {
-        if (st.isEmpty() || !st.has(DataComponents.FOOD)) return false;
-        if (st.is(Items.ROTTEN_FLESH) || st.is(Items.SPIDER_EYE) || st.is(Items.POISONOUS_POTATO)
-            || st.is(Items.PUFFERFISH)) {
-            return false;
-        }
-        return FoodProvisioner.isRawCookable(level, st);
+        return ItemValuationService.isCookableRawFood(level, st);
     }
 
+    /** Delegates to single source of truth {@link ItemValuationService#isLowValueClutter}. */
     public static boolean isLowValueClutter(ItemStack st) {
-        return st.is(Items.ROTTEN_FLESH) || st.is(Items.SPIDER_EYE) || st.is(Items.POISONOUS_POTATO)
-            || st.is(Items.WHEAT_SEEDS) || st.is(Items.BEETROOT_SEEDS) || st.is(Items.PUMPKIN_SEEDS)
-            || st.is(Items.MELON_SEEDS)
-            || (st.getItem() instanceof BlockItem bi && bi.getBlock().defaultBlockState().is(BlockTags.FLOWERS))
-            || st.is(Items.DEAD_BUSH)
-            || st.is(Items.SHORT_GRASS) || st.is(Items.TALL_GRASS) || st.is(Items.FERN)
-            || st.is(Items.LILY_PAD) || st.is(Items.POPPY) || st.is(Items.DANDELION)
-            || (st.is(Items.SUGAR_CANE) && st.getCount() <= 8)
-            || (st.is(Items.SWEET_BERRIES) && st.getCount() <= 48);
+        return ItemValuationService.isLowValueClutter(st);
     }
 
-    /**
-     * Data-driven tool/weapon tier estimator in [0.5, 5.0] derived purely from Minecraft 1.21.4
-     * DataComponents (TOOL mining speed rules, ATTRIBUTE_MODIFIERS attack damage, maxDamage,
-     * and fire-resistance / harvest capability) — zero item-ID string-prefix matching!
-     */
+    /** Delegates to single source of truth {@link ItemValuationService#toolTierScore}. */
     public static double toolTierScore(ItemStack st) {
-        if (st.isEmpty()) return 0.5;
-        int maxDmg = st.getMaxDamage();
-
-        // 1. Mining tool capability via DataComponents.TOOL (speed + obsidian/diamond/iron harvest legality + durability)
-        Tool tool = st.get(DataComponents.TOOL);
-        if (tool != null) {
-            if (st.getItem() instanceof net.minecraft.world.item.ShearsItem) return 1.5;
-            boolean canHarvestObsidian = st.isCorrectToolForDrops(Blocks.OBSIDIAN.defaultBlockState());
-            boolean canHarvestDiamond = st.isCorrectToolForDrops(Blocks.DIAMOND_ORE.defaultBlockState());
-            boolean canHarvestIron = st.isCorrectToolForDrops(Blocks.IRON_ORE.defaultBlockState());
-            if (canHarvestObsidian || maxDmg >= 1800) {
-                return maxDmg >= 1800 ? 5.0 : 4.0;
-            }
-            if (canHarvestDiamond || maxDmg >= 1200) return maxDmg >= 1200 ? 4.0 : 3.0;
-            // Stone pickaxe harvests iron_ore (tier 2.0, maxDmg=131), whereas Iron tools have maxDmg >= 250!
-            if (canHarvestIron) return maxDmg >= 245 ? 3.0 : 2.0;
-
-            float maxRuleSpeed = tool.defaultMiningSpeed();
-            for (Tool.Rule r : tool.rules()) {
-                if (r.speed().isPresent()) maxRuleSpeed = Math.max(maxRuleSpeed, r.speed().get());
-            }
-            if (maxDmg >= 1800) return 5.0;
-            if (maxDmg >= 1200) return 4.0;
-            if (maxDmg >= 245) return 3.0;
-            if (maxDmg >= 100 && maxRuleSpeed >= 3.5f) return 2.0;
-            if (maxDmg >= 25) return 1.0;
-        }
-
-        // 2. Melee weapons (Swords / Axes / Tridents) via DataComponents.ATTRIBUTE_MODIFIERS + durability
-        ItemAttributeModifiers mods = st.get(DataComponents.ATTRIBUTE_MODIFIERS);
-        if (mods != null) {
-            double atkBonus = 0.0;
-            for (var entry : mods.modifiers()) {
-                if (entry.attribute().equals(Attributes.ATTACK_DAMAGE)) {
-                    atkBonus += entry.modifier().amount();
-                }
-            }
-            if (atkBonus >= 2.0) {
-                if (maxDmg >= 1800) return 5.0;
-                if (maxDmg >= 1200 || atkBonus >= 7.5) return 4.0;
-                if (maxDmg >= 200 || atkBonus >= 5.5) return 3.0;
-                if (maxDmg >= 100 || atkBonus >= 4.5) return 2.0;
-                return 1.0;
-            }
-        }
-        return 0.5;
+        return ItemValuationService.toolTierScore(st);
     }
 
     // =========================================================================
@@ -1714,52 +1431,6 @@ public final class HomesteadManager {
             if (container.getItem(s).isEmpty()) return false;
         }
         return true;
-    }
-
-    public synchronized int depositSurplusIntoOpenedChest(AgentPlayer bot, Container container) {
-        BlockPos cp = getOwnedChestPos();
-        return depositSurplusIntoOpenedStorage(bot, cp, container);
-    }
-
-    public synchronized int depositSurplusIntoOpenedStorage(AgentPlayer bot, @Nullable BlockPos cp, Container container) {
-        Inventory inv = bot.getInventory();
-        Set<Integer> keepSlots = computeEssentialCarrySlots(bot);
-        double fullness = CompanionDirector.computeInventoryFullnessPressure(bot);
-        double distrust = DATA.storageTrustDeficit;
-        int movedStacks = 0;
-        boolean hitFullOnSurplus = false;
-
-        for (int i = 0; i < 36; i++) {
-            if (keepSlots.contains(i)) continue;
-            ItemStack st = inv.getItem(i);
-            if (st.isEmpty()) continue;
-            if (evaluateDepositUtility(st, Math.max(0.55, fullness), distrust) <= 0.15) continue;
-            if (insertIntoContainer(container, st)) {
-                movedStacks++;
-            }
-            if (!st.isEmpty()) {
-                hitFullOnSurplus = true;
-            }
-        }
-        if (distrust >= 0.45) {
-            rescueValuablesFromCompromisedChest(bot, container);
-        }
-        container.setChanged();
-        if (cp != null) {
-            syncOpenedStorageLedger(cp, container);
-        } else {
-            syncOpenedChestLedger(container);
-        }
-        if (hitFullOnSurplus && selectBestDepositStoragePos(cp != null ? Set.of(cp) : Set.of()) == null) {
-            storageOverflowDetected = true;
-        } else if (!hitFullOnSurplus && getBelievedStorageOccupancy() < 0.78) {
-            storageOverflowDetected = false;
-        }
-        if (movedStacks > 0) {
-            AgentTelemetryProbe.record("HOMESTEAD", "L3_DEPOSIT", 500L,
-                "stacks=" + movedStacks + " occ=" + String.format("%.2f", getBelievedStorageOccupancy()) + " distrust=" + String.format("%.2f", distrust));
-        }
-        return movedStacks;
     }
 
     public synchronized int withdrawItemFromOpenedChest(AgentPlayer bot, Container container, Item target, int countNeeded) {
@@ -4181,11 +3852,7 @@ public final class HomesteadManager {
     }
 
     public static int countEmptyMainSlots(Inventory inv) {
-        int empty = 0;
-        for (int i = 0; i < 36; i++) {
-            if (inv.getItem(i).isEmpty()) empty++;
-        }
-        return empty;
+        return ItemValuationService.countEmptyMainSlots(inv);
     }
 
     public static int findShellBlockSlot(Inventory inv) {

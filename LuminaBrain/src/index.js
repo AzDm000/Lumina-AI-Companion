@@ -179,7 +179,7 @@ function isDirectMention(text) {
   return false;
 }
 
-function summarizeState(st) {
+function summarizeState(st, { combatSlim = false } = {}) {
   if (!st || !st.online) return '当前状态: 离线/休眠';
   const nearbyStr = (st.nearby || [])
     .slice(0, 8)
@@ -198,8 +198,9 @@ function summarizeState(st) {
       if (e.swinging) tags.push('挥手');
       if (e.riding) tags.push(`乘:${e.riding}`);
       if (e.lookingAtMe) tags.push('看着我');
-      if (e.imminentExplosion || e.creeperSwelling) tags.push('即将爆炸!');
+      if (e.imminentExplosion) tags.push('即将爆炸!');
       if (e.hpBand) tags.push(`状态:${e.hpBand}`);
+      if (e.social) tags.push(`社交:${e.social}`);
       if (e.habits) tags.push(`习惯:${e.habits}`);
       return `${e.name}(${tags.join(',')}, ${e.dist}m, ${e.x},${e.y},${e.z})`;
     })
@@ -208,6 +209,13 @@ function summarizeState(st) {
   const invStr = Object.entries(invObj).slice(0, 28).map(([k, v]) => `${k}x${v}`).join(', ') || '空';
   const eq = st.equipped || {};
   const equipStr = `头=${eq.head || 'none'}, 胸=${eq.chest || 'none'}, 腿=${eq.legs || 'none'}, 脚=${eq.feet || 'none'}, 主手=${eq.mainHand || 'none'}, 副手=${eq.offhand || st.offhand || 'none'}`;
+  const gridStr = st.egocentricGrid ? `\n${st.egocentricGrid}` : '';
+  const combatMeta = (st.goal === 'COMBAT' || st.goal === 'FLEE')
+    ? ` | 战斗姿态=${st.combatStance || 'DUEL_TRADE'}(敌意图:${st.opponentIntent || 'NEUTRAL'}, 包围度:${st.encirclement ?? 0}, 盲区:${st.blindRatio ?? 0}, 突围口:${st.weakestDir || 'N'})`
+    : '';
+  if (combatSlim) {
+    return `位置=${st.dimension}(${st.x},${st.y},${st.z}) HP=${st.hp}/${st.maxHp} 饱食=${st.food} 行为=${st.goal}${combatMeta}${st.riding ? ` 骑乘=${st.riding}` : ''}\n当前穿戴与手持=[${equipStr}] | 方块=${st.solidBlocks ?? 0} | 食物=${st.hasFood ? '有' : '无'}\n附近实体=[${nearbyStr || '无'}]${gridStr}`;
+  }
   const droppedStr = (st.droppedItems || [])
     .slice(0, 6)
     .map(d => `${d.item}x${d.count}(${d.dist}m, ${d.x},${d.y},${d.z})`)
@@ -215,10 +223,6 @@ function summarizeState(st) {
   const goalsStr = (st.activeGoals || [])
     .map(g => `[${g.id}: ${g.desc} (${g.elapsedSec}/${g.maxSec}s)]`)
     .join('; ');
-  const gridStr = st.egocentricGrid ? `\n${st.egocentricGrid}` : '';
-  const combatMeta = (st.goal === 'COMBAT' || st.goal === 'FLEE')
-    ? ` | 战斗姿态=${st.combatStance || 'DUEL_TRADE'}(敌意图:${st.opponentIntent || 'NEUTRAL'}, 包围度:${st.encirclement ?? 0}, 盲区:${st.blindRatio ?? 0}, 突围口:${st.weakestDir || 'N'})`
-    : '';
   const l3Obj = st.believedHomeChest || {};
   const l3Str = Object.entries(l3Obj).map(([k, v]) => `${k}x${v}`).join(', ');
   const furnObj = st.believedHomeFurnace || {};
@@ -318,11 +322,14 @@ async function runDecisionTurn({ triggerLabel, userPrompt, isAdminTurn = false, 
   const startedAt = Date.now();
   const turnFingerprint = computeStateFingerprint(latestState);
   try {
-    const recentStr = memory.formatRecentChatWithTimeMarkers(12);
+    const recentStr = combatTacticalMode ? '' : memory.formatRecentChatWithTimeMarkers(12);
+    const memContext = combatTacticalMode
+      ? ''
+      : memory.formatPromptContext(focusPlayers);
 
     const contextBlock = [
-      `【当前世界感知】\n${summarizeState(latestState)}`,
-      memory.formatPromptContext(focusPlayers),
+      `【当前世界感知】\n${summarizeState(latestState, { combatSlim: combatTacticalMode })}`,
+      memContext,
       recentStr ? `【近期对话与自身动作】\n${recentStr}` : ''
     ].filter(Boolean).join('\n\n');
 
@@ -757,8 +764,9 @@ bridge.on('event', ev => {
     return;
   }
 
-  if (ev.type === 'state') {
-    applyState(ev);
+  if (ev.type === 'state' || ev.type === 'combat_end') {
+    if (ev.state) applyState(ev.state);
+    else if (ev.type === 'state') applyState(ev);
     return;
   }
 
@@ -972,7 +980,7 @@ bridge.on('event', ev => {
       return;
     }
     const actionNames = new Set([
-      'stuck', 'unreachable', 'passive_move', 'task_inefficient', 'player_moving_away',
+      'passive_move', 'player_moving_away',
       'hungry_no_food', 'pvp_low_supply', 'journey_completed', 'co_ride_mismatch',
       'surprise_intrusion', 'surprise_blocked', 'unseen_harassment', 'social_cue',
       'dimension_arrived', 'travel_blocked_by_claim',
