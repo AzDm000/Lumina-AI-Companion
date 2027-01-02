@@ -371,10 +371,12 @@ public final class EphemeralBlockTracker {
             if (!dim.equals(e.dimension)) continue;
 
             BlockPos p = e.pos();
-            double maxRecallDist = e.isWorkstation() ? 56.0 : 40.0;
-            double distSq = bot.blockPosition().distSqr(p);
-            if (distSq > maxRecallDist * maxRecallDist) {
-                if (!e.isWorkstation() && now - e.placedAtMs > 90_000L) {
+            double maxRecallDist = e.isWorkstation() ? 56.0 : 64.0;
+            double dx = bot.getX() - (p.getX() + 0.5);
+            double dz = bot.getZ() - (p.getZ() + 0.5);
+            double horizDistSq = dx * dx + dz * dz;
+            if (horizDistSq > maxRecallDist * maxRecallDist) {
+                if (!e.isWorkstation() && now - e.placedAtMs > 720_000L) {
                     if (toDrop == null) toDrop = new ArrayList<>();
                     toDrop.add(e);
                 }
@@ -411,7 +413,7 @@ public final class EphemeralBlockTracker {
             // Never break a temporary block if a player subsequently built a non-ephemeral block on top of it!
             BlockPos above = p.above();
             BlockState aboveState = level.getBlockState(above);
-            if (!aboveState.isAir() && !isTrackedAt(dim, above)) {
+            if (!aboveState.isAir() && !isTrackedAt(dim, above) && !isSelfPlaced(level, above)) {
                 if (toDrop == null) toDrop = new ArrayList<>();
                 toDrop.add(e);
                 continue;

@@ -318,9 +318,9 @@ public final class MovementPhysics {
         double bestCost = Double.POSITIVE_INFINITY;
 
         boolean inTightCrisis = bot.getController().isInTightMeleeCrisis();
-        int maxSlot = inTightCrisis ? 9 : 36;
+        double lambdaWood = estimateCarriedWoodShadowPrice(inv);
         Set<Item> seenBlockItems = new HashSet<>();
-        for (int slot = 0; slot < maxSlot; slot++) {
+        for (int slot = 0; slot < 36; slot++) {
             ItemStack st = inv.getItem(slot);
             if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
             if (!seenBlockItems.add(st.getItem())) continue;
@@ -367,19 +367,25 @@ public final class MovementPhysics {
                 continue;
             }
 
-            // Economic + Time Cost across L1+L2 TERRAIN_BLOCK logical slot (small +2 tick swap overhead for L2)
+            // Unified Shadow-Priced Scaffold SSOT across ALL 36 slots (NEVER blind to L2 cobble!)
             double actionTicks = PILLAR_STEP_PENALTY / Math.min(1.0, gainY);
+            TechTreePlanner.ScaffoldUpgradeRule scafUpg = TechTreePlanner.getScaffoldUpgrade(level, st.getItem());
             double econTicks;
-            TechTreePlanner.ScaffoldUpgradeRule scafUpg = !inTightCrisis ? TechTreePlanner.getScaffoldUpgrade(st.getItem()) : null;
-            if (scafUpg != null && scafUpg.rule().outputItem() instanceof BlockItem outBi) {
+            if (!inTightCrisis && scafUpg != null && scafUpg.rule().outputItem() instanceof BlockItem outBi) {
                 BlockState expandedState = outBi.getBlock().defaultBlockState();
-                econTicks = expectedPlacementMaterialCost(bot, level, targetCell, new ItemStack(outBi), expandedState, returnProbability)
-                    + (2.0 / Math.max(1.0, scafUpg.amplificationRatio())) + 1.5;
+                MiningOption outMine = evaluateBestMiningTool(bot, level, targetCell, expandedState);
+                double vOut = computeEffectiveScaffoldMaterialValue(expandedState, lambdaWood, null);
+                econTicks = computeUnifiedScaffoldCost(
+                    vOut + 6.0, outMine.mineTicks(), outMine.willDrop(), returnProbability, slot >= 9, false
+                ) + 6.0;
             } else {
-                econTicks = expectedPlacementMaterialCost(bot, level, targetCell, st, placedState, returnProbability);
+                MiningOption mine = evaluateBestMiningTool(bot, level, targetCell, placedState);
+                double vEff = computeEffectiveScaffoldMaterialValue(placedState, lambdaWood, scafUpg);
+                econTicks = computeUnifiedScaffoldCost(
+                    vEff, mine.mineTicks(), mine.willDrop(), returnProbability, slot >= 9, inTightCrisis
+                );
             }
-            double swapTicks = slot >= 9 ? 2.0 : 0.0;
-            double totalCost = actionTicks + econTicks + swapTicks;
+            double totalCost = actionTicks + econTicks;
             if (totalCost < bestCost) {
                 bestCost = totalCost;
                 best = new PillarPlacementOption(slot, st, targetCell.immutable(), placedState, newTopY, totalCost);
@@ -389,8 +395,8 @@ public final class MovementPhysics {
     }
 
     /**
-     * Evaluates the best TERRAIN_BLOCK slot across 0..35 (L1+L2; 0..8 only during tight melee crisis),
-     * factoring in FallingBlock gravity failure, Expected Irreversible Material Cost, and L2 swap cost.
+     * Evaluates the best TERRAIN_BLOCK slot across ALL 36 slots (L1+L2; crisis pays higher swap cost
+     * instead of blinding L2 cobble!), factoring in FallingBlock gravity failure & Shadow-Priced SSOT.
      */
     public static int selectBestBridgeBlockSlot(
         ServerLevel level, AgentPlayer bot, BlockPos airSupportCell, double returnProbability
@@ -398,11 +404,11 @@ public final class MovementPhysics {
         if (!CompatBridge.canPlaceInClaim(bot, airSupportCell)) return -1;
         var inv = bot.getInventory();
         boolean inTightCrisis = bot.getController().isInTightMeleeCrisis();
-        int maxSlot = inTightCrisis ? 9 : 36;
+        double lambdaWood = estimateCarriedWoodShadowPrice(inv);
         int bestSlot = -1;
         double bestCost = Double.POSITIVE_INFINITY;
         Set<Item> seenBlockItems = new HashSet<>();
-        for (int slot = 0; slot < maxSlot; slot++) {
+        for (int slot = 0; slot < 36; slot++) {
             ItemStack st = inv.getItem(slot);
             if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
             if (!seenBlockItems.add(st.getItem())) continue;
@@ -412,16 +418,22 @@ public final class MovementPhysics {
             if (SensitiveAuditManager.isFragileOrRedstoneFixture(def) || def.hasBlockEntity()) continue;
             if (!def.isCollisionShapeFullBlock(level, airSupportCell)) continue;
 
+            TechTreePlanner.ScaffoldUpgradeRule scafUpg = TechTreePlanner.getScaffoldUpgrade(level, st.getItem());
             double cost;
-            TechTreePlanner.ScaffoldUpgradeRule scafUpg = !inTightCrisis ? TechTreePlanner.getScaffoldUpgrade(st.getItem()) : null;
-            if (scafUpg != null && scafUpg.rule().outputItem() instanceof BlockItem outBi) {
+            if (!inTightCrisis && scafUpg != null && scafUpg.rule().outputItem() instanceof BlockItem outBi) {
                 BlockState expandedDef = outBi.getBlock().defaultBlockState();
-                cost = expectedPlacementMaterialCost(bot, level, airSupportCell, new ItemStack(outBi), expandedDef, returnProbability)
-                    + (2.0 / Math.max(1.0, scafUpg.amplificationRatio())) + 1.5;
+                MiningOption outMine = evaluateBestMiningTool(bot, level, airSupportCell, expandedDef);
+                double vOut = computeEffectiveScaffoldMaterialValue(expandedDef, lambdaWood, null);
+                cost = computeUnifiedScaffoldCost(
+                    vOut + 6.0, outMine.mineTicks(), outMine.willDrop(), returnProbability, slot >= 9, false
+                ) + 6.0;
             } else {
-                cost = expectedPlacementMaterialCost(bot, level, airSupportCell, st, def, returnProbability);
+                MiningOption mine = evaluateBestMiningTool(bot, level, airSupportCell, def);
+                double vEff = computeEffectiveScaffoldMaterialValue(def, lambdaWood, scafUpg);
+                cost = computeUnifiedScaffoldCost(
+                    vEff, mine.mineTicks(), mine.willDrop(), returnProbability, slot >= 9, inTightCrisis
+                );
             }
-            cost += (slot >= 9 ? 2.0 : 0.0);
             if (cost < bestCost) {
                 bestCost = cost;
                 bestSlot = slot;
@@ -430,22 +442,75 @@ public final class MovementPhysics {
         return bestSlot;
     }
 
+    /** Fast O(36) carried wood shadow price lambda_wood in [0, 0.85] for zero-allocation scaffold pricing. */
+    static double estimateCarriedWoodShadowPrice(net.minecraft.world.entity.player.Inventory inv) {
+        double plankEq = 0.0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty()) continue;
+            if (st.is(net.minecraft.tags.ItemTags.LOGS)) plankEq += st.getCount() * 4.0;
+            else if (st.is(net.minecraft.tags.ItemTags.PLANKS)) plankEq += st.getCount();
+        }
+        if (plankEq <= 18.0) return 0.85;
+        return UtilityCurves.clamp01(0.85 * Math.exp(-(plankEq - 18.0) / 28.0));
+    }
+
     /**
-     * Expected Irreversible Material Loss (in equivalent tick units):
-     * C_econ = V_mat * (1 - P_drop * P_return) + T_reclaim * P_return.
-     * Allows placing even a Diamond Block when P_return ~ 0.97 AND an Iron/Diamond Pickaxe is carried,
-     * while forbidding it when carrying only a Stone Pickaxe (P_drop = 0) or fleeing over lava (P_return ~ 0.05)!
+     * Shadow-priced effective scaffold material value V_eff:
+     * - Cave rocks / cobble / dirt: 1.0
+     * - Planks: 10.0 + 18.0 * lambdaWood (always strictly pricier than cobble even across L2 swap!)
+     * - Direct unexpanded DAG-amplifiable parent (e.g. raw Log): r * V_out + 120.0 (never placed over rocks/planks!)
+     */
+    static double computeEffectiveScaffoldMaterialValue(
+        BlockState state, double lambdaWood, @Nullable TechTreePlanner.ScaffoldUpgradeRule directUnexpandedRule
+    ) {
+        double lam = UtilityCurves.clamp01(lambdaWood);
+        double raw = rawIntrinsicMaterialValue(state);
+        String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+        boolean isPlank = state.is(BlockTags.PLANKS) || id.endsWith("_planks");
+        boolean isLog = state.is(BlockTags.LOGS) || id.endsWith("_log") || id.endsWith("_stem") || id.equals("bamboo_block");
+        if (isPlank) {
+            return 10.0 + 18.0 * lam;
+        }
+        if (directUnexpandedRule != null && directUnexpandedRule.rule().outputItem() instanceof BlockItem outBi) {
+            double vOut = computeEffectiveScaffoldMaterialValue(outBi.getBlock().defaultBlockState(), lam, null);
+            return Math.max(raw, directUnexpandedRule.amplificationRatio() * vOut + 120.0);
+        }
+        if (isLog) {
+            double vPlank = 10.0 + 18.0 * lam;
+            return 4.0 * vPlank + 120.0;
+        }
+        return raw;
+    }
+
+    /**
+     * Unified Shadow-Priced Placement Cost (SSOT):
+     * C = V_eff * (1 - pDrop * min(0.65, pRet)) + 0.08 * min(160, mineTicks) * min(0.65, pRet) + C_swap.
+     * Bounds expected recovery at <=0.65 and reclaim time weight at 0.08 so fast-axe mining on planks
+     * NEVER overrides cobblestone/cave-rock material economics!
+     */
+    static double computeUnifiedScaffoldCost(
+        double vEff, double mineTicks, boolean willDrop, double returnProbability, boolean isL2, boolean isCrisis
+    ) {
+        double gammaRet = Math.max(0.0, Math.min(0.65, returnProbability));
+        double pDrop = willDrop ? 1.0 : 0.0;
+        double irreversibleLoss = vEff * (1.0 - pDrop * gammaRet);
+        double reclaimEffort = Math.min(160.0, Math.max(0.0, mineTicks)) * gammaRet * 0.08;
+        double swapCost = isL2 ? (isCrisis ? 4.0 : 1.5) : 0.0;
+        return irreversibleLoss + reclaimEffort + swapCost;
+    }
+
+    /**
+     * Expected Irreversible Material Loss (in equivalent tick units), backed by {@link #computeUnifiedScaffoldCost}.
      */
     public static double expectedPlacementMaterialCost(
         AgentPlayer bot, ServerLevel level, BlockPos pos, ItemStack stack, BlockState placedState, double returnProbability
     ) {
-        double vMat = intrinsicMaterialValue(placedState);
+        double lam = estimateCarriedWoodShadowPrice(bot.getInventory());
+        TechTreePlanner.ScaffoldUpgradeRule upg = TechTreePlanner.getScaffoldUpgrade(level, stack.getItem());
+        double vEff = computeEffectiveScaffoldMaterialValue(placedState, lam, upg);
         MiningOption mine = evaluateBestMiningTool(bot, level, pos, placedState);
-        double pDrop = mine.willDrop() ? 1.0 : 0.0;
-        double pRet = Math.max(0.0, Math.min(0.98, returnProbability));
-        double irreversibleLoss = vMat * (1.0 - pDrop * pRet);
-        double reclaimEffort = Math.min(160.0, mine.mineTicks()) * pRet * 0.35;
-        return irreversibleLoss + reclaimEffort;
+        return computeUnifiedScaffoldCost(vEff, mine.mineTicks(), mine.willDrop(), returnProbability, false, false);
     }
 
     private static double rawIntrinsicMaterialValue(BlockState state) {

@@ -265,6 +265,16 @@ public final class TechTreePlanner {
         return item != null ? PREBAKED_SCAFFOLD_UPGRADE.get(item) : null;
     }
 
+    /** ServerLevel-aware lookup ensuring the recipe/scaffold DAG is indexed before querying. */
+    @Nullable
+    public static ScaffoldUpgradeRule getScaffoldUpgrade(@Nullable ServerLevel level, @Nullable Item item) {
+        if (item == null) return null;
+        if (level != null && !indexed) {
+            ensureIndexed(level);
+        }
+        return PREBAKED_SCAFFOLD_UPGRADE.get(item);
+    }
+
     public static int resolveOrExpandScaffoldSlot(
         ServerLevel level, AgentPlayer bot, int candidateSlot, boolean isEmergency
     ) {

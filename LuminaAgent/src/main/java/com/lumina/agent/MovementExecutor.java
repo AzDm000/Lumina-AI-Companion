@@ -295,7 +295,26 @@ public final class MovementExecutor {
     ) {
         return tickNavigate(
             bot, NavigationGoal.fromLegacy(dest, arriveDist),
-            sprint, allowPlace, allowMine, returnProb, allowParkour, fallMitigation, arbiter
+            sprint, allowPlace, allowMine, returnProb, allowParkour, false, fallMitigation, arbiter
+        );
+    }
+
+    public boolean tickNavigate(
+        AgentPlayer bot,
+        BlockPos dest,
+        double arriveDist,
+        boolean sprint,
+        boolean allowPlace,
+        boolean allowMine,
+        double returnProb,
+        boolean allowParkour,
+        boolean suppressMacroPortal,
+        FallMitigation fallMitigation,
+        ChannelArbiter arbiter
+    ) {
+        return tickNavigate(
+            bot, NavigationGoal.fromLegacy(dest, arriveDist),
+            sprint, allowPlace, allowMine, returnProb, allowParkour, suppressMacroPortal, fallMitigation, arbiter
         );
     }
 
@@ -307,6 +326,23 @@ public final class MovementExecutor {
         boolean allowMine,
         double returnProb,
         boolean allowParkour,
+        FallMitigation fallMitigation,
+        ChannelArbiter arbiter
+    ) {
+        return tickNavigate(
+            bot, navGoal, sprint, allowPlace, allowMine, returnProb, allowParkour, false, fallMitigation, arbiter
+        );
+    }
+
+    public boolean tickNavigate(
+        AgentPlayer bot,
+        NavigationGoal navGoal,
+        boolean sprint,
+        boolean allowPlace,
+        boolean allowMine,
+        double returnProb,
+        boolean allowParkour,
+        boolean suppressMacroPortal,
         FallMitigation fallMitigation,
         ChannelArbiter arbiter
     ) {
@@ -479,7 +515,7 @@ public final class MovementExecutor {
                 // across its full search horizon, we are provably trapped in a non-convex pocket -> immediately
                 // escalate to Layer-2 Topological Portal Routing (skipping nearby <=10m InteractTargets like ceiling ores!).
                 boolean nearbyInteractGoal = (navGoal instanceof NavigationGoal.InteractTarget) && curDestDist <= 10.0;
-                if (macroDetourGoal == null && !miner.isMiningBlock() && !nearbyInteractGoal) {
+                if (!suppressMacroPortal && macroDetourGoal == null && !miner.isMiningBlock() && !nearbyInteractGoal) {
                     double pathEndDist = nextPath.isEmpty()
                         ? curDestDist
                         : Vec3.atBottomCenterOf(nextPath.get(nextPath.size() - 1).pos()).distanceTo(Vec3.atBottomCenterOf(dest));
@@ -566,17 +602,24 @@ public final class MovementExecutor {
             || bot.position().distanceToSqr(lastProgressPos) > 0.035) {
             lastProgressPos = bot.position();
             stepStuckTicks = 0;
-        } else if (++stepStuckTicks > 36) {
-            cancelProgressiveMining(level);
-            long blacklistTtl = curDestDist > 16.0 ? 600L : 220L;
-            failedWaypoints.put(step.pos().immutable(), level.getGameTime() + blacklistTtl);
-            parkourPhase = ParkourPhase.NONE;
-            pillaringMidair = false;
-            repathCooldown = 0;
-            inflightSearch = null;
-            path = Collections.emptyList();
-            stepStuckTicks = 0;
-            return false;
+        } else {
+            boolean slowMutationStep = isPillarStep
+                || step.type() == Pathfinder.StepType.MINE_STAIR_UP
+                || step.type() == Pathfinder.StepType.MINE_STAIR_DOWN
+                || step.type() == Pathfinder.StepType.MINE_THROUGH;
+            int stuckLimit = slowMutationStep ? 72 : 36;
+            if (++stepStuckTicks > stuckLimit) {
+                cancelProgressiveMining(level);
+                long blacklistTtl = curDestDist > 16.0 ? 600L : 220L;
+                failedWaypoints.put(step.pos().immutable(), level.getGameTime() + blacklistTtl);
+                parkourPhase = ParkourPhase.NONE;
+                pillaringMidair = false;
+                repathCooldown = 0;
+                inflightSearch = null;
+                path = Collections.emptyList();
+                stepStuckTicks = 0;
+                return false;
+            }
         }
 
         boolean suspiciousCorner = bot.getController().getWorldView().isInAcousticSuspicionZone(step.pos());
@@ -819,7 +862,11 @@ public final class MovementExecutor {
 
         if (bot.getY() >= targetSurfaceY + 0.02
             && !bot.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(placePos))) {
-            int resolvedSlot = preferredSlot >= 0 ? preferredSlot : LogicalRoleCatalog.findBestTerrainBlockSlot(bot.getInventory());
+            // Live-reselect via SSOT (never blindly trust stale preferredSlot which may hold logs or non-blocks!)
+            int liveSlot = MovementPhysics.selectBestBridgeBlockSlot(level, bot, placePos, 0.85);
+            int resolvedSlot = liveSlot >= 0 ? liveSlot
+                : (preferredSlot >= 0 && LogicalRoleCatalog.isValidTerrainBlock(bot.getInventory().getItem(preferredSlot))
+                    ? preferredSlot : LogicalRoleCatalog.findBestTerrainBlockSlot(bot.getInventory()));
             if (resolvedSlot < 0) {
                 pillaringMidair = false;
                 return PillarStepOutcome.FAILED;
@@ -952,12 +999,15 @@ public final class MovementExecutor {
                         if (!GazeController.isLookAligned(bot, hitPos, 28.0f)) {
                             return; // Wait until gaze turns toward bridge anchor face
                         }
-                        int blockSlot = step.preferredHotbarSlot() >= 0
-                            ? step.preferredHotbarSlot()
-                            : MovementPhysics.selectBestBridgeBlockSlot(level, bot, supportPos, 0.85);
+                        // Always live-select via shadow-priced SSOT (promotes L2 cobble cleanly over L1 logs!)
+                        int blockSlot = MovementPhysics.selectBestBridgeBlockSlot(level, bot, supportPos, 0.85);
+                        if (blockSlot < 0 && step.preferredHotbarSlot() >= 0
+                            && LogicalRoleCatalog.isValidTerrainBlock(bot.getInventory().getItem(step.preferredHotbarSlot()))) {
+                            blockSlot = step.preferredHotbarSlot();
+                        }
                         boolean emergency = bot.getController().isInTightMeleeCrisis();
                         blockSlot = TechTreePlanner.resolveOrExpandScaffoldSlot(level, bot, blockSlot, emergency);
-                        if (blockSlot >= 9 && !emergency) {
+                        if (blockSlot >= 9) {
                             blockSlot = HomesteadManager.promoteToHotbar(bot.getInventory(), blockSlot);
                         }
                         if (blockSlot >= 0 && blockSlot < 9) {

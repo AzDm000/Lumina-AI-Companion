@@ -1255,6 +1255,10 @@ public final class AgentController {
         if (!retainsProgressiveMining(chosen)) {
             movementExecutor.cancelProgressiveMining(bot.serverLevel());
         }
+        // Clear stale A* path/inflightSearch whenever switching into a behavior that does not drive MovementExecutor
+        if (chosen != prevBehavior && !drivesMovementExecutor(chosen)) {
+            movementExecutor.clearPathOnly();
+        }
 
         idleAmbient.onBehaviorChosen(chosen);
 
@@ -1341,6 +1345,18 @@ public final class AgentController {
             || b == ActiveBehavior.FOLLOW
             || b == ActiveBehavior.AUTONOMY
             || b == ActiveBehavior.PILLAR_UP;
+    }
+
+    private static boolean drivesMovementExecutor(ActiveBehavior b) {
+        return b == ActiveBehavior.COMBAT
+            || b == ActiveBehavior.SEEK_LOS
+            || b == ActiveBehavior.GOTO
+            || b == ActiveBehavior.FOLLOW
+            || b == ActiveBehavior.SEARCH_AREA
+            || b == ActiveBehavior.AUTONOMY
+            || b == ActiveBehavior.CLEANUP_FOOTPRINT
+            || b == ActiveBehavior.PICKUP_ITEM
+            || b == ActiveBehavior.FORAGE_FOOD;
     }
 
     static boolean canBreakCeilingForPillar(BlockState ceilSt, MovementPhysics.MiningOption mine) {

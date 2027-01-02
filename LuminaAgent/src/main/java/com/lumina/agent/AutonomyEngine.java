@@ -175,6 +175,7 @@ public final class AutonomyEngine {
     private long escapeExhaustedUntilMs = 0L;
     private boolean escapeDistressSent = false;
     private int escapeBestY = Integer.MIN_VALUE;
+    private int escapeFallReanchors = 0;
     private int escapeStallTicks = 0;
     private int escapeNoClimbTicks = 0;
     private int escapeRecheckTicks = 0;
@@ -346,6 +347,7 @@ public final class AutonomyEngine {
         escapeExhaustedUntilMs = 0L;
         escapeDistressSent = false;
         escapeBestY = Integer.MIN_VALUE;
+        escapeFallReanchors = 0;
         escapeStallTicks = 0;
         escapeNoClimbTicks = 0;
         escapeRecheckTicks = 0;
@@ -372,6 +374,7 @@ public final class AutonomyEngine {
         escapeTriggeredByShaftBlockage = "excavation_unstable_escape".equals(reason);
         escapeBlockedUndergroundPos = escapeTriggeredByShaftBlockage ? bot.blockPosition().immutable() : null;
         escapeBestY = bot.blockPosition().getY();
+        escapeFallReanchors = 0;
         escapeStallTicks = 0;
         escapeNoClimbTicks = 0;
         escapeWaypointPos = null;
@@ -1519,6 +1522,15 @@ public final class AutonomyEngine {
 
         maybePlaceCaveTorch(level, bot, gaze, arbiter);
 
+        // Fall-aware altitude watermark: if knocked/slid >= 3 blocks down a ravine slope, re-anchor escapeBestY
+        // (up to 4 times) so climbing back up registers genuine progress instead of triggering false trapped_distress!
+        if (shouldReanchorEscapeBestY(feet.getY(), escapeBestY, escapeFallReanchors)) {
+            escapeBestY = feet.getY();
+            escapeFallReanchors++;
+            escapeNoClimbTicks = 0;
+            escapeStallTicks = Math.min(escapeStallTicks, 80);
+        }
+
         // Multi-dimensional real progress: altitude climb OR converging toward exit waypoint OR upward mining!
         // Never let sideways digging at constant Y reset escapeStallTicks indefinitely!
         boolean madeProgress = false;
@@ -1547,20 +1559,18 @@ public final class AutonomyEngine {
             escapeStallTicks++;
         }
 
-        // Escalate to Tier C (upward ceiling-break pillar / stair-up + self-supply) when stalled OR >220t with 0 Y gain!
-        if ((escapeStallTicks > 240 || (escapeTierCAttempts == 0 && escapeNoClimbTicks > 220)) && escapeTierCAttempts < 2) {
+        // Escalate to Tier C (true 45-deg staircase + 4 cardinal headings + vertical shaft) when stalled!
+        if ((escapeStallTicks > 240 || (escapeTierCAttempts == 0 && escapeNoClimbTicks > 220)) && escapeTierCAttempts < 5) {
             escapeTierCAttempts++;
             escapeStallTicks = 0;
             escapeNoClimbTicks = 0;
             escapeWaypointPos = null;
             escapeWaypointBestDist = Double.MAX_VALUE;
             escapeSupplyRockPos = null;
-            Direction bestDir = pickLowestAnthropicWildernessHeading(level, bot, feet, true);
-            escapeWaypointPos = bestDir != null
-                ? feet.relative(bestDir, 4).above(8)
-                : feet.above(8);
+            Direction baseDir = pickLowestAnthropicWildernessHeading(level, bot, feet, true);
+            escapeWaypointPos = buildTierCEscapeGoal(feet, baseDir, escapeTierCAttempts);
             escapeWaypointBestDist = bot.position().distanceTo(Vec3.atBottomCenterOf(escapeWaypointPos));
-            escapeWaypointTicks = 240;
+            escapeWaypointTicks = 360;
             AgentTelemetryProbe.record("AUTONOMY", "UNIFIED_ESCAPE_ESCALATE_TIERC", 1_000L,
                 "attempt=" + escapeTierCAttempts + " pos=" + feet.toShortString() + " goal=" + escapeWaypointPos.toShortString());
         }
@@ -1662,21 +1672,42 @@ public final class AutonomyEngine {
                     escapeWaypointTicks = 160;
                 }
             }
-            // Tier C: Geological Frontier Escalation via unified 0.9m 3D Pathfinder (upward skyward goal)
+            // Tier C: Geological Frontier Escalation via unified 0.9m 3D Pathfinder (true 45-deg slope / vertical shaft)
             if (escapeWaypointPos == null) {
                 escapeTierCAttempts = Math.max(1, escapeTierCAttempts);
-                Direction bestDir = pickLowestAnthropicWildernessHeading(level, bot, feet, true);
-                escapeWaypointPos = bestDir != null
-                    ? feet.relative(bestDir, 4).above(8)
-                    : feet.above(8);
-                escapeWaypointTicks = 240;
+                Direction baseDir = pickLowestAnthropicWildernessHeading(level, bot, feet, true);
+                escapeWaypointPos = buildTierCEscapeGoal(feet, baseDir, escapeTierCAttempts);
+                escapeWaypointTicks = 360;
             }
             escapeWaypointBestDist = bot.position().distanceTo(Vec3.atBottomCenterOf(escapeWaypointPos));
         }
 
         boolean allowMut = CompatBridge.canEditClaim(bot, feet) && wv.sampleAnthropicPotential(level, feet) < 0.42;
-        moveExec.tickNavigate(bot, escapeWaypointPos, 1.5, false, allowMut, allowMut, 0.88, true, fallMit, arbiter);
+        boolean suppressMacroPortal = escapeTierCAttempts >= 1;
+        moveExec.tickNavigate(bot, escapeWaypointPos, 1.5, false, allowMut, allowMut, 0.88, true, suppressMacroPortal, fallMit, arbiter);
         return true;
+    }
+
+    /** True when falling >= 3 blocks down a ravine slope should re-anchor escapeBestY (bounded to <=4 re-anchors). */
+    static boolean shouldReanchorEscapeBestY(int currentY, int escapeBestY, int reanchorCount) {
+        return escapeBestY != Integer.MIN_VALUE && currentY <= escapeBestY - 3 && reanchorCount < 4;
+    }
+
+    /**
+     * Rotates Tier-C upward escape headings across all 4 cardinal 45-deg staircases (dx=6, dy=6)
+     * before attempting a vertical ceiling-break pillar shaft on attempt 5.
+     */
+    static BlockPos buildTierCEscapeGoal(BlockPos feet, @Nullable Direction baseDir, int attempt) {
+        if (baseDir == null || attempt >= 5) {
+            return feet.above(8);
+        }
+        Direction dir = switch ((Math.max(1, attempt) - 1) % 4) {
+            case 1 -> baseDir.getClockWise();
+            case 2 -> baseDir.getOpposite();
+            case 3 -> baseDir.getCounterClockWise();
+            default -> baseDir;
+        };
+        return feet.relative(dir, 6).above(6);
     }
 
     /**

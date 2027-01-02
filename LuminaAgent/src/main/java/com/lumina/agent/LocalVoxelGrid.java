@@ -586,7 +586,8 @@ public final class LocalVoxelGrid {
                     double dist = Math.sqrt(origin.distSqr(p));
                     if (dist < 1.2) continue;
                     boolean sky = level != null && level.canSeeSky(p);
-                    double score = (sky ? 30.0 : 0.0) + (wy - origin.getY()) * 3.0 - dist * 0.45;
+                    int chasmGaps = countObservedChasmGaps(origin, wx, wy, wz);
+                    double score = (sky ? 30.0 : 0.0) + (wy - origin.getY()) * 3.0 - dist * 0.45 - chasmGaps * 8.0;
                     if (score > bestScore) {
                         bestScore = score;
                         best = p;
@@ -595,6 +596,28 @@ public final class LocalVoxelGrid {
             }
         }
         return best;
+    }
+
+    /** Counts midair chasm gaps along the observed voxel line from {@code origin} to {@code (tx,ty,tz)}. */
+    private int countObservedChasmGaps(BlockPos origin, int tx, int ty, int tz) {
+        double horiz = Math.hypot(tx - origin.getX(), tz - origin.getZ());
+        int steps = Math.max(2, Math.min(8, (int) Math.ceil(horiz)));
+        int gaps = 0;
+        for (int i = 1; i < steps; i++) {
+            double t = (double) i / steps;
+            int ix = (int) Math.round(origin.getX() + (tx - origin.getX()) * t);
+            int iy = (int) Math.round(origin.getY() + (ty - origin.getY()) * t);
+            int iz = (int) Math.round(origin.getZ() + (tz - origin.getZ()) * t);
+            boolean hasFloor = false;
+            for (int drop = 1; drop <= 3; drop++) {
+                if (getState(ix, iy - drop, iz) == STATE_OCCUPIED) {
+                    hasFloor = true;
+                    break;
+                }
+            }
+            if (!hasFloor) gaps++;
+        }
+        return gaps;
     }
 
     /**

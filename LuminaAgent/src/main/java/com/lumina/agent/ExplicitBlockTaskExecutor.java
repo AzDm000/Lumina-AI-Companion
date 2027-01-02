@@ -582,7 +582,7 @@ final class ExplicitBlockTaskExecutor {
     private boolean tryPlaceBlockAt(BlockPos target, @Nullable String preferredItemId, ChannelArbiter arbiter) {
         ServerLevel level = bot.serverLevel();
         if (!level.getBlockState(target).canBeReplaced() || !CompatBridge.canPlaceInClaim(bot, target)) return false;
-        if (!selectBlockItem(preferredItemId, arbiter)) return false;
+        if (!selectBlockItem(target, preferredItemId, arbiter)) return false;
 
         Direction supportDir = null;
         BlockPos supportPos = null;
@@ -607,23 +607,33 @@ final class ExplicitBlockTaskExecutor {
         return bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit).consumesAction();
     }
 
-    private boolean selectBlockItem(@Nullable String preferredItemId, ChannelArbiter arbiter) {
+    private boolean selectBlockItem(BlockPos targetPos, @Nullable String preferredItemId, ChannelArbiter arbiter) {
         if (preferredItemId != null && !preferredItemId.isBlank()) {
             ResourceLocation rl = ResourceLocation.tryParse(preferredItemId);
             if (rl != null) {
                 Item wanted = BuiltInRegistries.ITEM.getValue(rl);
-                for (int i = 0; i < 9; i++) {
+                for (int i = 0; i < 36; i++) {
                     if (bot.getInventory().getItem(i).is(wanted)) {
-                        arbiter.selectHotbarSlot(bot, i);
-                        return true;
+                        int hot = i >= 9 ? HomesteadManager.promoteToHotbar(bot.getInventory(), i) : i;
+                        if (hot >= 0 && hot < 9) {
+                            arbiter.selectHotbarSlot(bot, hot);
+                            return true;
+                        }
                     }
                 }
             }
         }
-        for (int i = 0; i < 9; i++) {
-            ItemStack stack = bot.getInventory().getItem(i);
-            if (!stack.isEmpty() && stack.getItem() instanceof BlockItem) {
-                arbiter.selectHotbarSlot(bot, i);
+        // Fallback routes strictly through shadow-priced Scaffold SSOT across 0..35 (never grabs raw logs from hotbar!)
+        ServerLevel level = bot.serverLevel();
+        int ssotSlot = MovementPhysics.selectBestBridgeBlockSlot(level, bot, targetPos, 0.85);
+        if (ssotSlot < 0) {
+            ssotSlot = LogicalRoleCatalog.findBestTerrainBlockSlot(bot.getInventory());
+        }
+        if (ssotSlot >= 0) {
+            ssotSlot = TechTreePlanner.resolveOrExpandScaffoldSlot(level, bot, ssotSlot, bot.getController().isInTightMeleeCrisis());
+            int hot = ssotSlot >= 9 ? HomesteadManager.promoteToHotbar(bot.getInventory(), ssotSlot) : ssotSlot;
+            if (hot >= 0 && hot < 9) {
+                arbiter.selectHotbarSlot(bot, hot);
                 return true;
             }
         }

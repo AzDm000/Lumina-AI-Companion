@@ -171,7 +171,7 @@ public final class Pathfinder {
 
     private static final int TIER0_MAX_NODES = 360;
     private static final int TIER0_VERTICAL_BURIED_MAX_NODES = 120;
-    private static final int TIER1_MAX_NODES = 220;
+    private static final int TIER1_MAX_NODES = 300;
     private static final int MAX_DROP_SCAN = 32;
     private static final double MIN_STEP_CLEARANCE = 0.02;
     private static final double MIN_SUPPORT_SPAN = 0.35;
@@ -193,6 +193,7 @@ public final class Pathfinder {
         final int preferredSlot;
         final boolean onTransient;
         final boolean usedMutation;
+        final boolean tier1Upward;
         final int remainingAirTicks;
         final int virtualBlocksUsed;
         final Node parent;
@@ -203,7 +204,7 @@ public final class Pathfinder {
             NodeKey key, double surfaceY, StepType stepType, int gapBlocks, boolean needsRunup,
             FallMitigation.Strategy fallStrategy, @Nullable BlockPos mutatePos,
             @Nullable BlockPos secondaryMutatePos, int preferredSlot,
-            boolean onTransient, boolean usedMutation, int remainingAirTicks, int virtualBlocksUsed,
+            boolean onTransient, boolean usedMutation, boolean tier1Upward, int remainingAirTicks, int virtualBlocksUsed,
             Node parent, double g, double f
         ) {
             this.key = key;
@@ -217,6 +218,7 @@ public final class Pathfinder {
             this.preferredSlot = preferredSlot;
             this.onTransient = onTransient;
             this.usedMutation = usedMutation;
+            this.tier1Upward = tier1Upward;
             this.remainingAirTicks = remainingAirTicks;
             this.virtualBlocksUsed = virtualBlocksUsed;
             this.parent = parent;
@@ -317,15 +319,20 @@ public final class Pathfinder {
             this.goalSurf = resolveGoalSurfaceY(navGoal, queriedGoalSurf);
 
             NodeKey startKey = new NodeKey(sx, sz, quantizeY(startSurf));
-            double startH = heuristic(sx, startSurf, sz, goal.getX(), goalSurf, goal.getZ());
+            boolean upTier1 = tier1 && (goalSurf > startSurf + 1.5);
+            double startH = heuristic(sx, startSurf, sz, goal.getX(), goalSurf, goal.getZ(), upTier1);
             this.startNode = new Node(startKey, startSurf, StepType.WALK, 0, false,
-                FallMitigation.Strategy.NONE, null, null, -1, false, false,
+                FallMitigation.Strategy.NONE, null, null, -1, false, false, upTier1,
                 aquaticProfile.remainingBreathTicks(), 0, null, 0.0, startH);
             this.open.add(startNode);
             this.bestG.put(startKey, 0.0);
             this.bestClosest = startNode;
             this.startGoalDistSq = distSq(sx, startSurf, sz, goal.getX(), goalSurf, goal.getZ());
-            this.bestClosestScore = this.startGoalDistSq;
+            boolean verticalWeighted = (fullCaps.canMineObstacle() || fullCaps.canPillar())
+                && Math.abs(goalSurf - startSurf) >= 2.0;
+            this.bestClosestScore = partialGoalScoreSq(
+                sx - goal.getX(), startSurf - goalSurf, sz - goal.getZ(), verticalWeighted
+            );
             this.nodeLimit = tier1
                 ? TIER1_MAX_NODES
                 : selectTier0NodeBudget(
@@ -372,7 +379,11 @@ public final class Pathfinder {
                 expanded++;
                 nodesThisCall++;
 
-                double dSq = distSq(cur.key.x(), cur.surfaceY, cur.key.z(), goal.getX(), goalSurf, goal.getZ());
+                boolean verticalWeightedGoal = (fullCaps.canMineObstacle() || fullCaps.canPillar())
+                    && Math.abs(goalSurf - startNode.surfaceY) >= 2.0;
+                double dScore = partialGoalScoreSq(
+                    cur.key.x() - goal.getX(), cur.surfaceY - goalSurf, cur.key.z() - goal.getZ(), verticalWeightedGoal
+                );
                 SubjectiveWorldView wv = activeCaps.worldView();
                 // Never halt on a transient surface (Big Dripleaf) or in a non-breathable submerged dead-end
                 // underneath an overwater overhang when the goal itself is not underwater!
@@ -395,8 +406,8 @@ public final class Pathfinder {
                     boolean unsafeSubmergedHalt = !goalInWater
                         && isWater(level, wv, curFeet)
                         && !isWaterBreathPoint(level, wv, curFeet);
-                    if (!unsafeSubmergedHalt && dSq < bestClosestScore) {
-                        bestClosestScore = dSq;
+                    if (!unsafeSubmergedHalt && dScore < bestClosestScore) {
+                        bestClosestScore = dScore;
                         bestClosest = cur;
                     }
                 }
@@ -438,10 +449,10 @@ public final class Pathfinder {
                     }
                 }
 
-                // 2. Diagonal Neighbors
+                // 2. Diagonal Neighbors (supports 45-deg cliff ledges & +1 diagonal jump steps!)
                 for (int[] d : DIAGONAL_DIRS) {
                     expandDiagonal(level, columnCache, cur, curContract, aquaticProfile, cur.key.x() + d[0], cur.key.z() + d[1],
-                        d[0], d[1], goal, goalSurf, activeCaps, avoided, w, h, open, bestG, closed);
+                        d[0], d[1], goal, goalSurf, activeCaps, avoided, w, h, maxJumpUp, jumpApex, open, bestG, closed);
                 }
 
                 // 3. Climbable vertical movement & 3D Volumetric Aquatic Medium expansion
@@ -482,6 +493,9 @@ public final class Pathfinder {
             boolean verticalBuriedGoal = (fullCaps.canMineObstacle() || fullCaps.canPillar())
                 && Math.abs(goalSurf - startNode.surfaceY) >= 2.0;
             boolean hasValidClosest = bestClosest != null && bestClosest != startNode;
+            double bestClosestEuclidSq = hasValidClosest
+                ? distSq(bestClosest.key.x(), bestClosest.surfaceY, bestClosest.key.z(), goal.getX(), goalSurf, goal.getZ())
+                : startGoalDistSq;
 
             // Phase exhausted: accept Optical Frontier ONLY if it meaningfully advances toward goal AND does not
             // discard a substantially closer bestClosest path (e.g., 3-block forest tree canopy overriding 20-block home path).
@@ -494,7 +508,7 @@ public final class Pathfinder {
                 boolean blockedByVerticalGoal = verticalBuriedGoal
                     && !verticalFrontierConverged(startNode.surfaceY, goalSurf, bestFrontier.surfaceY);
                 boolean beatsClosest = shouldPreferFrontierOverClosest(
-                    startGoalDistSq, frontierGoalDistSq, bestClosestScore, hasValidClosest
+                    startGoalDistSq, frontierGoalDistSq, bestClosestEuclidSq, hasValidClosest
                 );
                 if (!blockedByVerticalGoal && beatsClosest && (inTier1 || !hasMutationCaps || advancesGoal)) {
                     result = reconstruct(bestFrontier);
@@ -505,7 +519,7 @@ public final class Pathfinder {
 
             // On long-range (>16m) surface trips, if Tier-0 pure locomotion already made strong progress (>=6m closer),
             // walk that clean partial segment immediately instead of stalling to escalate into Tier-1 world mutation!
-            if (!inTier1 && shouldSkipTier1Escalation(verticalBuriedGoal, startGoalDistSq, bestClosestScore, hasValidClosest)) {
+            if (!inTier1 && shouldSkipTier1Escalation(verticalBuriedGoal, startGoalDistSq, bestClosestEuclidSq, hasValidClosest)) {
                 result = reconstruct(bestClosest);
                 finished = true;
                 return true;
@@ -561,12 +575,18 @@ public final class Pathfinder {
         return Math.abs(tier1Y - goalY) <= Math.abs(tier0Y - goalY) - 0.85;
     }
 
-    /** Right-sized Tier-0 node budget: fast escalation into Tier-1 for nearby buried vertical targets. */
+    /** Right-sized Tier-0 node budget: fast escalation into Tier-1 for buried or high-vertical-delta goals (>=4m). */
     static int selectTier0NodeBudget(boolean canMineObstacle, double startY, double goalY, double startGoalDistSq) {
+        double absDy = Math.abs(goalY - startY);
         boolean localBuriedVertical = canMineObstacle
-            && Math.abs(goalY - startY) >= 2.0
-            && startGoalDistSq <= 144.0;
+            && (absDy >= 4.0 || (absDy >= 2.0 && startGoalDistSq <= 144.0));
         return localBuriedVertical ? TIER0_VERTICAL_BURIED_MAX_NODES : TIER0_MAX_NODES;
+    }
+
+    /** Anisotropic vertical partial goal score: prioritizes genuine elevation climb over flat ravine floor below goal. */
+    static double partialGoalScoreSq(double dx, double dy, double dz, boolean verticalWeighted) {
+        double wDy = verticalWeighted ? (dy * 2.5) : dy;
+        return dx * dx + dz * dz + wDy * wDy;
     }
 
     /** Prevent shallow forest-canopy optical frontiers from discarding substantially closer bestClosest paths. */
@@ -1079,7 +1099,7 @@ public final class Pathfinder {
         AquaticPhysics.AquaticProfile aquaticProfile,
         int nx, int nz, int dx, int dz,
         BlockPos goal, double goalSurf, Capabilities caps, Set<BlockPos> avoided,
-        double w, double h,
+        double w, double h, double maxJumpUp, double jumpApex,
         PriorityQueue<Node> open, Map<NodeKey, Double> bestG, Set<NodeKey> closed
     ) {
         SubjectiveWorldView wv = caps.worldView();
@@ -1087,10 +1107,10 @@ public final class Pathfinder {
         int cz = cur.key.z();
         BlockPos curBlock = BlockPos.containing(cx + 0.5, cur.surfaceY + 0.05, cz + 0.5);
         boolean curInWater = isWater(level, wv, curBlock);
-        double ny = findBestSurfaceCached(level, wv, cache, nx, nz, cur.surfaceY - 1.5, cur.surfaceY + MAX_AUTO_STEP, cur.surfaceY, w, h, caps.botRef());
+        double ny = findBestSurfaceCached(level, wv, cache, nx, nz, cur.surfaceY - 3.05, cur.surfaceY + maxJumpUp, cur.surfaceY, w, h, caps.botRef());
         if (Double.isNaN(ny)) return;
         double dy = ny - cur.surfaceY;
-        if (dy > MAX_AUTO_STEP || dy < -1.5) return;
+        if (dy > maxJumpUp || dy < -3.05) return;
 
         BlockPos landPos = BlockPos.containing(nx + 0.5, ny + 0.05, nz + 0.5);
         boolean landInWater = isWater(level, wv, landPos);
@@ -1109,15 +1129,31 @@ public final class Pathfinder {
         if (landContract.isTransient() && visitedTransientEarlier(cur, nx, nz)) return;
         if (!hasEntityClearance(level, wv, nx + 0.5, ny, nz + 0.5, w, h, caps.botRef())) return;
 
+        // Diagonal jump-up head clearance across takeoff & landing columns (matches cardinal JUMP_STEP physics!)
+        boolean isJumpUp = dy > MAX_AUTO_STEP;
+        double reqHeadTop = isJumpUp
+            ? requiredJumpHeadClearanceY(cur.surfaceY, ny, jumpApex, h)
+            : (Math.max(cur.surfaceY, ny) + h);
+        if (isJumpUp) {
+            if (!hasSweptClearance(level, wv, cx + 0.5, cur.surfaceY + MIN_STEP_CLEARANCE, reqHeadTop, cz + 0.5, w, caps.botRef())) return;
+            if (!hasSweptClearance(level, wv, nx + 0.5, ny + MIN_STEP_CLEARANCE, reqHeadTop, nz + 0.5, w, caps.botRef())) return;
+        }
+
+        // Pure 1.21.4 collision shoulder check: allow 45-deg cliff ledges (>=1 supported shoulder) with continuous cliff exposure toll!
         double checkY = Math.max(cur.surfaceY, ny);
         int[][] shoulders = {{cx + dx, cz}, {cx, cz + dz}};
+        int shouldersWithFloor = 0;
         for (int[] sh : shoulders) {
             BlockPos shPos = BlockPos.containing(sh[0] + 0.5, checkY + 0.05, sh[1] + 0.5);
             if (isHazard(level, shPos) || isHazard(level, shPos.below())) return;
-            if (!hasEntityClearance(level, wv, sh[0] + 0.5, checkY, sh[1] + 0.5, w, h, caps.botRef())) return;
-            double shSurf = findBestSurfaceCached(level, wv, cache, sh[0], sh[1], checkY - 3.0, checkY + 0.5, checkY, w, h, caps.botRef());
-            if (Double.isNaN(shSurf)) return;
+            if (!hasSweptClearance(level, wv, sh[0] + 0.5, checkY + MIN_STEP_CLEARANCE, reqHeadTop, sh[1] + 0.5, w, caps.botRef())) return;
+            double shSurf = findBestSurfaceCached(level, wv, cache, sh[0], sh[1], checkY - 3.05, checkY + 0.5, checkY, w, h, caps.botRef());
+            if (!Double.isNaN(shSurf)) {
+                shouldersWithFloor++;
+            }
         }
+        if (shouldersWithFloor == 0) return; // Dual-void diagonal pinch remains forbidden
+        double cliffExposurePenalty = (shouldersWithFloor == 1) ? 3.5 : 0.0;
 
         StepType stepType;
         double stepCost;
@@ -1137,11 +1173,15 @@ public final class Pathfinder {
         } else {
             boolean door = isInteractiveDoorOrGate(level, wv, landPos, caps.botRef());
             stepType = door ? StepType.OPEN_DOOR
+                : (isJumpUp ? StepType.JUMP_STEP
                 : (landContract.isTransient() ? StepType.TRANSIT_SPRINT
-                : (landContract.requiresSneak() ? StepType.SNEAK_WALK : StepType.DIAGONAL));
+                : (landContract.requiresSneak() ? StepType.SNEAK_WALK : StepType.DIAGONAL)));
             double base = landContract.requiresSneak() ? MovementPhysics.SNEAK_ONE_BLOCK_COST
                 : (MovementPhysics.SPRINT_ONE_BLOCK_COST / landContract.speedFactor());
             stepCost = base * MovementPhysics.DIAGONAL_FACTOR
+                + (isJumpUp ? MovementPhysics.JUMP_ONE_BLOCK_COST : 0.0)
+                + (dy < -1.0 ? MovementPhysics.fallCost(-dy) : 0.0)
+                + cliffExposurePenalty
                 + (door ? MovementPhysics.DOOR_INTERACT_PENALTY : 0.0);
         }
         if (avoided.contains(landPos)) stepCost += MovementPhysics.FAILED_WAYPOINT_PENALTY;
@@ -1418,11 +1458,11 @@ public final class Pathfinder {
         Double prev = bestG.get(nk);
         if (prev != null && ng >= prev) return;
         bestG.put(nk, ng);
-        double h = heuristic(nx, ny, nz, goal.getX(), goalSurf, goal.getZ());
+        double h = heuristic(nx, ny, nz, goal.getX(), goalSurf, goal.getZ(), cur.tier1Upward);
         int nextVirtualBlocks = cur.virtualBlocksUsed
             + ((type == StepType.VERTICAL_PILLAR || type == StepType.PLACE_BRIDGE || type == StepType.MINE_CEILING_PILLAR) ? 1 : 0);
         open.add(new Node(nk, ny, type, gapBlocks, needsRunup, fallStrat, mutatePos, secondaryMutatePos,
-            preferredSlot, onTransient, usedMutation, remainingAirTicks, nextVirtualBlocks, cur, ng, ng + h));
+            preferredSlot, onTransient, usedMutation, cur.tier1Upward, remainingAirTicks, nextVirtualBlocks, cur, ng, ng + h));
     }
 
     /** Zero-baseline exponential anthropic penalty: 0 in pure wilderness (phi=0), steep near player builds. */
@@ -1430,14 +1470,15 @@ public final class Pathfinder {
         return 24.0 * (Math.exp(5.0 * Math.max(0.0, phi)) - 1.0);
     }
 
-    private static double heuristic(int x, double y, int z, int gx, double gy, int gz) {
+    static double heuristic(int x, double y, int z, int gx, double gy, int gz, boolean tier1Upward) {
         double dx = Math.abs(gx - x);
         double dz = Math.abs(gz - z);
         double horiz = (Math.min(dx, dz) * MovementPhysics.DIAGONAL_FACTOR + Math.abs(dx - dz))
             * MovementPhysics.HEURISTIC_BASE_COST;
         double dy = gy - y;
+        double upwardUnitCost = tier1Upward ? 15.0 : MovementPhysics.JUMP_ONE_BLOCK_COST;
         double vert = (dy > 0.0)
-            ? dy * MovementPhysics.JUMP_ONE_BLOCK_COST
+            ? dy * upwardUnitCost
             : Math.max(MovementPhysics.fallCost(-dy), (-dy) * 5.2);
         return (horiz + vert) * MovementPhysics.HEURISTIC_GREEDY_WEIGHT;
     }

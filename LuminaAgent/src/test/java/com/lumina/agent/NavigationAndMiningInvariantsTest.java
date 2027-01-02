@@ -574,4 +574,61 @@ class NavigationAndMiningInvariantsTest {
         assertTrue(FishingSession.shouldRescanFishingSpot(t0, cavePos, null, cavePos, t0 + 12_500L),
             "Expired 12s TTL must refresh fishing spot scan");
     }
+
+    @Test
+    void shadowPricedScaffoldSsotAndRavineEscapeVerticalInvariants() {
+        // 1. Shadow-priced Scaffold SSOT: L2 Cobblestone (stone pick 15t) MUST beat L1 Birch Planks (iron axe 10t)
+        // and L1 Birch Log even under tight melee crisis!
+        double vCobble = MovementPhysics.computeEffectiveScaffoldMaterialValue(Blocks.COBBLESTONE.defaultBlockState(), 0.50, null);
+        double vPlanks = MovementPhysics.computeEffectiveScaffoldMaterialValue(Blocks.BIRCH_PLANKS.defaultBlockState(), 0.50, null);
+        double vLogDirect = MovementPhysics.computeEffectiveScaffoldMaterialValue(Blocks.BIRCH_LOG.defaultBlockState(), 0.50, null);
+        assertEquals(1.0, vCobble, 1e-6);
+        assertTrue(vPlanks >= 18.0, "Birch planks with lambdaWood=0.50 must reflect shadow value (got " + vPlanks + ")");
+        assertTrue(vLogDirect >= 190.0, "Direct unexpanded log must carry severe penalty (got " + vLogDirect + ")");
+
+        double cL2CobbleCalm = MovementPhysics.computeUnifiedScaffoldCost(vCobble, 15.0, true, 0.88, true, false);
+        double cL2CobbleCrisis = MovementPhysics.computeUnifiedScaffoldCost(vCobble, 15.0, true, 0.88, true, true);
+        double cL1PlanksCalm = MovementPhysics.computeUnifiedScaffoldCost(vPlanks, 10.0, true, 0.88, false, false);
+        double cL1LogExpanded = MovementPhysics.computeUnifiedScaffoldCost(vPlanks + 6.0, 10.0, true, 0.88, false, false) + 6.0;
+        double cL1LogDirect = MovementPhysics.computeUnifiedScaffoldCost(vLogDirect, 10.0, true, 0.88, false, true);
+
+        assertTrue(cL2CobbleCalm < cL1PlanksCalm,
+            "L2 Cobble (" + cL2CobbleCalm + ") must strictly beat L1 Planks (" + cL1PlanksCalm + ")");
+        assertTrue(cL2CobbleCrisis < cL1PlanksCalm,
+            "Even in tight melee crisis, L2 Cobble (" + cL2CobbleCrisis + ") must beat L1 Planks (" + cL1PlanksCalm + ")");
+        assertTrue(cL1PlanksCalm < cL1LogExpanded && cL1LogExpanded < cL1LogDirect,
+            "Strict scaffold economic ordering: planks < DAG-expanded log << direct unexpanded log");
+
+        // 2. Pathfinder Tier-1 upward heuristic & anisotropic vertical partial scoring & fast Tier-0 escalation
+        double hUpTier0 = Pathfinder.heuristic(0, 0.0, 0, 6, 6.0, 0, false);
+        double hUpTier1 = Pathfinder.heuristic(0, 0.0, 0, 6, 6.0, 0, true);
+        assertTrue(hUpTier1 > hUpTier0 * 1.4,
+            "Tier-1 upward heuristic (" + hUpTier1 + ") must align with climb/pillar cost vs Tier-0 (" + hUpTier0 + ")");
+
+        // Climbing +3m vertically toward (6, 6, 0) must beat standing flat under goal at (6, 0, 0)
+        double scoreFlatUnderGoal = Pathfinder.partialGoalScoreSq(0.0, -6.0, 0.0, true);
+        double scoreClimbedHalfway = Pathfinder.partialGoalScoreSq(-4.0, -3.0, 0.0, true);
+        assertTrue(scoreClimbedHalfway < scoreFlatUnderGoal,
+            "Anisotropic vertical partial score must prefer climbing +3m (" + scoreClimbedHalfway + ") over flat floor (" + scoreFlatUnderGoal + ")");
+
+        assertEquals(120, Pathfinder.selectTier0NodeBudget(true, 0.0, 6.0, 400.0),
+            "High vertical delta (>=4m) with mining capability must escalate rapidly from Tier-0");
+
+        // 3. Fall-aware escapeBestY re-anchor & true 45-deg Tier-C 4-heading + vertical rotation
+        assertTrue(AutonomyEngine.shouldReanchorEscapeBestY(-7, 10, 0));
+        assertFalse(AutonomyEngine.shouldReanchorEscapeBestY(9, 10, 0));
+        assertFalse(AutonomyEngine.shouldReanchorEscapeBestY(-7, 10, 4), "Re-anchor count must cap at 4");
+
+        BlockPos origin = new BlockPos(0, 0, 0);
+        BlockPos g1 = AutonomyEngine.buildTierCEscapeGoal(origin, net.minecraft.core.Direction.NORTH, 1);
+        BlockPos g2 = AutonomyEngine.buildTierCEscapeGoal(origin, net.minecraft.core.Direction.NORTH, 2);
+        BlockPos g3 = AutonomyEngine.buildTierCEscapeGoal(origin, net.minecraft.core.Direction.NORTH, 3);
+        BlockPos g4 = AutonomyEngine.buildTierCEscapeGoal(origin, net.minecraft.core.Direction.NORTH, 4);
+        BlockPos g5 = AutonomyEngine.buildTierCEscapeGoal(origin, net.minecraft.core.Direction.NORTH, 5);
+        assertEquals(new BlockPos(0, 6, -6), g1, "Attempt 1 must be true 45-deg (6, 6) North");
+        assertEquals(new BlockPos(6, 6, 0), g2, "Attempt 2 must rotate clockwise to East");
+        assertEquals(new BlockPos(0, 6, 6), g3, "Attempt 3 must rotate to South");
+        assertEquals(new BlockPos(-6, 6, 0), g4, "Attempt 4 must rotate to West");
+        assertEquals(new BlockPos(0, 8, 0), g5, "Attempt 5 must escalate to vertical shaft");
+    }
 }
