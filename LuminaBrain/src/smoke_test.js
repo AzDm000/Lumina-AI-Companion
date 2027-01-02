@@ -101,14 +101,16 @@ try {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-// 5. Verify S1 <-> S2 fieldWorkstations, social cues, combatSlim & admin-batch isolation in Brain
-const indexSrc = fs.readFileSync(new URL('./index.js', import.meta.url), 'utf8');
-assert.ok(indexSrc.includes('st.fieldWorkstations'), 'LuminaBrain state formatter must render S1 fieldWorkstations');
-assert.ok(indexSrc.includes('e.social'), 'LuminaBrain state formatter must render S1 nearby[].social');
-assert.ok(indexSrc.includes('combatSlim'), 'combatTacticalMode must use slim state formatting');
-assert.equal(indexSrc.includes('creeperSwelling'), false, 'Legacy creeperSwelling drift field must be removed');
-assert.ok(indexSrc.includes('const playerBatch = batch.filter(m => !m.isAdmin)'), 'flushAmbientQueue must isolate PLAYER and ADMIN batches');
-assert.ok(indexSrc.includes('unknown_tool:'), 'Unknown tool calls must return ok=false rather than silent ok=true');
+// 5. Verify S1 <-> S2 modular Brain structure & protocol invariants
+const formatterSrc = fs.readFileSync(new URL('./state_formatter.js', import.meta.url), 'utf8');
+const schedulerSrc = fs.readFileSync(new URL('./turn_scheduler.js', import.meta.url), 'utf8');
+const executorSrc = fs.readFileSync(new URL('./tool_executor.js', import.meta.url), 'utf8');
+assert.ok(formatterSrc.includes('st.fieldWorkstations'), 'LuminaBrain state formatter must render S1 fieldWorkstations');
+assert.ok(formatterSrc.includes('e.social'), 'LuminaBrain state formatter must render S1 nearby[].social');
+assert.ok(formatterSrc.includes('combatSlim'), 'combatTacticalMode must use slim state formatting');
+assert.equal(formatterSrc.includes('creeperSwelling'), false, 'Legacy creeperSwelling drift field must be removed');
+assert.ok(schedulerSrc.includes('const playerBatch = batch.filter(m => !m.isAdmin)'), 'flushAmbientTasks must isolate PLAYER and ADMIN batches');
+assert.ok(executorSrc.includes('unknown_tool:'), 'Unknown tool calls must return ok=false rather than silent ok=true');
 const deepseekSrc = fs.readFileSync(new URL('./deepseek.js', import.meta.url), 'utf8');
 assert.ok(deepseekSrc.includes('isSpar'), 'register_goal tool schema must expose explicit isSpar boolean');
 

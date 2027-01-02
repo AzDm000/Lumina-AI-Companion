@@ -6,6 +6,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "test:smoke": "node src/smoke_test.js"
+    "test:unit": "node --test src/brain_unit.test.js",
+    "test:smoke": "node src/smoke_test.js && node --test src/brain_unit.test.js"
   }
 }
