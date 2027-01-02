@@ -349,4 +349,60 @@ class CombatAndBridgeInvariantsTest {
         assertEquals(1.0, WeaponArsenal.computeAquaticSelfRangedFactor(true, WeaponArsenal.WeaponKind.TRIDENT, false), 1e-6);
         assertEquals(1.0, WeaponArsenal.computeAquaticSelfRangedFactor(false, WeaponArsenal.WeaponKind.BOW, false), 1e-6);
     }
+
+    @Test
+    void ravineSymmetricReachabilityDutyCycleShieldAndCorneredFleeInvariants() {
+        // 1. Symmetric upward cliff-chasm R_eff: Zombie perched +6m ABOVE across 7m chasm must decay sharply!
+        double rZombieAboveChasm = TacticalBlackboard.computeEffectiveThreatReachability(
+            9.2, 60.0, 66.0, false, false, false, 0.0, true, false, 2.5, 0.0, 0.30, 0.0, 0.0
+        );
+        double rZombieOverheadDrop = TacticalBlackboard.computeEffectiveThreatReachability(
+            3.0, 60.0, 63.0, false, false, false, 0.0, true, false, 2.5, 0.0, 0.65, 0.0, 0.0
+        );
+        assertTrue(rZombieAboveChasm < 0.12,
+            "Zombie +6m above across ravine chasm must have low R_eff (got " + rZombieAboveChasm + ")");
+        assertTrue(rZombieOverheadDrop > rZombieAboveChasm * 2.5,
+            "Zombie directly overhead ready to drop must retain higher R_eff than across-chasm zombie");
+
+        // 2. Topological impedance & PvE stalemate smoothly relax R_eff for unreachable melee standoffs
+        double rBaseline = TacticalBlackboard.computeEffectiveThreatReachability(
+            6.5, 60.0, 61.5, false, false, false, 0.0, true, false, 2.5, 0.0, 0.55, 0.0, 0.0
+        );
+        double rImpeded = TacticalBlackboard.computeEffectiveThreatReachability(
+            6.5, 60.0, 61.5, false, false, false, 0.0, true, false, 2.5, 0.0, 0.55, 14.0, 18.0
+        );
+        assertTrue(rImpeded < rBaseline * 0.25,
+            "Sustained topological impedance + PvE stalemate must decay R_eff sharply (base=" + rBaseline + ", imp=" + rImpeded + ")");
+
+        // 3. Wobble-proof engagement activity: tiny +-0.35 m/s jitter must NOT ratchet activity up!
+        double act = 0.25;
+        for (int i = 0; i < 60; i++) {
+            double wobble = (i % 2 == 0) ? 0.35 : -0.35;
+            act = TacticalBlackboard.updateEngagementActivity(act, wobble, false, false, 0.1);
+        }
+        assertTrue(act < 0.15, "Small +-0.35 m/s wobble must relax rather than ratchet engagementActivity (got " + act + ")");
+
+        // 4. Kinematic intercept probability gates distant / perched mobs from locking shield
+        double pCloseLevel = CombatSurvivalMath.computeKinematicMeleeInterceptProb(2.6, 2.5, 0.2, 1.5, 4.6, 0.7, true);
+        double pHighLedge = CombatSurvivalMath.computeKinematicMeleeInterceptProb(5.0, 2.5, 4.5, 0.2, 4.6, 0.3, true);
+        double pNoLos = CombatSurvivalMath.computeKinematicMeleeInterceptProb(2.4, 2.5, 0.0, 2.0, 4.6, 0.8, false);
+        assertTrue(pCloseLevel > 0.85, "Close level rusher must yield high intercept prob (got " + pCloseLevel + ")");
+        assertTrue(pHighLedge < 0.05, "Mob +4.5m on high ledge must yield near-zero intercept prob (got " + pHighLedge + ")");
+        assertEquals(0.0, pNoLos, 1e-6, "Occluded mob must yield zero intercept prob");
+
+        // 5. Low-HP duty-cycle shield breakout: at 5.8 HP vs Zombie (~2.1 net dmg) with 100% Diamond Sword charge,
+        // holding shield for 16 ticks MUST yield negative margin so the bot drops shield and counter-swings!
+        double mFreshLowHp = CombatSurvivalMath.computeMeleeShieldMargin(2.1, 5.8, 0.30, pCloseLevel, 0.85, 0.0, true, 0);
+        double mReadyAfterBlock = CombatSurvivalMath.computeMeleeShieldMargin(2.1, 5.8, 1.0, pCloseLevel, 0.85, 0.0, true, 16);
+        assertTrue(mFreshLowHp > 0.0, "Mid-cooldown low-HP bot under active swing should briefly raise shield (" + mFreshLowHp + ")");
+        assertTrue(mReadyAfterBlock < 0.0, "Charged low-HP bot after 16t blocking must break out to swing (" + mReadyAfterBlock + ")");
+
+        // 6. Cornered cliff-ledge vs open-ground flee modulation
+        double uFleeCorneredWinnable = AgentController.computeNonExplosiveFleeUtility(0.45, 0.12, 2.25);
+        double uFleeOpenOutmatched = AgentController.computeNonExplosiveFleeUtility(0.75, 0.85, 0.55);
+        assertTrue(uFleeCorneredWinnable < 0.25,
+            "Cornered cliff-ledge bot with winnable 1v1 margin must NOT panic-flee (got " + uFleeCorneredWinnable + ")");
+        assertTrue(uFleeOpenOutmatched > 0.72,
+            "Outmatched bot on open ground must decisively flee (got " + uFleeOpenOutmatched + ")");
+    }
 }

@@ -894,10 +894,17 @@ public final class AgentController {
         boolean urgentFlee = false;
         LivingEntity fleeThreat = null;
 
-        // A. Imminent Lethal Escape / Creeper Blast Barrier (gated by real reachability R_eff >= 0.35!)
+        // A. Imminent Lethal Escape / Creeper Blast Barrier (modulated by Escape Mobility E_esc & 1v1 survival margin M_surv!)
         if (survivalMode && (swellingCreeper != null
             || (bestCombatTarget != null && bestTargetREff >= 0.35 && bot.getHealth() <= bb.retreatHp && bot.distanceTo(bestCombatTarget) < 11.0))) {
-            double uFlee = swellingCreeper != null ? 0.99 : UtilityCurves.clamp01(0.72 + survivalBarrier * 0.27);
+            double uFlee;
+            if (swellingCreeper != null) {
+                uFlee = 0.99;
+            } else {
+                double escapeMob = tacticalCombat.computeEscapeMobility(bot, bestCombatTarget.position());
+                double survMargin = estimateLiveCombatSurvivalMargin(bestCombatTarget);
+                uFlee = computeNonExplosiveFleeUtility(survivalBarrier, escapeMob, survMargin);
+            }
             if (uFlee > bestUtility) {
                 bestUtility = uFlee;
                 chosen = ActiveBehavior.FLEE;
@@ -1235,8 +1242,7 @@ public final class AgentController {
             : (chosen == ActiveBehavior.FLEE ? fleeThreat : null);
         maybeEmitTacticalShift(shiftTarget);
 
-        if (chosen != ActiveBehavior.COMBAT && chosen != ActiveBehavior.SEEK_LOS
-            && chosen != ActiveBehavior.FLEE && !urgentFlee) {
+        if (chosen != ActiveBehavior.COMBAT && chosen != ActiveBehavior.FLEE && swellingCreeper == null) {
             tacticalCombat.stopBlocking(bot);
             combat.cancelRangedDraw();
         }
@@ -1255,7 +1261,7 @@ public final class AgentController {
         // =========================================================================================
         // 5. Phase 1 Intent Submission -> Phase 2 Deterministic ChannelArbiter Commit
         // =========================================================================================
-        if (urgentFlee && fleeThreat != null) {
+        if ((chosen == ActiveBehavior.FLEE || swellingCreeper != null) && fleeThreat != null) {
             combat.submitFlee(arbiter, fleeThreat);
         }
 
@@ -1554,13 +1560,17 @@ public final class AgentController {
         for (int dy = 0; dy <= 3; dy++) {
             if (Pathfinder.isWater(level, probe.below(dy))) return false;
         }
+        // Solid step-up or cliff wall is NEVER a dangerous drop (fixes wall==cliff counter-brake into attacker!)
+        if (!Pathfinder.isPassable(level, probe)) return false;
         double maxJump = MovementPhysics.maxPlannableJumpHeight(MovementPhysics.getJumpBoostLevel(bot));
         double surf = Pathfinder.findBestSurfaceInColumn(level, px, pz, bot.getY() - 3.05, bot.getY() + maxJump, bot.getY());
         return Double.isNaN(surf);
     }
 
     /**
-     * Pure-Input World-Vector Steering (uses unified MovementExecutor.projectWorldMoveToInputs + vanilla Shift/counter-input braking!).
+     * Pure-Input World-Vector Steering:
+     * Tests an 8-angle tangential fan (+/-30..120 deg) when facing a genuine drop/hazard, and holds position with
+     * Shift zero-velocity if completely surrounded — NEVER reverses -norm straight into a melee attacker!
      */
     void moveAlongWorldVector(Vec3 worldDir, boolean sprint, boolean sneak) {
         if (worldDir.horizontalDistanceSqr() < 0.001) return;
@@ -1568,20 +1578,27 @@ public final class AgentController {
         Vec3 probeTarget = bot.position().add(norm.scale(1.2));
 
         if (bot.onGround() && isDangerousDropAhead(probeTarget, sprint)) {
-            Vec3 left = new Vec3(-norm.z, 0.0, norm.x);
-            if (!isDangerousDropAhead(bot.position().add(left.scale(1.2)), false)) {
-                norm = left;
-                sprint = false;
-            } else {
-                Vec3 right = new Vec3(norm.z, 0.0, -norm.x);
-                if (!isDangerousDropAhead(bot.position().add(right.scale(1.2)), false)) {
-                    norm = right;
-                    sprint = false;
-                } else {
-                    // Pure vanilla sneak + counter-brake input (ZERO setDeltaMovement * 0.15 momentum cheat!)
-                    MovementExecutor.projectWorldMoveToInputs(bot, norm.scale(-1.0), false, true);
-                    return;
+            double[] fanDeg = { 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0 };
+            Vec3 safeDir = null;
+            double bestAbsDeg = 180.0;
+            for (double deg : fanDeg) {
+                double rad = Math.toRadians(deg);
+                double c = Math.cos(rad);
+                double s = Math.sin(rad);
+                Vec3 cand = new Vec3(norm.x * c - norm.z * s, 0.0, norm.x * s + norm.z * c);
+                if (!isDangerousDropAhead(bot.position().add(cand.scale(1.2)), false)) {
+                    safeDir = cand;
+                    bestAbsDeg = Math.abs(deg);
+                    break;
                 }
+            }
+            if (safeDir != null) {
+                norm = safeDir;
+                if (bestAbsDeg >= 60.0) sprint = false;
+            } else {
+                // Surrounded by cliff/hazard on all forward & flank arcs: hold ground with Shift, NEVER back into attacker!
+                MovementExecutor.projectWorldMoveToInputs(bot, Vec3.ZERO, false, true);
+                return;
             }
         }
 
@@ -1823,7 +1840,62 @@ public final class AgentController {
         return new double[]{ vEma, accum };
     }
 
+    /**
+     * Continuous Escape-Mobility & Survival-Margin Modulated Flee Utility:
+     * Prevents cornered cliff-ledge suicides against winnable single mobs while preserving open-ground retreat!
+     */
+    static double computeNonExplosiveFleeUtility(double survivalBarrier, double escapeMobility, double survivalMargin) {
+        double baseFlee = UtilityCurves.clamp01(0.72 + survivalBarrier * 0.27);
+        double mobFactor = 0.25 + 0.75 * UtilityCurves.clamp01(escapeMobility);
+        double fightAdvantageSuppress = 1.0 - 0.55 * UtilityCurves.logistic(survivalMargin, 1.6, 2.5);
+        return UtilityCurves.clamp01(baseFlee * mobFactor * fightAdvantageSuppress);
+    }
+
+    private double estimateLiveCombatSurvivalMargin(LivingEntity target) {
+        double selfDps = CombatSurvivalMath.estimateBestCarriedMeleeDps(bot.getInventory());
+        long nowMs = System.currentTimeMillis();
+        double totalThreatNetDps = 0.0;
+        for (TacticalBlackboard.EntityBelief b : tacticalBlackboard.getAllBeliefs()) {
+            if (!b.isHostile()) continue;
+            if (b.predictedPos(nowMs).distanceTo(bot.position()) > 6.5 && !b.uuid.equals(target.getUUID())) continue;
+            double r = TacticalBlackboard.computeEffectiveThreatReachability(bot, b, nowMs);
+            if (r < 0.35 && !b.uuid.equals(target.getUUID())) continue;
+            double rawHit = b.isPlayer ? (6.0 + b.gearScore * 2.2) : (b.profile.burstThreat() * 11.25);
+            double hitsPerSec = b.isPlayer ? 1.15 : (b.observedRanged ? 0.55 : 0.85);
+            totalThreatNetDps += CombatSurvivalMath.netDamageToEntity(bot, rawHit) * hitsPerSec * Math.max(0.35, r);
+        }
+        if (totalThreatNetDps <= 0.05) {
+            totalThreatNetDps = CombatSurvivalMath.netDamageToEntity(bot, 3.0) * 0.85;
+        }
+        double approachSec = Math.min(2.5, Math.max(0.0, bot.distanceTo(target) - 2.8) / 4.8);
+        return CombatSurvivalMath.computeHuntSurvivalMargin(
+            bot.getHealth(), bot.getAbsorptionAmount(), selfDps, Math.max(1.0, target.getHealth()), totalThreatNetDps, approachSec
+        );
+    }
+
     private void maybeEmitTacticalShift(@Nullable LivingEntity target) {
+        if (target != null && target.isAlive() && !(target instanceof ServerPlayer)) {
+            TacticalBlackboard.EntityBelief pveB = tacticalBlackboard.getBelief(target.getUUID());
+            if (pveB != null) {
+                long nowMs = System.currentTimeMillis();
+                double d = bot.distanceTo(target);
+                if (pveB.pveStalemateLastMs == 0L || (nowMs - pveB.pveStalemateLastMs) > 2_000L) {
+                    pveB.pveStalemateLastMs = nowMs;
+                    pveB.pveStalematePrevDist = d;
+                    pveB.pveStalemateVelEma = 0.0;
+                } else {
+                    double dtSec = Math.max(0.02, (nowMs - pveB.pveStalemateLastMs) / 1000.0);
+                    boolean recentHit = (nowMs - tacticalBlackboard.getLastCombatHitMs()) < 2_500L;
+                    double[] next = stepStalemateIntegrator(
+                        pveB.pveStalematePrevDist, d, dtSec, pveB.pveStalemateVelEma, pveB.pveStalemateSec, recentHit
+                    );
+                    pveB.pveStalemateVelEma = next[0];
+                    pveB.pveStalemateSec = Math.min(40.0, next[1]);
+                    pveB.pveStalematePrevDist = d;
+                    pveB.pveStalemateLastMs = nowMs;
+                }
+            }
+        }
         if (!(target instanceof ServerPlayer) || !target.isAlive()) {
             lastTacticalTargetUuid = null;
             lastOpponentHpBand = null;

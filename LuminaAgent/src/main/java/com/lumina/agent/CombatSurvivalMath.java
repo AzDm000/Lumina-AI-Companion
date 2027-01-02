@@ -192,11 +192,30 @@ public final class CombatSurvivalMath {
     }
 
     /**
-     * Continuous melee reactive-shield margin: compares expected 0.5s incoming net damage fraction
-     * (weighted by opponent rush probability, recent swing, reach proximity, and heal suppression)
-     * against the squared attack-charge opportunity cost of interrupting a swing to block.
-     *
-     * Positive return value means raising shield beats trading a swing at this instant.
+     * Kinematic melee intercept probability P_intercept in [0, 1]:
+     * Couples unobstructed line-of-attack, kinematic time-to-intercept t_int, and vertical separation |dy|
+     * so distant or perched ravine mobs never lock the offhand shield raised.
+     */
+    public static double computeKinematicMeleeInterceptProb(
+        double reachDist,
+        double enemyReach,
+        double absDy,
+        double targetRadialVelBps,
+        double enemyMaxSpeedBps,
+        double pRush,
+        boolean hasPhysicalAttackLine
+    ) {
+        if (!hasPhysicalAttackLine) return 0.0;
+        double gap = Math.max(0.0, reachDist - Math.max(1.8, enemyReach));
+        double effSpeed = Math.max(0.6, Math.max(0.0, targetRadialVelBps) + 0.5 * Math.max(2.0, enemyMaxSpeedBps) * UtilityCurves.clamp01(pRush));
+        double tInt = gap / effSpeed;
+        double timeGate = UtilityCurves.logistic(tInt, 0.45, -8.0);
+        double vertGate = Math.exp(-0.85 * Math.max(0.0, absDy - 1.6));
+        return UtilityCurves.clamp01(timeGate * vertGate);
+    }
+
+    /**
+     * Backward-compatible 7-arg melee reactive-shield margin (defaults interceptProb to distance curve, duty=0).
      */
     public static double computeMeleeShieldMargin(
         double netExpectedHalfSecDmg,
@@ -207,17 +226,40 @@ public final class CombatSurvivalMath {
         double pRetreatingHeal,
         boolean perceivedRecentSwing
     ) {
+        double rangeProximity = UtilityCurves.logistic(reachDist, 3.85, -3.5);
+        return computeMeleeShieldMargin(
+            netExpectedHalfSecDmg, effectiveHpPool, attackStrengthScale,
+            rangeProximity, pAggressiveRush, pRetreatingHeal, perceivedRecentSwing, 0
+        );
+    }
+
+    /**
+     * Duty-cycle & kinematic-intercept melee reactive-shield margin:
+     * Adds continuous duty-cycle pressure B_duty = clamp01(consecutiveBlockTicks / 18) onto attack opportunity cost,
+     * eliminating low-HP permanent shield lock while preserving one-shot lethality protection.
+     */
+    public static double computeMeleeShieldMargin(
+        double netExpectedHalfSecDmg,
+        double effectiveHpPool,
+        double attackStrengthScale,
+        double interceptProbability,
+        double pAggressiveRush,
+        double pRetreatingHeal,
+        boolean perceivedRecentSwing,
+        int consecutiveBlockTicks
+    ) {
         double pool = Math.max(0.5, effectiveHpPool);
         double halfSecFraction = Math.max(0.0, netExpectedHalfSecDmg) / pool;
         double threatPressure = UtilityCurves.logistic(halfSecFraction, 0.19, 18.0);
         double pRush = UtilityCurves.clamp01(pAggressiveRush);
         double strikeLikelihood = Math.min(1.0, pRush + (perceivedRecentSwing ? 0.72 * (1.0 - pRush) : 0.0));
-        double rangeProximity = UtilityCurves.logistic(reachDist, 3.85, -3.5);
+        double intercept = UtilityCurves.clamp01(interceptProbability);
         double healSuppression = 1.0 - 0.85 * UtilityCurves.clamp01(pRetreatingHeal);
 
-        double blockUtility = threatPressure * strikeLikelihood * rangeProximity * healSuppression;
+        double blockUtility = threatPressure * strikeLikelihood * intercept * healSuppression;
         double scale = UtilityCurves.clamp01(attackStrengthScale);
-        double attackOpportunityCost = 0.12 + 0.52 * scale * scale;
+        double bDuty = UtilityCurves.clamp01(Math.max(0, consecutiveBlockTicks) / 18.0);
+        double attackOpportunityCost = 0.12 + 0.56 * scale * scale + 0.42 * bDuty * scale;
         return blockUtility - attackOpportunityCost;
     }
 

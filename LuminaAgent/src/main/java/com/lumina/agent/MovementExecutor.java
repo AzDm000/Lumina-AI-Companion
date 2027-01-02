@@ -67,6 +67,9 @@ public final class MovementExecutor {
     private final ProgressiveMiner miner = new ProgressiveMiner();
 
     private final Map<BlockPos, Long> failedWaypoints = new ConcurrentHashMap<>();
+    private int consecutiveUnreachedSearches = 0;
+    @Nullable private BlockPos lastCompletedSearchGoal = null;
+    private boolean lastCompletedSearchReached = true;
 
     // Layer-2 Macro / Topological Portal Detour state (breaks 3D cave & 2D peninsula local minima uniformly)
     @Nullable private BlockPos macroTrackedDest = null;
@@ -95,7 +98,10 @@ public final class MovementExecutor {
         activeGoal = null;
         inflightSearch = null;
         consecutiveEmptyRepaths = 0;
+        consecutiveUnreachedSearches = 0;
         lastEmptyRepathPos = null;
+        lastCompletedSearchGoal = null;
+        lastCompletedSearchReached = true;
         parkourPhase = ParkourPhase.NONE;
         pillaringMidair = false;
         pillarTicks = 0;
@@ -197,6 +203,14 @@ public final class MovementExecutor {
         return inflightSearch != null;
     }
 
+    /** True when the most recent completed A* search targeting near {@code targetPos} failed to reach it. */
+    public boolean didLastSearchFailToReach(@Nullable BlockPos targetPos) {
+        return !lastCompletedSearchReached
+            && lastCompletedSearchGoal != null
+            && targetPos != null
+            && lastCompletedSearchGoal.distSqr(targetPos) <= 16.0;
+    }
+
     /** Exponential backoff ticks for repeated unreachable/empty A* searches: 20 -> 40 -> 80 ticks. */
     static int computeEmptyRepathBackoffTicks(int consecutiveEmptySearches) {
         int exp = Math.max(0, Math.min(2, consecutiveEmptySearches - 1));
@@ -220,14 +234,22 @@ public final class MovementExecutor {
         }
 
         if (inflightSearch != null && inflightSearch.step(1.0, 70)) {
+            boolean reached = inflightSearch.didReachGoal();
             path = inflightSearch.getResult();
             pathIndex = 0;
             inflightSearch = null;
+            lastCompletedSearchGoal = goal.immutable();
+            lastCompletedSearchReached = reached;
             if (path.isEmpty()) {
                 consecutiveEmptyRepaths++;
                 repathCooldown = computeEmptyRepathBackoffTicks(consecutiveEmptyRepaths);
+            } else if (!reached) {
+                consecutiveEmptyRepaths = 0;
+                consecutiveUnreachedSearches++;
+                repathCooldown = computeEmptyRepathBackoffTicks(consecutiveUnreachedSearches);
             } else {
                 consecutiveEmptyRepaths = 0;
+                consecutiveUnreachedSearches = 0;
             }
         }
 
@@ -396,6 +418,7 @@ public final class MovementExecutor {
 
         if (goalChanged || (lastEmptyRepathPos != null && bot.position().distanceToSqr(lastEmptyRepathPos) > 2.25)) {
             consecutiveEmptyRepaths = 0;
+            consecutiveUnreachedSearches = 0;
             lastEmptyRepathPos = null;
             repathCooldown = 0;
         }
@@ -420,14 +443,30 @@ public final class MovementExecutor {
                 boolean reachedGoal = inflightSearch.didReachGoal();
                 List<Pathfinder.PathStep> nextPath = inflightSearch.getResult();
                 inflightSearch = null;
+                lastCompletedSearchGoal = effectiveDest.immutable();
+                lastCompletedSearchReached = reachedGoal;
                 if (nextPath.isEmpty()) {
                     consecutiveEmptyRepaths++;
+                    consecutiveUnreachedSearches++;
                     lastEmptyRepathPos = bot.position();
                     repathCooldown = computeEmptyRepathBackoffTicks(consecutiveEmptyRepaths);
                 } else {
                     consecutiveEmptyRepaths = 0;
                     lastEmptyRepathPos = null;
-                    repathCooldown = 20;
+                    if (reachedGoal) {
+                        consecutiveUnreachedSearches = 0;
+                        repathCooldown = 20;
+                    } else {
+                        double endDist = Vec3.atBottomCenterOf(nextPath.get(nextPath.size() - 1).pos())
+                            .distanceTo(Vec3.atBottomCenterOf(effectiveDest));
+                        if (isLocalMinimumPartial(false, curDestDist, endDist)) {
+                            consecutiveUnreachedSearches++;
+                            repathCooldown = computeEmptyRepathBackoffTicks(consecutiveUnreachedSearches);
+                        } else {
+                            consecutiveUnreachedSearches = 0;
+                            repathCooldown = 20;
+                        }
+                    }
                 }
                 stepStuckTicks = 0;
                 lastProgressPos = bot.position();

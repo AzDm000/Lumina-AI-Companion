@@ -71,6 +71,8 @@ public final class TacticalCombatSystem {
     public static final int MELEE_SHIELD_HOLD_TICKS = VANILLA_SHIELD_WARMUP_TICKS + 6;   // 11t = 5t warmup + 6t active block
     public static final int RANGED_SHIELD_HOLD_TICKS = VANILLA_SHIELD_WARMUP_TICKS + 7;  // 12t = 5t warmup + 7t active block
     private int shieldHoldTicks = 0;
+    private int consecutiveBlockTicks = 0;
+    private long closeRangeBlockSuppressUntilMs = 0L;
     private int axeReactionDelayTicks = 0;
     @Nullable private UUID shieldStallTargetUuid = null;
     private double shieldStallBestDist = Double.POSITIVE_INFINITY;
@@ -87,6 +89,12 @@ public final class TacticalCombatSystem {
     private final double[] dangerRing = new double[SECTORS];
     private final double[] interestRing = new double[SECTORS];
     private final boolean[] hardVetoRing = new boolean[SECTORS];
+    // 5Hz (4-tick) cache for static terrain-hazard ring (invalidated on >0.85m displacement or water toggle)
+    private long cachedTerrainTick = Long.MIN_VALUE;
+    private Vec3 cachedTerrainPos = Vec3.ZERO;
+    private boolean cachedTerrainAquatic = false;
+    private final double[] cachedTerrainDanger = new double[SECTORS];
+    private final boolean[] cachedTerrainHardVeto = new boolean[SECTORS];
     private double encirclementIndex = 0.0;
     private int weakestSector = 0;
     private int pvpPressureTicks = 0;
@@ -132,6 +140,11 @@ public final class TacticalCombatSystem {
         // Landing hits builds rhythm & confidence and resets local PvP stalemate fatigue!
         composure = Math.min(0.95, composure + 0.05);
         pvpStalemateTicks = 0;
+        consecutiveBlockTicks = 0;
+    }
+
+    public void onMeleeSwingAttempted() {
+        consecutiveBlockTicks = 0;
     }
 
     public void tickComposure(AgentPlayer bot) {
@@ -224,36 +237,13 @@ public final class TacticalCombatSystem {
             }
         }
 
-        // 2. Project local terrain hazards using MovementPhysics dynamic jump height (medium-aware: water != cliff!)
-        double botY = bot.getY();
-        double maxJump = MovementPhysics.maxPlannableJumpHeight(MovementPhysics.getJumpBoostLevel(bot));
+        // 2. Project local terrain hazards via 5Hz cached ring (adjacent cliffs apply soft danger toll, NOT hard veto!)
         boolean aquaticEngagement = bot.isInWater() || (primaryTarget != null && primaryTarget.isInWater());
+        refreshTerrainRingCache(bot, aquaticEngagement);
         for (int s = 0; s < SECTORS; s++) {
-            double sAng = s * (Math.PI * 2.0 / SECTORS);
-            double sx = Math.cos(sAng);
-            double sz = Math.sin(sAng);
-            int x1 = (int) Math.floor(bot.getX() + sx * 1.4);
-            int z1 = (int) Math.floor(bot.getZ() + sz * 1.4);
-            BlockPos step1 = new BlockPos(x1, (int) Math.floor(botY), z1);
-            BlockPos step2 = BlockPos.containing(bot.getX() + sx * 2.6, botY, bot.getZ() + sz * 2.6);
-            BlockPos step3 = BlockPos.containing(bot.getX() + sx * 3.8, botY, bot.getZ() + sz * 3.8);
-            double surf1 = Pathfinder.findBestSurfaceInColumn(level, x1, z1, botY - 3.05, botY + maxJump, botY);
-            boolean step1Water = Pathfinder.isWater(level, step1) || Pathfinder.isWater(level, step1.below());
-            if (Pathfinder.isHazard(level, step1) || Pathfinder.isHazard(level, step1.below()) || isNearCliffOrLava(level, step1)) {
+            dangerRing[s] += cachedTerrainDanger[s];
+            if (cachedTerrainHardVeto[s]) {
                 hardVetoRing[s] = true;
-                dangerRing[s] += 2.5;
-            } else if (step1Water) {
-                if (!aquaticEngagement) {
-                    dangerRing[s] += 0.35; // Mild dry-land preference only when both sides are on land (never cliff-veto!)
-                }
-            } else if (Double.isNaN(surf1)) {
-                dangerRing[s] += 1.0;
-            }
-            if (Pathfinder.isHazard(level, step2) || isNearCliffOrLava(level, step2)) {
-                dangerRing[s] += 0.9;
-            }
-            if (Pathfinder.isHazard(level, step3)) {
-                dangerRing[s] += 0.45;
             }
         }
 
@@ -758,11 +748,14 @@ public final class TacticalCombatSystem {
             axeReactionDelayTicks = effectiveAxeDelay;
         }
 
-        // Knockback standing-wave detector: tracks whether holding shield while trying to close > 3.2m
-        // has stalled net closing progress for >= 28 ticks (1.4s), e.g. repeated Trident Drowned knockback!
+        // Knockback standing-wave detector + close-range shield duty-cycle tracker
         if (mutateState) {
-            if (shieldStallTargetUuid == null || !shieldStallTargetUuid.equals(target.getUUID()) || reachDist <= 3.15) {
+            if (shieldStallTargetUuid == null || !shieldStallTargetUuid.equals(target.getUUID())) {
                 shieldStallTargetUuid = target.getUUID();
+                shieldStallBestDist = reachDist;
+                shieldStallTicks = 0;
+                consecutiveBlockTicks = 0;
+            } else if (reachDist <= 3.15) {
                 shieldStallBestDist = reachDist;
                 shieldStallTicks = 0;
             } else if (bot.isBlocking() || shieldHoldTicks > 0) {
@@ -778,6 +771,11 @@ public final class TacticalCombatSystem {
                 shieldStallTicks = Math.max(0, shieldStallTicks - 1);
                 if (reachDist < shieldStallBestDist) shieldStallBestDist = reachDist;
             }
+            if (bot.isBlocking()) {
+                consecutiveBlockTicks = Math.min(40, consecutiveBlockTicks + 1);
+            } else {
+                consecutiveBlockTicks = Math.max(0, consecutiveBlockTicks - 2);
+            }
         }
         boolean suppressForStallBreak = now < shieldStallSuppressUntilMs;
 
@@ -789,10 +787,13 @@ public final class TacticalCombatSystem {
             return ShieldIntent.NONE_RESET;
         }
 
+        boolean hasAtkLine = belief != null && belief.visibleNow && CombatBehavior.hasPhysicalAttackLine(bot, target);
+        double rEff = TacticalBlackboard.computeEffectiveThreatReachability(bot, target, belief, hasAtkLine);
+
         boolean perceivedAimRanged = tbb != null
             ? tbb.perceptionQueue.isPerceivedAimingRanged(target.getUUID(), now)
             : isEnemyAimingRanged(target);
-        if (perceivedAimRanged && reachDist <= 24.0 && belief != null && belief.visibleNow) {
+        if (perceivedAimRanged && reachDist <= 24.0 && hasAtkLine && rEff >= 0.30 && belief != null && belief.visibleNow) {
             int drawPhase = belief.habits.estimatedBowDrawTicks;
             boolean preloadedXbow = belief.habits.observedPreloadedCrossbow;
             double estNetShot = CombatSurvivalMath.netDamageToEntity(bot, belief.isPlayer ? 9.0 : 6.0);
@@ -802,22 +803,48 @@ public final class TacticalCombatSystem {
             }
         }
 
-        // Continuous EHP-aware melee shield evaluation: compares 0.5s expected net incoming damage vs swing opportunity cost
+        // Continuous EHP + Kinematic-Intercept + Duty-Cycle melee shield evaluation:
+        // Eliminates inflated Zombie damage floor & low-HP permanent shield lock!
         boolean perceivedSwing = tbb != null && tbb.perceptionQueue.didPerceiveSwingRecently(target.getUUID(), now, 450L);
         double rawHalfSecDmg = (target instanceof net.minecraft.server.level.ServerPlayer)
             ? (belief != null ? 6.0 + belief.gearScore * 2.2 : 8.0)
-            : (belief != null ? Math.max(3.5, belief.profile.burstThreat() * 6.5) : 4.5);
+            : (belief != null ? belief.profile.burstThreat() * 11.25 : 3.5);
         double netHalfSecDmg = CombatSurvivalMath.netDamageToEntity(bot, rawHalfSecDmg);
+        double effPool = bot.getHealth() + bot.getAbsorptionAmount();
+        double rhoHit = netHalfSecDmg / Math.max(0.5, effPool);
+
+        if (mutateState && consecutiveBlockTicks >= 16 && reachDist <= 3.35 && rhoHit < 0.85) {
+            closeRangeBlockSuppressUntilMs = now + 600L; // 12-tick active counter-swing window
+            consecutiveBlockTicks = 0;
+        }
+        boolean closeRangeSuppress = now < closeRangeBlockSuppressUntilMs && rhoHit < 0.85;
+        if (closeRangeSuppress) {
+            return ShieldIntent.NONE_RESET;
+        }
+
+        double enemyReach = belief != null ? belief.profile.effectiveReach() : 2.5;
+        double enemyMaxSpeedBps = belief != null ? Math.max(2.2, belief.profile.speed() * 20.0) : 4.6;
+        double targetRadVel = belief != null ? belief.targetRadialVelEma : 0.0;
+        double absDy = Math.abs(target.getY() - bot.getY());
+        double pIntercept = CombatSurvivalMath.computeKinematicMeleeInterceptProb(
+            reachDist, enemyReach, absDy, targetRadVel, enemyMaxSpeedBps, pRush, hasAtkLine
+        );
+        float charge = bot.getAttackStrengthScale(0.0f);
         double shieldMargin = CombatSurvivalMath.computeMeleeShieldMargin(
             netHalfSecDmg,
-            bot.getHealth() + bot.getAbsorptionAmount(),
-            bot.getAttackStrengthScale(0.0f),
-            reachDist,
+            effPool,
+            charge,
+            pIntercept,
             pRush,
             pHeal,
-            perceivedSwing
+            perceivedSwing,
+            consecutiveBlockTicks
         );
-        if (shieldMargin > 0.0 && (!suppressForStallBreak || netHalfSecDmg >= (bot.getHealth() + bot.getAbsorptionAmount()) * 0.40)) {
+        // Attack-ready early release: when weapon is charged in melee range and next hit is non-lethal, drop hold ticks to swing!
+        if (charge >= 0.92f && reachDist <= 3.10 && shieldMargin <= 0.0 && rhoHit < 0.85) {
+            return ShieldIntent.NONE_RESET;
+        }
+        if (shieldMargin > 0.0 && (!suppressForStallBreak || rhoHit >= 0.40)) {
             return ShieldIntent.MELEE;
         }
 
@@ -1140,29 +1167,116 @@ public final class TacticalCombatSystem {
         return !anyWater && p0 && p1 && p2 && p3;
     }
 
-    private static boolean isNearCliffOrLava(ServerLevel level, BlockPos pos) {
+    static boolean isAirCliffAt(ServerLevel level, BlockPos pos) {
+        BlockPos b1 = pos.below();
+        BlockPos b2 = pos.below(2);
+        BlockPos b3 = pos.below(3);
+        boolean anyWater = Pathfinder.isWater(level, pos)
+            || Pathfinder.isWater(level, b1)
+            || Pathfinder.isWater(level, b2)
+            || Pathfinder.isWater(level, b3);
+        return isAirCliffColumn(
+            Pathfinder.isPassable(level, pos),
+            Pathfinder.isPassable(level, b1),
+            Pathfinder.isPassable(level, b2),
+            Pathfinder.isPassable(level, b3),
+            anyWater
+        );
+    }
+
+    static int adjacentCliffCount(ServerLevel level, BlockPos pos) {
+        int count = 0;
         int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
         for (int[] d : dirs) {
             BlockPos adj = pos.offset(d[0], 0, d[1]);
-            BlockPos b1 = adj.below();
-            if (Pathfinder.isHazard(level, adj) || Pathfinder.isHazard(level, b1)) return true;
-            BlockPos b2 = adj.below(2);
-            BlockPos b3 = adj.below(3);
-            boolean anyWater = Pathfinder.isWater(level, adj)
-                || Pathfinder.isWater(level, b1)
-                || Pathfinder.isWater(level, b2)
-                || Pathfinder.isWater(level, b3);
-            if (isAirCliffColumn(
-                Pathfinder.isPassable(level, adj),
-                Pathfinder.isPassable(level, b1),
-                Pathfinder.isPassable(level, b2),
-                Pathfinder.isPassable(level, b3),
-                anyWater
-            )) {
-                return true;
+            if (Pathfinder.isHazard(level, adj) || Pathfinder.isHazard(level, adj.below()) || isAirCliffAt(level, adj)) {
+                count++;
             }
         }
-        return false;
+        return count;
+    }
+
+    static boolean isNearCliffOrLava(ServerLevel level, BlockPos pos) {
+        return adjacentCliffCount(level, pos) > 0;
+    }
+
+    private void refreshTerrainRingCache(AgentPlayer bot, boolean aquaticEngagement) {
+        ServerLevel level = bot.serverLevel();
+        long tick = level.getGameTime();
+        if (tick - cachedTerrainTick < 4L
+            && cachedTerrainAquatic == aquaticEngagement
+            && bot.position().distanceToSqr(cachedTerrainPos) <= 0.72) {
+            return;
+        }
+        cachedTerrainTick = tick;
+        cachedTerrainPos = bot.position();
+        cachedTerrainAquatic = aquaticEngagement;
+
+        double botY = bot.getY();
+        double maxJump = MovementPhysics.maxPlannableJumpHeight(MovementPhysics.getJumpBoostLevel(bot));
+        for (int s = 0; s < SECTORS; s++) {
+            double sAng = s * (Math.PI * 2.0 / SECTORS);
+            double sx = Math.cos(sAng);
+            double sz = Math.sin(sAng);
+            int x1 = (int) Math.floor(bot.getX() + sx * 1.4);
+            int z1 = (int) Math.floor(bot.getZ() + sz * 1.4);
+            BlockPos step1 = new BlockPos(x1, (int) Math.floor(botY), z1);
+            BlockPos step2 = BlockPos.containing(bot.getX() + sx * 2.6, botY, bot.getZ() + sz * 2.6);
+            BlockPos step3 = BlockPos.containing(bot.getX() + sx * 3.8, botY, bot.getZ() + sz * 3.8);
+
+            double d = 0.0;
+            boolean veto = false;
+            boolean step1Water = Pathfinder.isWater(level, step1) || Pathfinder.isWater(level, step1.below());
+            if (Pathfinder.isHazard(level, step1) || Pathfinder.isHazard(level, step1.below()) || isAirCliffAt(level, step1)) {
+                veto = true;
+                d += 2.5;
+            } else if (step1Water) {
+                if (!aquaticEngagement) d += 0.35;
+            } else {
+                double surf1 = Pathfinder.findBestSurfaceInColumn(level, x1, z1, botY - 3.05, botY + maxJump, botY);
+                if (Double.isNaN(surf1)) {
+                    d += Pathfinder.isPassable(level, step1) ? 1.0 : 0.65;
+                }
+                int adj1 = adjacentCliffCount(level, step1);
+                if (adj1 > 0) {
+                    d += 0.45 * (adj1 / 2.0); // Soft cliff-exposure toll on narrow ledges instead of total hard-veto
+                }
+            }
+            if (Pathfinder.isHazard(level, step2) || isAirCliffAt(level, step2)) {
+                d += 0.9;
+            } else {
+                int adj2 = adjacentCliffCount(level, step2);
+                if (adj2 > 0) d += 0.20 * adj2;
+            }
+            if (Pathfinder.isHazard(level, step3)) {
+                d += 0.45;
+            }
+            cachedTerrainDanger[s] = d;
+            cachedTerrainHardVeto[s] = veto;
+        }
+    }
+
+    /**
+     * Continuous Escape Mobility E_esc in [0, 1] computed over non-threat steering sectors:
+     * ~0.85..1.0 on open ground; drops to ~0.05..0.25 on a 1-block 45-deg ravine cliff ledge!
+     */
+    public double computeEscapeMobility(AgentPlayer bot, @Nullable Vec3 threatPos) {
+        refreshTerrainRingCache(bot, bot.isInWater());
+        boolean hasThreat = threatPos != null && threatPos.subtract(bot.position()).horizontalDistanceSqr() > 0.04;
+        double threatAngle = hasThreat
+            ? Math.atan2(threatPos.z - bot.getZ(), threatPos.x - bot.getX())
+            : 0.0;
+        double safeSum = 0.0;
+        int sectors = 0;
+        for (int s = 0; s < SECTORS; s++) {
+            double sAng = s * (Math.PI * 2.0 / SECTORS);
+            if (hasThreat && Math.cos(sAng - threatAngle) > 0.25) continue;
+            sectors++;
+            if (!cachedTerrainHardVeto[s]) {
+                safeSum += UtilityCurves.clamp01(1.0 - cachedTerrainDanger[s] / 2.0);
+            }
+        }
+        return sectors > 0 ? UtilityCurves.clamp01(safeSum / sectors) : 0.0;
     }
 
     private static int countAdjacentWalls(ServerLevel level, BlockPos pos) {

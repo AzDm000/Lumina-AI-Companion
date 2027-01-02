@@ -263,6 +263,13 @@ final class CombatRangedAndUtility {
             goalYaw = bot.getYRot();
             goalPitch = 82.0f;
         } else if (policy == Affordance.UsePolicy.AIM_ESCAPE_SECTOR) {
+            // Do not hijack MAINHAND/LOOK with Wind Charge or blind Pearl on a 45-deg cliff lip with low escape mobility!
+            if (TacticalCombatSystem.isNearCliffOrLava(level, bot.blockPosition())
+                || ctrl.getTacticalCombat().computeEscapeMobility(bot, target.position()) < 0.40) {
+                clearPendingUtility();
+                utilityCooldownTicks = 20;
+                return;
+            }
             Vec3 escapeVec = ctrl.getTacticalCombat().computeContextSteeringVector(
                 bot, tbb, target, TacticalCombatSystem.CombatStance.DISENGAGE_COVER, 11.0,
                 Math.min(0.35, bb.effectiveRiskTolerance()), true, null, bb

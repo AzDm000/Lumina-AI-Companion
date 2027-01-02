@@ -79,6 +79,12 @@ public final class CombatBehavior {
     private int shoulderGlanceRemaining = 0;
     private int escapeAirTicks = 0;
 
+    // Per-tick physical attack-line cache (eliminates 3-4x duplicate raycasts per tick!)
+    private long atkLineCacheTick = Long.MIN_VALUE;
+    private final UUID[] atkLineCacheUuids = new UUID[4];
+    private final boolean[] atkLineCacheVals = new boolean[4];
+    private int atkLineCacheCount = 0;
+
     public CombatBehavior(AgentController ctrl, AgentPlayer bot) {
         this.ctrl = ctrl;
         this.bot = bot;
@@ -406,13 +412,32 @@ public final class CombatBehavior {
         boolean fleeShieldWanted = explosiveShield
             ? tc.wouldRaiseShield(bot, null, threat, threatDist, false, tbb)
             : tc.wouldRaiseShield(bot, threat, null, threatDist, eatingNow, tbb);
-        arbiter.submit(ChannelArbiter.Channel.OFFHAND, explosiveShield ? 96 : 80, 4, "flee_shield", fleeShieldWanted, () -> {
+        arbiter.submit(ChannelArbiter.Channel.OFFHAND, explosiveShield ? 96 : 80, 2, "reactive_shield", fleeShieldWanted, () -> {
             if (explosiveShield) {
                 tc.updateReactiveShield(bot, null, threat, threatDist, false, tbb);
             } else {
                 tc.updateReactiveShield(bot, threat, null, threatDist, eatingNow, tbb);
             }
         });
+
+        // Defensive knockback swing while fleeing/cornered: never stand disarmed while a melee mob closes inside 3.15m!
+        double reachDist = ctrl.distanceToHitbox(threat);
+        if (!explosive && !eatingNow && !fleeShieldWanted && !bot.isBlocking()
+            && reachDist <= 3.15 && attackCooldownTicks == 0
+            && bot.getAttackStrengthScale(0.0f) >= 0.90f
+            && hasPhysicalAttackLine(bot, threat)) {
+            WeaponArsenal.WeaponChoice defChoice = ctrl.getArsenal().selectBestMeleeForTarget(
+                bot, threat, reachDist, false, 1, 0, isTridentReturnLocked(), tbb
+            );
+            arbiter.submit(ChannelArbiter.Channel.MAINHAND, 82, 1, "flee_defensive_swing", () -> {
+                if (defChoice.slot() >= 0 && defChoice.slot() < 9 && bot.getInventory().selected != defChoice.slot()) {
+                    bot.getInventory().selected = defChoice.slot();
+                }
+                if (!bot.isBlocking()) {
+                    executeMeleeSwingOrWhiff(threat, defChoice, TacticalCombatSystem.CombatStance.DISENGAGE_COVER, false, true, tbb, tc);
+                }
+            });
+        }
 
         Vec3 rawEscapeDir;
         if (explosive && threatDist <= 5.8) {
@@ -531,8 +556,8 @@ public final class CombatBehavior {
             );
         if (activeTargetREff >= 0.40) {
             ctrl.markRecentCombat();
+            tbb.refreshActiveCombat(target.getUUID());
         }
-        tbb.refreshActiveCombat(target.getUUID());
         if (target instanceof ServerPlayer) {
             ctrl.checkPvpLowSupply(target);
         }
@@ -597,6 +622,7 @@ public final class CombatBehavior {
             arbiter, target, targetBelief, choice, reachDist, stance, suppressMainHand, isRangedMode, canHitPhysically, tbb, bb
         );
         if (holdOutcome == CombatRangedAndUtility.HoldAngleOutcome.HOLDING) {
+            tc.stopBlocking(bot);
             return;
         }
         if (holdOutcome == CombatRangedAndUtility.HoldAngleOutcome.SNAP_FIRE) {
@@ -629,9 +655,19 @@ public final class CombatBehavior {
         // EXCEPT when intentionally turning our back to sprint-disengage (DISENGAGE_COVER / preferEatSeparation)!
         if (!visibleNow && targetBelief != null
             && stance != TacticalCombatSystem.CombatStance.DISENGAGE_COVER && !preferEatSeparation) {
+            tc.stopBlocking(bot);
             cancelRangedDraw();
             submitSeekLos(arbiter, targetBelief);
             return;
+        }
+
+        // Feed melee path-unreachability / stall into continuous topological impedance (breaks 45-deg ravine cliff standoffs!)
+        if (targetBelief != null && !isRangedMode && !isExplicitTarget) {
+            if (reachDist > 3.35 && (ctrl.getMovementExecutor().didLastSearchFailToReach(target.blockPosition()) || noReachProgressTicks >= 16)) {
+                targetBelief.topoImpedanceSec = Math.min(30.0, targetBelief.topoImpedanceSec + 0.05);
+            } else if (reachDist <= 3.15) {
+                targetBelief.topoImpedanceSec = Math.max(0.0, targetBelief.topoImpedanceSec - 0.25);
+            }
         }
 
         final WeaponArsenal.WeaponChoice finalChoice = choice;
@@ -646,18 +682,21 @@ public final class CombatBehavior {
         cancelRangedDraw();
 
         boolean shieldWanted = tc.wouldRaiseShield(bot, target, null, reachDist, suppressMainHand, tbb);
-        arbiter.submit(ChannelArbiter.Channel.OFFHAND, 72, 2, "combat_shield", shieldWanted,
+        arbiter.submit(ChannelArbiter.Channel.OFFHAND, 72, 2, "reactive_shield", shieldWanted,
             () -> tc.updateReactiveShield(bot, target, null, reachDist, suppressMainHand, tbb));
 
         // Hold elevated vantage (suppress downward MOVE) ONLY when we actually have offensive projection
         // from this perch (melee strike reach <= 3.55m or usable ranged mode); prevents cliff-edge staring freeze!
         boolean holdElevatedVantage = shouldHoldElevatedVantage(safelyElevated, reachDist, false);
+        double escapeMob = tc.computeEscapeMobility(bot, target.position());
         boolean wantsBackTurnedDisengage = !holdElevatedVantage
             && (finalStance == TacticalCombatSystem.CombatStance.DISENGAGE_COVER || preferEatSeparation)
             && !suppressMainHand
             && !shieldWanted && !bot.isBlocking()
             && committedSwingCountdown == 0
-            && (reachDist > 3.25 || bot.getAttackStrengthScale(0.0f) < 0.80f);
+            && escapeMob >= 0.35
+            && reachDist > 3.6
+            && (reachDist > 3.85 || bot.getAttackStrengthScale(0.0f) < 0.80f);
 
         Vec3 laggedEye = targetBelief != null
             ? targetBelief.laggedPos.add(0.0, target.getEyeHeight() * 0.9, 0.0)
@@ -813,6 +852,7 @@ public final class CombatBehavior {
         TacticalCombatSystem tc
     ) {
         // Pure MAINHAND channel action: never mutates MOVE channel (jump/sprint) inside MAINHAND commit!
+        tc.onMeleeSwingAttempted();
         bot.swing(InteractionHand.MAIN_HAND, true);
         if (connectsHit) {
             boolean wasTargetBlocking = tbb.perceptionQueue.isPerceivedRaisingShield(target.getUUID(), System.currentTimeMillis());
@@ -864,6 +904,7 @@ public final class CombatBehavior {
     }
 
     public void submitSeekLos(ChannelArbiter arbiter, TacticalBlackboard.EntityBelief belief) {
+        ctrl.getTacticalCombat().stopBlocking(bot);
         long now = System.currentTimeMillis();
         Vec3 refPos = belief.lastVisiblePos.horizontalDistanceSqr() > 0.001 ? belief.lastVisiblePos : belief.lastKnownPos;
         Vec3 virtualPos = belief.virtualExtrapolatedPos(now);
@@ -962,14 +1003,35 @@ public final class CombatBehavior {
     }
 
     public static boolean hasPhysicalAttackLine(AgentPlayer bot, LivingEntity target) {
+        ServerLevel level = bot.serverLevel();
+        CombatBehavior cb = bot.getController() != null ? bot.getController().getCombatBehavior() : null;
+        long tick = level.getGameTime();
+        UUID tid = target.getUUID();
+        if (cb != null) {
+            if (cb.atkLineCacheTick != tick) {
+                cb.atkLineCacheTick = tick;
+                cb.atkLineCacheCount = 0;
+            } else {
+                for (int i = 0; i < cb.atkLineCacheCount; i++) {
+                    if (tid.equals(cb.atkLineCacheUuids[i])) {
+                        return cb.atkLineCacheVals[i];
+                    }
+                }
+            }
+        }
         Vec3 from = bot.getEyePosition();
         Vec3 chest = target.position().add(0.0, target.getBbHeight() * 0.55, 0.0);
         Vec3 head = target.getEyePosition();
-        ServerLevel level = bot.serverLevel();
-        BlockHitResult chestHit = level.clip(new ClipContext(from, chest, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot));
-        if (chestHit.getType() == HitResult.Type.MISS) return true;
-        BlockHitResult headHit = level.clip(new ClipContext(from, head, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot));
-        return headHit.getType() == HitResult.Type.MISS;
+        Vec3 lowerTorso = target.position().add(0.0, target.getBbHeight() * 0.25, 0.0);
+        boolean clear = level.clip(new ClipContext(from, chest, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot)).getType() == HitResult.Type.MISS
+            || level.clip(new ClipContext(from, head, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot)).getType() == HitResult.Type.MISS
+            || level.clip(new ClipContext(from, lowerTorso, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot)).getType() == HitResult.Type.MISS;
+        if (cb != null && cb.atkLineCacheCount < cb.atkLineCacheUuids.length) {
+            cb.atkLineCacheUuids[cb.atkLineCacheCount] = tid;
+            cb.atkLineCacheVals[cb.atkLineCacheCount] = clear;
+            cb.atkLineCacheCount++;
+        }
+        return clear;
     }
 
     public int countTridentsInInventory() {
