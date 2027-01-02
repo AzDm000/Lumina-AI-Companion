@@ -93,7 +93,8 @@ public final class HomeGravityField {
 
     public static boolean remove(String dimKey, String name) {
         if (name == null) return false;
-        List<AgentConfig.HomeNode> nodes = dimensionMap().get(primaryHomeDim());
+        String key = (dimKey == null || dimKey.isBlank()) ? primaryHomeDim() : dimKey;
+        List<AgentConfig.HomeNode> nodes = dimensionMap().get(key);
         if (nodes == null) return false;
         boolean removed = nodes.removeIf(node -> node != null && node.name != null && node.name.equalsIgnoreCase(name));
         if (removed) AgentConfig.save();
@@ -101,7 +102,8 @@ public final class HomeGravityField {
     }
 
     public static int clear(String dimKey) {
-        List<AgentConfig.HomeNode> nodes = dimensionMap().get(primaryHomeDim());
+        String key = (dimKey == null || dimKey.isBlank()) ? primaryHomeDim() : dimKey;
+        List<AgentConfig.HomeNode> nodes = dimensionMap().get(key);
         if (nodes == null) return 0;
         int count = nodes.size();
         nodes.clear();
@@ -112,7 +114,8 @@ public final class HomeGravityField {
     @Nullable
     public static AgentConfig.HomeNode find(String dimKey, String name) {
         if (name == null) return null;
-        List<AgentConfig.HomeNode> nodes = dimensionMap().get(primaryHomeDim());
+        String key = (dimKey == null || dimKey.isBlank()) ? primaryHomeDim() : dimKey;
+        List<AgentConfig.HomeNode> nodes = dimensionMap().get(key);
         if (nodes == null) return null;
         for (AgentConfig.HomeNode node : nodes) {
             if (node != null && node.name != null && node.name.equalsIgnoreCase(name)) return node;

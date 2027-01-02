@@ -443,7 +443,7 @@ public final class CombatBehavior {
         boolean fleeShieldWanted = explosiveShield
             ? tc.wouldRaiseShield(bot, null, threat, threatDist, false, tbb)
             : tc.wouldRaiseShield(bot, threat, null, threatDist, eatingNow, tbb);
-        arbiter.submit(ChannelArbiter.Channel.OFFHAND, explosiveShield ? 95 : 80, 4, "flee_shield", fleeShieldWanted, () -> {
+        arbiter.submit(ChannelArbiter.Channel.OFFHAND, explosiveShield ? 96 : 80, 4, "flee_shield", fleeShieldWanted, () -> {
             if (explosiveShield) {
                 tc.updateReactiveShield(bot, null, threat, threatDist, false, tbb);
             } else {
@@ -687,7 +687,8 @@ public final class CombatBehavior {
                     consecutiveEmptyHolds = 0;
                     choice = meleeChoice;
                     isRangedMode = false;
-                    stance = tc.evaluateStance(bot, target, choice.mode(), reachDist, tbb, bb);
+                    // Switch directly to aggressive melee push without double-advancing tc.evaluateStance in the same tick!
+                    stance = TacticalCombatSystem.CombatStance.PRESSURE;
                 }
             }
         }
@@ -1295,10 +1296,14 @@ public final class CombatBehavior {
                 bot.getInventory().selected = choice.slot();
             }
             ItemStack stack = bot.getMainHandItem();
+            // Compute fallback angle error if LOOK was preempted by a higher-priority reflex so bow draw never freezes!
+            float effErr = lastErr[0] < 90.0f
+                ? lastErr[0]
+                : (float) Math.hypot(Mth.wrapDegrees(angles[0] - bot.getYRot()), angles[1] - bot.getXRot());
             // Natural release tolerance (3.2 deg, or impatient release after holding +8 ticks so she never freezes drawn!)
-            boolean aimReady = (lastErr[0] < 3.2f && tc.getAimStableTicks(bot) >= 1)
-                || (!snapFire && rangedDrawTicks >= targetBowTicks + 8 && lastErr[0] < 14.0f)
-                || (snapFire && lastErr[0] < 6.5f);
+            boolean aimReady = (effErr < 3.2f && tc.getAimStableTicks(bot) >= 1)
+                || (!snapFire && rangedDrawTicks >= targetBowTicks + 8 && effErr < 14.0f)
+                || (snapFire && effErr < 6.5f);
             if (choice.mode() == WeaponArsenal.WeaponMode.SHOOT_CROSSBOW && stack.getItem() instanceof CrossbowItem) {
                 if (CrossbowItem.isCharged(stack)) {
                     if (aimReady) {

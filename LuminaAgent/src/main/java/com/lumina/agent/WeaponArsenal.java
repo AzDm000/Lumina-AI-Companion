@@ -465,10 +465,9 @@ public final class WeaponArsenal {
         refreshIfNeeded(inv);
         long now = System.currentTimeMillis();
         TacticalBlackboard.EntityBelief belief = tbb != null ? tbb.getBelief(target.getUUID()) : null;
-        double shieldBias = belief != null ? belief.habits.shieldRate : 0.0;
         boolean perceivedBlocking = tbb != null
             && tbb.perceptionQueue.isPerceivedRaisingShield(target.getUUID(), now);
-        if (perceivedBlocking) shieldBias = Math.max(shieldBias, 0.95);
+        double shieldBias = belief != null ? belief.predictShieldProbability(now, perceivedBlocking) : (perceivedBlocking ? 0.95 : 0.0);
 
         boolean targetFireImmune = target.fireImmune() || target.isInWaterOrRain();
         boolean targetUndead = target.getType().is(EntityTypeTags.SENSITIVE_TO_SMITE);

@@ -291,6 +291,7 @@ public final class ResourceShadowPricing {
 
     public static boolean isScaffoldBlock(ItemStack st) {
         if (st == null || st.isEmpty()) return false;
+        if (st.is(ItemTags.PLANKS)) return true;
         return st.is(Items.COBBLESTONE) || st.is(Items.COBBLED_DEEPSLATE) || st.is(Items.DIRT)
             || st.is(Items.STONE) || st.is(Items.DEEPSLATE) || st.is(Items.ANDESITE)
             || st.is(Items.DIORITE) || st.is(Items.GRANITE) || st.is(Items.TUFF) || st.is(Items.NETHERRACK);

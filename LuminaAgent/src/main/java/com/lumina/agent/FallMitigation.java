@@ -86,6 +86,21 @@ public final class FallMitigation {
                     cur, next, ClipContext.Block.COLLIDER, ClipContext.Fluid.ANY, collisionContext
                 ));
                 if (hit.getType() == HitResult.Type.BLOCK) {
+                    // Side-wall graze during horizontal knockback: zero horizontal drift and continue vertical drop trace
+                    // instead of misreading the vertical wall top as our landing floor!
+                    if (hit.getDirection() != Direction.UP && hit.getDirection() != Direction.DOWN
+                        && Math.abs(vx) + Math.abs(vz) > 1e-3) {
+                        Vec3 nudged = hit.getLocation().add(
+                            hit.getDirection().getStepX() * 0.12,
+                            0.0,
+                            hit.getDirection().getStepZ() * 0.12
+                        );
+                        cur = nudged;
+                        vx = 0.0;
+                        vz = 0.0;
+                        vy = (vy - 0.08) * 0.98;
+                        continue;
+                    }
                     double segLen = cur.distanceTo(next);
                     double hitDist = cur.distanceTo(hit.getLocation());
                     double frac = segLen > 1e-6 ? Math.max(0.0, Math.min(1.0, hitDist / segLen)) : 0.0;
@@ -127,7 +142,7 @@ public final class FallMitigation {
         Vec3 targetCenter = Vec3.atCenterOf(target);
         double reachSq = MovementPhysics.BLOCK_INTERACT_REACH * MovementPhysics.BLOCK_INTERACT_REACH;
         if (bot.getEyePosition().distanceToSqr(targetCenter) > reachSq) return false;
-        if (!GazeController.isLookAligned(bot, targetCenter, 28.0f)) return false;
+        if (!GazeController.isLookAligned(bot, targetCenter, 16.0f)) return false;
 
         BlockState before = level.getBlockState(target);
         boolean isWaterSource = before.is(Blocks.WATER) && before.getFluidState().isSource();
@@ -395,15 +410,16 @@ public final class FallMitigation {
                 arbiter.submit(ChannelArbiter.Channel.MOVE, 94, 2, "mlg_catch_posture",
                     () -> bot.setSprinting(false));
                 arbiter.submit(ChannelArbiter.Channel.MAINHAND, 96, 2, "mlg_catch", true, () -> {
-                    if (!GazeController.isLookAligned(bot, hitVec, 28.0f)) {
+                    if (!GazeController.isLookAligned(bot, hitVec, 18.0f)) {
                         return; // Physical gaze gate: must pitch down onto landing spot before placing MLG block/water
                     }
-                    bot.getInventory().selected = plan.hotbarSlot();
+                    arbiter.selectHotbarSlot(bot, plan.hotbarSlot());
                     BlockHitResult hit = new BlockHitResult(hitVec, Direction.UP, groundBlock, false);
                     InteractionResult res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
                     if (!res.consumesAction() && plan.strategy() == Strategy.WATER_BUCKET) {
                         bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
                     }
+                    arbiter.swingMainHand(bot);
                     BlockState after = level.getBlockState(landingAir);
                     if (!after.isAir()) {
                         EphemeralBlockTracker.recordPlacedBlock(level, landingAir, after, "mlg_save");
@@ -425,18 +441,23 @@ public final class FallMitigation {
                 arbiter.submit(ChannelArbiter.Channel.LOOK, 96, 2, "mlg_boat",
                     () -> gaze.trackPoint(bot, hitVec, 1.60f, false));
                 arbiter.submit(ChannelArbiter.Channel.MAINHAND, 96, 2, "mlg_boat", true, () -> {
-                    if (!GazeController.isLookAligned(bot, hitVec, 30.0f)) {
+                    if (!GazeController.isLookAligned(bot, hitVec, 18.0f)) {
                         return;
                     }
-                    bot.getInventory().selected = plan.hotbarSlot();
+                    java.util.Set<java.util.UUID> existingBoats = new java.util.HashSet<>();
+                    for (AbstractBoat b : level.getEntitiesOfClass(AbstractBoat.class, bot.getBoundingBox().inflate(3.0, 3.5, 3.0))) {
+                        existingBoats.add(b.getUUID());
+                    }
+                    arbiter.selectHotbarSlot(bot, plan.hotbarSlot());
                     bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
+                    arbiter.swingMainHand(bot);
                     List<AbstractBoat> boats = level.getEntitiesOfClass(
                         AbstractBoat.class,
                         bot.getBoundingBox().inflate(2.4, 3.2, 2.4),
-                        b -> b.isAlive() && b.getPassengers().isEmpty()
+                        b -> b.isAlive() && b.getPassengers().isEmpty() && !existingBoats.contains(b.getUUID())
                     );
                     if (!boats.isEmpty()) {
-                        // Vanilla right-click interaction on the placed boat
+                        // Vanilla right-click interaction strictly on our freshly placed boat (never hijacks a player's boat!)
                         bot.interactOn(boats.get(0), InteractionHand.MAIN_HAND);
                         this.boatDismountTicks = 6;
                         this.activeStrategy = Strategy.BOAT_CLUTCH;
@@ -452,8 +473,9 @@ public final class FallMitigation {
                     if (bot.getXRot() < 60.0f) {
                         return; // Must actually look downward before firing wind charge at feet
                     }
-                    bot.getInventory().selected = plan.hotbarSlot();
+                    arbiter.selectHotbarSlot(bot, plan.hotbarSlot());
                     bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
+                    arbiter.swingMainHand(bot);
                     this.lastWindChargeTick = bot.tickCount;
                 });
                 return true;

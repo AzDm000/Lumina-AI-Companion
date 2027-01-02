@@ -263,8 +263,12 @@ public final class FoodProvisioner {
         if (nowTick <= cachedCanCookUntilTick && cachedCanCookOrigin != null && cachedCanCookOrigin.distSqr(bp) <= 16.0) {
             return cachedCanCookResult;
         }
+        boolean hasCarriedFurnace = HomesteadManager.findItemInInventory(
+            bot.getInventory(), s -> s.is(Items.FURNACE) || s.is(Items.SMOKER)
+        ) >= 0;
         boolean res = findUsableLitCampfire(level, bot, 20) != null
             || (findUsableFurnace(level, bot, 20) != null && (hasSafeFurnaceFuel(bot.getInventory()) || isOwnedFurnaceLit(level)))
+            || (hasCarriedFurnace && hasSafeFurnaceFuel(bot.getInventory()) && profile.rawCookableCount() >= 2 && profile.cookedNutritionTotal() < 48)
             || (profile.rawCookableCount() >= 2 && profile.cookedNutritionTotal() < 24 && canSetupWildernessCampfire(level, bot));
         cachedCanCookResult = res;
         cachedCanCookUntilTick = nowTick + 20L;
@@ -368,6 +372,7 @@ public final class FoodProvisioner {
                                 bot.getController().getHomesteadManager().getBeliefStore()
                                     .syncOpenedFurnaceBelief(level, targetFurnace, fbe);
                                 if (fbe.getItem(0).isEmpty() && fbe.getItem(2).isEmpty()) {
+                                    EphemeralBlockTracker.releaseScope("food_cook_furnace:" + targetFurnace.toShortString());
                                     ownedFurnacePos = null;
                                     furnaceBelievedPendingCount = 0;
                                 } else {
@@ -390,17 +395,65 @@ public final class FoodProvisioner {
             }
         }
 
+        // Tier 2b: Field Furnace Setup from carried Furnace/Smoker when holding raw meat/fish and safe fuel (closes cave raw-cod deadlock!)
+        if (furnacePos == null && profile.rawCookableCount() >= 2 && profile.cookedNutritionTotal() < 48
+            && hasSafeFurnaceFuel(bot.getInventory())) {
+            int carriedFurnSlot = HomesteadManager.findItemInInventory(
+                bot.getInventory(), s -> s.is(Items.FURNACE) || s.is(Items.SMOKER)
+            );
+            if (carriedFurnSlot >= 0) {
+                BlockPos placeSpot = AutonomyEngine.findAdjacentWorkstationSpot(level, bot);
+                if (placeSpot != null) {
+                    double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
+                    if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(placeSpot)) > reachSq) {
+                        movementExecutor.tickNavigate(bot, NavigationGoal.StandPoint.near(placeSpot, 1.5),
+                            false, true, true, 0.88, true, fallMitigation, arbiter);
+                        return true;
+                    }
+                    Vec3 hitVec = Vec3.atCenterOf(placeSpot.below()).add(0.0, 0.5, 0.0);
+                    arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "place_cook_furnace_look",
+                        () -> gaze.trackPoint(bot, hitVec, 1.0f, false));
+                    arbiter.submit(ChannelArbiter.Channel.MAINHAND, 64, 2, "place_cook_furnace", true, () -> {
+                        if (!GazeController.isLookAligned(bot, hitVec, 32.0f)) return;
+                        int hot = HomesteadManager.promoteToHotbar(bot.getInventory(), carriedFurnSlot);
+                        bot.getInventory().selected = hot;
+                        ItemStack st = bot.getInventory().getItem(hot);
+                        if (HomesteadManager.tryVanillaPlaceViaUseItemOn(bot, level, placeSpot, st, false)
+                            && level.getBlockState(placeSpot).getBlock() instanceof AbstractFurnaceBlock) {
+                            bot.swing(InteractionHand.MAIN_HAND, true);
+                            bot.getController().getWorldView().onObservedBlockMutated(level, placeSpot);
+                            ownedFurnacePos = placeSpot.immutable();
+                            furnaceWatchUntilMs = System.currentTimeMillis() + 55_000L;
+                            placeClickCooldown = 8;
+                            cachedCanCookUntilTick = -1L;
+                            if (!bot.getController().getHomesteadManager().isOwnedBlockPos(placeSpot)) {
+                                EphemeralBlockTracker.recordPlacedBlock(
+                                    level, placeSpot, level.getBlockState(placeSpot),
+                                    "temp_cook_furnace", "food_cook_furnace:" + placeSpot.toShortString(),
+                                    EphemeralBlockTracker.ReclaimClass.WORKSTATION
+                                );
+                            }
+                            AgentTelemetryProbe.record("PROVISION", "SETUP_FIELD_COOK_FURNACE", 0L, "pos=" + placeSpot.toShortString());
+                        }
+                    });
+                    return true;
+                }
+            }
+        }
+
         // Tier 3: Wilderness Campfire Setup (when holding >=2 raw meats, <24 cooked nutrition, and logs+coal available)
         if (profile.rawCookableCount() >= 2 && profile.cookedNutritionTotal() < 24 && canSetupWildernessCampfire(level, bot)) {
             BlockPos placeSpot = findWildCampfireSpot(level, bot);
             if (placeSpot != null) {
                 int campSlot = ensureCampfireInHotbarOrCraft(bot);
                 if (campSlot >= 0) {
+                    Vec3 campHitVec = Vec3.atCenterOf(placeSpot.below()).add(0, 0.5, 0);
                     arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "place_campfire_look",
-                        () -> gaze.trackPoint(bot, Vec3.atCenterOf(placeSpot.below()).add(0, 0.5, 0), 1.0f, false));
+                        () -> gaze.trackPoint(bot, campHitVec, 1.0f, false));
                     arbiter.submit(ChannelArbiter.Channel.MAINHAND, 64, 2, "place_campfire", true, () -> {
+                        if (!GazeController.isLookAligned(bot, campHitVec, 32.0f)) return;
                         bot.getInventory().selected = campSlot;
-                        BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(placeSpot.below()).add(0, 0.5, 0), Direction.UP, placeSpot.below(), false);
+                        BlockHitResult hit = new BlockHitResult(campHitVec, Direction.UP, placeSpot.below(), false);
                         var res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
                         if (res.consumesAction() && level.getBlockState(placeSpot).getBlock() instanceof CampfireBlock) {
                             bot.swing(InteractionHand.MAIN_HAND, true);

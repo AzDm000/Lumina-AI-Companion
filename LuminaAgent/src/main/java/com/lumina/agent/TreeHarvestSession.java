@@ -237,7 +237,7 @@ public final class TreeHarvestSession implements ExecutionSession {
         GazeController gaze = ctx.gaze();
         ChannelArbiter arbiter = ctx.arbiter();
 
-        if (soilPos == null || ++sessionTicks > 520) {
+        if (soilPos == null || (phase != Phase.REPLANT_SAPLING && ++sessionTicks > 520) || sessionTicks > 620) {
             resetState();
             return false;
         }
@@ -314,9 +314,20 @@ public final class TreeHarvestSession implements ExecutionSession {
                     return true;
                 }
 
-                int axeSlot = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.getItem() instanceof AxeItem);
+                // Select best UTILITY axe via LogicalRoleCatalog (preserves Sharpness V combat Diamond Axes!)
+                int axeSlot = -1;
+                double bestAxeScore = -1.0;
+                for (int i = 0; i < 36; i++) {
+                    ItemStack cand = bot.getInventory().getItem(i);
+                    if (cand.isEmpty() || !(cand.getItem() instanceof AxeItem)) continue;
+                    double sc = LogicalRoleCatalog.scoreUtilityAxe(cand, i < 9);
+                    if (sc > bestAxeScore) {
+                        bestAxeScore = sc;
+                        axeSlot = i;
+                    }
+                }
                 if (axeSlot >= 9) {
-                    HomesteadManager.promoteToHotbar(bot.getInventory(), axeSlot);
+                    bot.getController().getLoadoutPrep().requestSlotFetch(axeSlot);
                 }
 
                 TacticalBlackboard.EntityBelief poacher = bot.getController().getTacticalBlackboard()

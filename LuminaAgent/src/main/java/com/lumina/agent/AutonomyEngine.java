@@ -888,21 +888,40 @@ public final class AutonomyEngine {
                     caveScalePrior >= 0.35 ? "趁大型天然矿洞暴露矿脉顺势深入扫矿（煤/铁/钻石）" : "寻找自然洞穴插火把探矿（煤/铁/钻石）",
                     null, 1, caveDesire, 0.15 * wanderlust, 0.6);
             }
-            // Prerequisite Pressure Backpropagation: if high mining demand is bottlenecked by wood/torches/bag space,
-            // elevate the exact preparation task so she stocks up BEFORE diving underground!
+            // Prerequisite Pressure Backpropagation: elevate exact prep task for ANY critical bottleneck!
             double prepBoost = caveReadiness.prerequisiteBoost(kitDeficit.caveMiningDemand());
             if (prepBoost > 0.12) {
                 switch (caveReadiness.bottleneck()) {
                     case WOOD_SUPPORT -> {
                         int desiredLogs = Math.max(6, (int) Math.ceil(kitDeficit.logDeficit()));
+                        Item plankTarget = pickBiomePlankTarget(inv);
                         addCandidate(candidates, now, "prep_expedition_wood", ProjectKind.CRAFT_TARGET,
-                            "下矿前先备足原木/木板（地下合成火把与备用镐支撑）", Items.OAK_PLANKS, desiredLogs * 4,
+                            "下矿前先备足原木/木板（地下合成火把与备用镐支撑）", plankTarget, desiredLogs * 4,
                             Math.min(0.86, 0.42 + prepBoost), 0.0, 0.3);
                     }
                     case TORCH_LIGHT -> scoreCraftCandidate(level, bot, candidates, now, "prep_expedition_torches",
                         "下矿前先准备火把照明", Items.TORCH, 16, Math.min(0.84, 0.40 + prepBoost), "下矿前先准备火把照明");
+                    case FOOD -> {
+                        FoodProvisioner.FoodReserveProfile fp = FoodProvisioner.analyzeInventory(level, bot);
+                        boolean hasFurnaceCarriedOrNear = HomesteadManager.findItemInInventory(
+                            inv, s -> s.is(Items.FURNACE) || s.is(Items.SMOKER)
+                        ) >= 0 || findEmptyOrOwnedNearbyFurnace(level, bot, 20) != null;
+                        if (fp.rawCookableCount() >= 2 && !hasFurnaceCarriedOrNear) {
+                            scoreCraftCandidate(level, bot, candidates, now, "prep_expedition_furnace",
+                                "下矿前先做熔炉烤熟随身生食备足口粮", Items.FURNACE, 1,
+                                Math.min(0.84, 0.44 + prepBoost), "包里有生食但缺熔炉，先做熔炉烤熟");
+                        }
+                    }
+                    case WATER_BUCKET -> {
+                        if (TechTreePlanner.countCarried(inv, Items.WATER_BUCKET) == 0
+                            && TechTreePlanner.countCarried(inv, Items.BUCKET) == 0 && totalIronAvail >= 3) {
+                            scoreCraftCandidate(level, bot, candidates, now, "craft_bucket", "打造铁桶装水防摔/灭火",
+                                Items.BUCKET, 1, Math.min(0.82, 0.44 + prepBoost), "下矿前备一只水桶防摔防岩浆");
+                        }
+                    }
                     case INVENTORY_SPACE -> {
-                        if (hm.hasHomestead() && hm.hasValuableSurplusWorthStoring(bot) && !hm.needsStorageExpansion()) {
+                        if (hm.hasHomestead() && hm.hasValuableSurplusWorthStoring(bot) && !hm.needsStorageExpansion()
+                            && candidates.stream().noneMatch(c -> "store_surplus_l3".equals(c.id()))) {
                             addCandidate(candidates, now, "store_surplus_l3", ProjectKind.STORE_SURPLUS_L3,
                                 "下矿前先回基地腾空背包", null, 1, Math.min(0.86, 0.45 + prepBoost), 0.0, 0.2);
                         }
@@ -3488,12 +3507,14 @@ public final class AutonomyEngine {
             ? ws.tickPacedMenuInteraction(
                 level, bot, cp, bot.getController().getGaze(), arbiter, "l3_deposit", 27,
                 () -> {
-                    Container c = hm.openAndAuditOwnedStorage(bot, cp);
+                    Container c = ws.getPacedOpsExecuted() == 0
+                        ? hm.openAndAuditOwnedStorage(bot, cp)
+                        : HomesteadManager.resolveAccessibleOwnedContainer(level, cp);
                     if (c == null) return false;
                     return hm.depositOneSurplusStackIntoOpenedStorage(bot, cp, c);
                 },
                 () -> {
-                    Container c = hm.openAndAuditOwnedStorage(bot, cp);
+                    Container c = HomesteadManager.resolveAccessibleOwnedContainer(level, cp);
                     if (c != null) hm.finishPacedStorageDepositSession(bot, cp, c);
                     moreToDeposit[0] = hm.hasValuableSurplusWorthStoring(bot);
                 }
@@ -3916,8 +3937,25 @@ public final class AutonomyEngine {
             && TechTreePlanner.armorTierScore(bot.getItemBySlot(EquipmentSlot.FEET)) >= 4;
     }
 
+    /** Selects a plank output matching the bot's carried log species (avoids OAK biome-lock clear-cutting!). */
+    private static Item pickBiomePlankTarget(Inventory inv) {
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty()) continue;
+            if (st.is(Items.BIRCH_LOG) || st.is(Items.BIRCH_WOOD)) return Items.BIRCH_PLANKS;
+            if (st.is(Items.SPRUCE_LOG) || st.is(Items.SPRUCE_WOOD)) return Items.SPRUCE_PLANKS;
+            if (st.is(Items.JUNGLE_LOG) || st.is(Items.JUNGLE_WOOD)) return Items.JUNGLE_PLANKS;
+            if (st.is(Items.ACACIA_LOG) || st.is(Items.ACACIA_WOOD)) return Items.ACACIA_PLANKS;
+            if (st.is(Items.DARK_OAK_LOG) || st.is(Items.DARK_OAK_WOOD)) return Items.DARK_OAK_PLANKS;
+            if (st.is(Items.MANGROVE_LOG) || st.is(Items.MANGROVE_WOOD)) return Items.MANGROVE_PLANKS;
+            if (st.is(Items.CHERRY_LOG) || st.is(Items.CHERRY_WOOD)) return Items.CHERRY_PLANKS;
+            if (st.is(Items.OAK_LOG) || st.is(Items.OAK_WOOD)) return Items.OAK_PLANKS;
+        }
+        return Items.OAK_PLANKS;
+    }
+
     @Nullable
-    private static BlockPos findAdjacentWorkstationSpot(ServerLevel level, AgentPlayer bot) {
+    static BlockPos findAdjacentWorkstationSpot(ServerLevel level, AgentPlayer bot) {
         BlockPos origin = bot.blockPosition();
         // Fast pass: direct 4 horizontal neighbors at same Y
         for (Direction d : Direction.Plane.HORIZONTAL) {

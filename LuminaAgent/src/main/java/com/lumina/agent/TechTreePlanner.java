@@ -584,8 +584,9 @@ public final class TechTreePlanner {
         if (depth > 5 || !visiting.add(target)) {
             return classifyRawGatherLeaf(target, needed);
         }
-        // Single-call DAG memoization (only reuse cached result when needed == 1 to avoid under-counting batch deficits)
-        if (needed <= 1) {
+        // Single-call DAG memoization: only reuse/store when visiting.size()==1 (top-level sub-tree)
+        // so cycle-pruned deep branches can never poison sibling branches with suboptimal/UNREACHABLE results!
+        if (needed <= 1 && visiting.size() == 1) {
             PlanStep cached = memo.get(target);
             if (cached != null) {
                 visiting.remove(target);
@@ -768,7 +769,7 @@ public final class TechTreePlanner {
             }
 
             PlanStep result = bestSubStep != null ? bestSubStep : classifyRawGatherLeaf(target, needed);
-            if (needed <= 1) {
+            if (needed <= 1 && visiting.size() == 1) {
                 memo.put(target, result);
             }
             return result;
@@ -1375,27 +1376,28 @@ public final class TechTreePlanner {
     /** Single canonical furnace fuel predicate shared by both TechTreePlanner and AutonomyEngine (zero mismatch!). */
     public static boolean isUsableFurnaceFuel(ItemStack st) {
         if (st == null || st.isEmpty()) return false;
-        if (st.is(Items.COAL) || st.is(Items.CHARCOAL) || st.is(Items.STICK)) return true;
-        if (st.is(ItemTags.PLANKS) || st.is(ItemTags.LOGS_THAT_BURN)) return true;
-        // Fallback for headless unit tests where DataPack tags are unbound (excludes non-flammable Nether stems/planks)
         String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
+        // MC 1.21.4: Crimson/Warped Nether planks/stems are in #minecraft:planks yet have burnDuration == 0!
         if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
+        if (st.is(Items.COAL) || st.is(Items.CHARCOAL) || st.is(Items.COAL_BLOCK)
+            || st.is(Items.BLAZE_ROD) || st.is(Items.STICK)) return true;
+        if (st.is(ItemTags.PLANKS) || st.is(ItemTags.LOGS_THAT_BURN)) return true;
         return id.endsWith("_planks") || id.endsWith("_log") || id.endsWith("_wood");
     }
 
     public static boolean isBurnableLogItem(ItemStack st) {
         if (st == null || st.isEmpty()) return false;
-        if (st.is(ItemTags.LOGS_THAT_BURN)) return true;
         String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
         if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
+        if (st.is(ItemTags.LOGS_THAT_BURN)) return true;
         return id.endsWith("_log") || id.endsWith("_wood");
     }
 
     public static boolean isBurnablePlanksItem(ItemStack st) {
         if (st == null || st.isEmpty()) return false;
-        if (st.is(ItemTags.PLANKS)) return true;
         String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
         if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
+        if (st.is(ItemTags.PLANKS)) return true;
         return id.endsWith("_planks");
     }
 
@@ -1405,16 +1407,19 @@ public final class TechTreePlanner {
         if (level != null) {
             return Math.max(0, level.fuelValues().burnDuration(st));
         }
+        if (st.is(Items.COAL_BLOCK)) return 16000;
+        if (st.is(Items.BLAZE_ROD)) return 2400;
         if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) return 1600;
         if (isBurnablePlanksItem(st) || isBurnableLogItem(st)) return 300;
         if (st.is(Items.STICK)) return 100;
         return 0;
     }
 
-    /** Energy-density preference tier when slot 1 is empty: Coal/Charcoal > Planks > Logs > Sticks. */
+    /** Energy-density preference tier when slot 1 is empty: Coal/Charcoal > BlazeRod/CoalBlock > Planks > Logs > Sticks. */
     public static int fuelPriorityTier(ItemStack st) {
         if (st == null || st.isEmpty()) return -1;
         if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) return 4;
+        if (st.is(Items.COAL_BLOCK) || st.is(Items.BLAZE_ROD)) return 4;
         if (isBurnablePlanksItem(st)) return 3;
         if (isBurnableLogItem(st)) return 2;
         if (st.is(Items.STICK)) return 1;

@@ -842,7 +842,8 @@ public final class TacticalBlackboard {
             boolean sameFloorAcoustic = absDy < 2.15;
             boolean makingNoise = !le.isCrouching()
                 && (le.getDeltaMovement().horizontalDistanceSqr() > 0.0025 || le.isUsingItem() || le.swinging);
-            boolean audioClue = !canSee && !nametagSeen && sameFloorAcoustic && dist <= 9.0 && makingNoise;
+            boolean audioClue = !canSee && !nametagSeen && !isCommandInvisibleNaked(le)
+                && sameFloorAcoustic && dist <= 9.0 && makingNoise;
 
             // REMOVED 112m wall-penetrating companionTrail GPS lock & explicitAttackUuid wallhack!
             // Perception strictly flows from direct visual sight, vanilla 64m translucent nametag, or same-floor acoustic clue.
@@ -880,8 +881,6 @@ public final class TacticalBlackboard {
                 b.lastVisibleMs = now;
                 b.uncertaintyRadius = particleSigma;
                 b.lastObservedMs = now;
-                b.profile = ThreatProfile.infer(le);
-                b.baseArchetype = isPlayer ? 2.2 : b.profile.basePowerRating();
                 ItemStack main = faintParticleOnly ? ItemStack.EMPTY : le.getMainHandItem();
                 if (faintParticleOnly) {
                     b.gearScore = 1.0;
@@ -889,6 +888,8 @@ public final class TacticalBlackboard {
                     b.observedHeldItem = "";
                     b.observedRanged = false;
                 } else {
+                    b.profile = ThreatProfile.infer(le);
+                    b.baseArchetype = isPlayer ? 2.2 : b.profile.basePowerRating();
                     b.gearScore = estimateObservableGearScore(le);
                     b.observedArmorTier = estimateObservableArmorTier(le);
                     b.observedHeldItem = main.isEmpty() ? "" : BuiltInRegistries.ITEM.getKey(main.getItem()).getPath();
@@ -989,24 +990,25 @@ public final class TacticalBlackboard {
                 }
                 if (raisingShield) {
                     if (!b.habits.prevRaisingShield || now - b.habits.lastShieldEventMs >= CUE_KEEPALIVE_MS) {
-                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_RAISE_SHIELD, b.uuid, le.position(), frontal, 1.0f, now);
+                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_RAISE_SHIELD, b.uuid, observedPos, frontal, 1.0f, now);
                         b.habits.lastShieldEventMs = now;
                     }
                 } else if (b.habits.prevRaisingShield) {
-                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_LOWER_SHIELD, b.uuid, le.position(), frontal, 0.0f, now);
+                    perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_LOWER_SHIELD, b.uuid, observedPos, frontal, 0.0f, now);
                     b.habits.lastShieldEventMs = now;
                 }
-                if (le.swinging) {
+                boolean observedSwing = !faintParticleOnly && le.swinging;
+                if (observedSwing) {
                     if (!b.habits.prevSwinging || now - b.habits.lastSwingEventMs >= 250L) {
-                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_SWING, b.uuid, le.position(), frontal, 1.0f, now);
+                        perceptionQueue.observe(PerceptionQueue.EventType.ENEMY_SWING, b.uuid, observedPos, frontal, 1.0f, now);
                         b.habits.lastSwingEventMs = now;
                     }
                 }
-                b.habits.prevSwinging = le.swinging;
+                b.habits.prevSwinging = observedSwing;
 
                 updateOpponentProfile(bot, le, b, holdingAxe, raisingShield, aimingRanged);
 
-                if (b.isPlayer) {
+                if (b.isPlayer && !faintParticleOnly) {
                     double dtSec = b.social.lastUpdateMs > 0L
                         ? Math.max(0.05, (now - b.social.lastUpdateMs) / 1000.0)
                         : 0.25;

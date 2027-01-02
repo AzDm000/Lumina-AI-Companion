@@ -139,9 +139,13 @@ public final class ChannelArbiter {
         executedOwner.put(ch, winner.owner);
         if (winner.lockTicks > 0) {
             LockState ls = locks.computeIfAbsent(ch, k -> new LockState());
+            boolean sameOwner = winner.owner.equals(ls.owner);
             ls.owner = winner.owner;
             ls.priority = winner.basePriority;
-            ls.remainingTicks = Math.max(ls.remainingTicks, winner.lockTicks);
+            // Never inherit a preempted lower-priority owner's remaining lock duration!
+            ls.remainingTicks = sameOwner
+                ? Math.max(ls.remainingTicks, winner.lockTicks)
+                : winner.lockTicks;
         }
         activeExecutingChannel = ch;
         try {

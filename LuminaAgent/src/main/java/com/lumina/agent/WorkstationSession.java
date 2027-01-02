@@ -185,8 +185,22 @@ public final class WorkstationSession {
         return Math.max(10, Math.min(28, computeKlmGuiTicks(estimatedOps)));
     }
 
+    /** Number of paced slot operations executed so far in the current open session (0 on first beat). */
+    public int getPacedOpsExecuted() {
+        return pacedOpsExecuted;
+    }
+
+    @Nullable private Runnable pendingCancelFinishCallback = null;
+    @Nullable private BlockPos directUseCompletedPos = null;
+    private String directUseCompletedOwner = "";
+
     /** Safely closes any open vanilla container menu (triggering real lid-close animation & sound) and resets state. */
     public void cancelIfOpen(AgentPlayer bot) {
+        if (pendingCancelFinishCallback != null && phase == Phase.OPEN_DWELL && pacedOpsExecuted > 0) {
+            Runnable cb = pendingCancelFinishCallback;
+            pendingCancelFinishCallback = null;
+            try { cb.run(); } catch (Exception ignored) {}
+        }
         if (bot != null && bot.containerMenu != bot.inventoryMenu) {
             bot.closeContainer();
         }
@@ -197,11 +211,12 @@ public final class WorkstationSession {
         if (screenMode == ScreenMode.CONTAINER_MENU) {
             screenMode = ScreenMode.WORLD;
             leaseOwner = "";
+            leasedThisTick = false;
         }
-        leasedThisTick = false;
         phase = Phase.IDLE;
         activePos = null;
         activeOwner = "";
+        pendingCancelFinishCallback = null;
         aimTimeoutTicks = 0;
         totalDwellTicks = 12;
         dwellTicksRemaining = 0;
@@ -564,6 +579,7 @@ public final class WorkstationSession {
         screenMode = ScreenMode.CONTAINER_MENU;
         leasedThisTick = true;
         leaseOwner = owner != null ? owner : "container";
+        pendingCancelFinishCallback = onSessionFinish;
         final Vec3 aimPoint = hit.getLocation();
 
         if (phase == Phase.IDLE) {
@@ -644,6 +660,7 @@ public final class WorkstationSession {
         openElapsedTicks++;
         if (closeCountdownTicks >= 0) {
             if (--closeCountdownTicks <= 0) {
+                pendingCancelFinishCallback = null;
                 if (onSessionFinish != null) {
                     onSessionFinish.run();
                 }
@@ -681,33 +698,42 @@ public final class WorkstationSession {
         double maxReach,
         @Nullable Runnable onConsumed
     ) {
-        if (targetPos == null || bot.isDeadOrDying()) return Status.FAILED;
+        if (targetPos == null || bot.isDeadOrDying() || bot.hurtTime > 0) return Status.FAILED;
+        if (screenMode == ScreenMode.PLAYER_INVENTORY) return Status.IN_PROGRESS;
+        if (directUseCompletedPos != null && directUseCompletedPos.equals(targetPos)
+            && directUseCompletedOwner.equals(owner != null ? owner : "")) {
+            directUseCompletedPos = null;
+            directUseCompletedOwner = "";
+            return Status.COMPLETED;
+        }
         BlockHitResult hit = raycastBlockHit(level, bot, targetPos, maxReach);
         if (hit == null) return Status.NEED_APPROACH;
 
         final Vec3 aimPoint = hit.getLocation();
         final BlockHitResult clickHit = hit;
-        final boolean[] done = {false};
+        final BlockPos targetImmutable = targetPos.immutable();
+        final String ownerKey = owner != null ? owner : "";
 
-        arbiter.submit(ChannelArbiter.Channel.LOOK, 66, 1, owner + "_look",
+        arbiter.submit(ChannelArbiter.Channel.LOOK, 66, 1, ownerKey + "_look",
             () -> gaze.trackPoint(bot, aimPoint, 1.15f, false));
-        arbiter.submit(ChannelArbiter.Channel.MOVE, 64, 1, owner + "_stand", () -> {
+        arbiter.submit(ChannelArbiter.Channel.MOVE, 64, 1, ownerKey + "_stand", () -> {
             bot.zza = 0.0f;
             bot.xxa = 0.0f;
             bot.setSprinting(false);
             bot.setShiftKeyDown(false);
         });
-        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 68, 2, owner + "_use", true, () -> {
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 68, 2, ownerKey + "_use", true, () -> {
             if (!GazeController.isLookAligned(bot, aimPoint, 24.0f) || bot.isShiftKeyDown()) return;
             InteractionResult res = bot.gameMode.useItemOn(
                 bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, clickHit
             );
             bot.swing(InteractionHand.MAIN_HAND, true);
             if (res.consumesAction()) {
-                done[0] = true;
+                directUseCompletedPos = targetImmutable;
+                directUseCompletedOwner = ownerKey;
                 if (onConsumed != null) onConsumed.run();
             }
         });
-        return done[0] ? Status.COMPLETED : Status.IN_PROGRESS;
+        return Status.IN_PROGRESS;
     }
 }

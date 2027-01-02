@@ -926,11 +926,36 @@ public final class AgentController {
         // Reset single exclusive ScreenMode per-tick lease before any planner or behavior runs
         workstationSession.beginTick();
 
+        // Phase-1 door opening for doors encountered by MOVE on the previous tick (never discarded inside MOVE commit!)
+        if (pendingMoveDoorPos != null) {
+            BlockPos doorPos = pendingMoveDoorPos;
+            pendingMoveDoorPos = null;
+            if (bot.blockPosition().distSqr(doorPos) <= 10.24 && CompatBridge.canUseDoorInClaim(bot, doorPos)) {
+                ServerLevel doorLevel = bot.serverLevel();
+                BlockState dst = doorLevel.getBlockState(doorPos);
+                boolean stillOpenable = (dst.getBlock() instanceof DoorBlock d && d.type().canOpenByHand() && !dst.getValue(DoorBlock.OPEN))
+                    || (dst.getBlock() instanceof FenceGateBlock && !dst.getValue(FenceGateBlock.OPEN))
+                    || (Pathfinder.isHandOpenableTrapdoor(dst) && dst.getValue(TrapDoorBlock.OPEN));
+                if (stillOpenable) {
+                    Vec3 doorCenter = Vec3.atCenterOf(doorPos);
+                    arbiter.submit(ChannelArbiter.Channel.LOOK, 48, 0, "move_door_look",
+                        () -> gaze.trackPoint(bot, doorCenter, 1.0f, false));
+                    arbiter.submit(ChannelArbiter.Channel.MAINHAND, 50, 1, "move_door", true, () -> {
+                        if (!GazeController.isLookAligned(bot, doorCenter, 55.0f)) return;
+                        bot.gameMode.useItemOn(bot, doorLevel, bot.getMainHandItem(), InteractionHand.MAIN_HAND,
+                            new BlockHitResult(doorCenter, Direction.UP, doorPos, false));
+                        arbiter.swingMainHand(bot);
+                    });
+                }
+            }
+        }
+
         // Opportunity-Window Inventory GUI Batch Swapper & Crossbow/Tipped-Arrow Preload (mutually exclusive with Container GUI!)
         loadoutPrep.tick(bot, tacticalBlackboard, arsenal, workstationSession, arbiter);
 
-        // Boat driving via ChannelArbiter when riding a boat toward a destination
-        if (bot.getVehicle() instanceof AbstractBoat boat) {
+        // Boat driving via ChannelArbiter (ONLY when safe — never bypasses imminent Creeper/FLEE survival check!)
+        if (bot.getVehicle() instanceof AbstractBoat boat && combat.findImminentExplosive() == null
+            && bot.getHealth() > bb.retreatHp) {
             BlockPos waterDest = bb.gotoPos != null ? bb.gotoPos
                 : (movementExecutor.getActiveGoal() != null ? movementExecutor.getActiveGoal()
                     : (companionPartner != null && companionPartner.level() == bot.level() && bot.distanceTo(companionPartner) > bb.followDistance
@@ -1023,7 +1048,13 @@ public final class AgentController {
         // Stage 1: If enemy is in close melee (<4.8m), keep weapon active for knockback & sprint-separate first!
         // Stage 2: Once safe gap opens (or behind cover / elevated / GApple), commit vanilla chew until swallowed!
         long tDecideStart = System.nanoTime();
-        int bestFoodSlot = findEdibleSlot();
+        boolean inActiveFight = bestCombatTarget != null && bot.distanceTo(bestCombatTarget) < 14.0;
+        int gappleSlot = findGoldenAppleSlot();
+        int routineFoodSlot = findRoutineSafeFoodSlot();
+        boolean wantEmergencyGapple = survivalMode && gappleSlot >= 0 && (inActiveFight
+            ? bot.getHealth() <= 11.5f
+            : (bot.getHealth() <= 8.0f && !bot.hasEffect(net.minecraft.world.effect.MobEffects.REGENERATION)));
+        int bestFoodSlot = wantEmergencyGapple ? gappleSlot : (routineFoodSlot >= 0 ? routineFoodSlot : gappleSlot);
         boolean desireEat = false;
         boolean activelyEating = false;
         boolean preferEatSeparation = false;
@@ -1032,7 +1063,6 @@ public final class AgentController {
             var foodProps = foodStack.get(DataComponents.FOOD);
             int nutrition = foodProps != null ? foodProps.nutrition() : 0;
             boolean isGoldenApple = foodStack.is(Items.GOLDEN_APPLE) || foodStack.is(Items.ENCHANTED_GOLDEN_APPLE);
-            boolean inActiveFight = bestCombatTarget != null && bot.distanceTo(bestCombatTarget) < 14.0;
             boolean explicitHungry = explicitEatRemaining > 0;
             boolean autoHungry = survivalMode && (inActiveFight
                 ? (isGoldenApple
@@ -2355,21 +2385,13 @@ public final class AgentController {
             bucketRefillWaterPos = null;
         }
 
-        // 2. Return home after distant foraging or high inventory fullness pressure (ONLY if she actually has an L3 chest to unload!)
-        if (homesteadManager.getOwnedChestPos() != null
-            && CompanionDirector.computeInventoryFullnessPressure(bot) > 0.65
-            && HomeGravityField.primaryHomeDim().equals(currentDimKey())) {
-            BlockPos home = currentHomeTarget();
-            if (bot.blockPosition().distSqr(home) > 64.0) {
-                returnHomePos = home;
-                returnHomeTimeout = 240;
-            }
-        }
+        // 2. Return home ONLY after distant foraging (inventory storage unloading is owned solely by AutonomyEngine's
+        //    distance-coupled store_surplus_l3 so tickIdle NEVER runs a contradicting P_inv>0.65 no-mine A* storm!)
         if (needReturnHomeAfterForage && hasAnyFoodInInventory()) {
             needReturnHomeAfterForage = false;
             forageRoamPos = null;
             BlockPos homeTarget = currentHomeTarget();
-            if (bot.blockPosition().distSqr(homeTarget) > 100.0) {
+            if (returnHomePos == null && bot.blockPosition().distSqr(homeTarget) > 100.0) {
                 returnHomePos = homeTarget;
                 returnHomeTimeout = 240;
             }
@@ -2379,7 +2401,8 @@ public final class AgentController {
                 returnHomePos = null;
             } else {
                 hasIdleAnchor = false;
-                movementExecutor.tickNavigate(bot, returnHomePos, 3.0, false, false, false, 0.90, true, fallMitigation, arbiter);
+                boolean allowSubEscape = worldView.isSubterranean(bot.serverLevel(), bot.blockPosition());
+                movementExecutor.tickNavigate(bot, returnHomePos, 3.0, false, allowSubEscape, allowSubEscape, 0.90, true, fallMitigation, arbiter);
                 return;
             }
         }
@@ -2919,6 +2942,8 @@ public final class AgentController {
         if (!ahead.equals(cur)) tryOpenDoorOrGate(ahead);
     }
 
+    @Nullable private BlockPos pendingMoveDoorPos = null;
+
     private void tryOpenDoorOrGate(BlockPos pos) {
         ServerLevel level = bot.serverLevel();
         if (!CompatBridge.canUseDoorInClaim(bot, pos)) return;
@@ -2927,14 +2952,8 @@ public final class AgentController {
             || (state.getBlock() instanceof FenceGateBlock && !state.getValue(FenceGateBlock.OPEN))
             || (Pathfinder.isHandOpenableTrapdoor(state) && state.getValue(TrapDoorBlock.OPEN));
         if (!openable) return;
-        final BlockPos doorPos = pos.immutable();
-        final Vec3 doorCenter = Vec3.atCenterOf(doorPos);
-        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 50, 1, "move_door", true, () -> {
-            if (!GazeController.isLookAligned(bot, doorCenter, 55.0f)) return;
-            bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND,
-                new BlockHitResult(doorCenter, Direction.UP, doorPos, false));
-            arbiter.swingMainHand(bot);
-        });
+        // Defer MAINHAND submission to next tick Phase 1 (since moveAlongWorldVector runs inside MOVE commit after MAINHAND!)
+        pendingMoveDoorPos = pos.immutable();
     }
 
     void tryDeployBoatInWater(BlockPos dest) {
@@ -3385,28 +3404,45 @@ public final class AgentController {
         return total;
     }
 
-    public int findEdibleSlot() {
+    public int findGoldenAppleSlot() {
         int bestSlot = -1;
-        double bestQuality = -1.0;
+        int bestRank = -1;
         for (int i = 0; i < 9; i++) {
             ItemStack st = bot.getInventory().getItem(i);
-            if (st.isEmpty()) continue;
+            if (st.is(Items.ENCHANTED_GOLDEN_APPLE) && bestRank < 2) {
+                bestRank = 2;
+                bestSlot = i;
+            } else if (st.is(Items.GOLDEN_APPLE) && bestRank < 1) {
+                bestRank = 1;
+                bestSlot = i;
+            }
+        }
+        return bestSlot;
+    }
+
+    /** Finds best routine safe food in hotbar (excludes Golden Apples, raw cookables, and poisonous/rotten junk!). */
+    public int findRoutineSafeFoodSlot() {
+        int bestSlot = -1;
+        double bestQuality = -1.0;
+        ServerLevel level = bot.serverLevel();
+        for (int i = 0; i < 9; i++) {
+            ItemStack st = bot.getInventory().getItem(i);
+            if (st.isEmpty() || st.is(Items.GOLDEN_APPLE) || st.is(Items.ENCHANTED_GOLDEN_APPLE)) continue;
+            if (!HomesteadManager.isSafeQualityFood(level, st)) continue;
             var props = st.get(DataComponents.FOOD);
-            // Respect vanilla canEat(canAlwaysEat): never pull out Steak/Bread at 20/20 full hunger!
-            if (props != null && bot.canEat(props.canAlwaysEat()) && !FoodProvisioner.isRawCookable(bot.serverLevel(), st)) {
+            if (props != null && bot.canEat(props.canAlwaysEat())) {
                 double q = props.nutrition() * 2.0 + props.saturation() * 3.0;
-                if (st.is(Items.ENCHANTED_GOLDEN_APPLE)) q += 60.0;
-                else if (st.is(Items.GOLDEN_APPLE)) q += 35.0;
                 if (q > bestQuality) {
                     bestQuality = q;
                     bestSlot = i;
                 }
             }
         }
-        // Fallback: if starving (foodLevel <= 6) and ONLY raw meat exists in hotbar, allow emergency raw bite
+        // Starvation emergency fallback (foodLevel <= 6): allow raw cookable meat/fish (NEVER poisonous/rotten junk!)
         if (bestSlot < 0 && bot.getFoodData().getFoodLevel() <= 6) {
             for (int i = 0; i < 9; i++) {
                 ItemStack st = bot.getInventory().getItem(i);
+                if (!HomesteadManager.isCookableRawFood(level, st)) continue;
                 var props = st.get(DataComponents.FOOD);
                 if (props != null && bot.canEat(props.canAlwaysEat())) {
                     return i;
@@ -3414,6 +3450,11 @@ public final class AgentController {
             }
         }
         return bestSlot;
+    }
+
+    public int findEdibleSlot() {
+        int routine = findRoutineSafeFoodSlot();
+        return routine >= 0 ? routine : findGoldenAppleSlot();
     }
 
     private boolean hasAnyFoodInInventory() {

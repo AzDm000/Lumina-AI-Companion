@@ -1367,4 +1367,70 @@ class RefactorConvergenceInvariantsTest {
             java.nio.file.Files.deleteIfExists(tmpDir);
         }
     }
+
+    @Test
+    void round2ValuationFuelMonotonicityAndArbiterPreemptionInvariants() {
+        // 1. Strict toolTierScore monotonicity: Stone(2.0) < Iron(3.0) < Diamond(4.0) < Netherite(5.0), Shears(1.5)
+        double woodPick = HomesteadManager.toolTierScore(Items.WOODEN_PICKAXE.getDefaultInstance());
+        double stonePick = HomesteadManager.toolTierScore(Items.STONE_PICKAXE.getDefaultInstance());
+        double ironPick = HomesteadManager.toolTierScore(Items.IRON_PICKAXE.getDefaultInstance());
+        double diamondPick = HomesteadManager.toolTierScore(Items.DIAMOND_PICKAXE.getDefaultInstance());
+        double netheritePick = HomesteadManager.toolTierScore(Items.NETHERITE_PICKAXE.getDefaultInstance());
+        double shearsScore = HomesteadManager.toolTierScore(Items.SHEARS.getDefaultInstance());
+        assertEquals(1.0, woodPick, 1e-6);
+        assertEquals(2.0, stonePick, 1e-6, "Stone pickaxe must score 2.0 (NOT 3.0) so craft_iron_pickaxe triggers!");
+        assertEquals(3.0, ironPick, 1e-6);
+        assertEquals(4.0, diamondPick, 1e-6);
+        assertEquals(5.0, netheritePick, 1e-6);
+        assertEquals(1.5, shearsScore, 1e-6, "Shears must never masquerade as Iron tier 3.0");
+        assertEquals(3.0, HomesteadManager.toolTierScore(Items.IRON_AXE.getDefaultInstance()), 1e-6);
+        assertEquals(2.0, HomesteadManager.toolTierScore(Items.STONE_AXE.getDefaultInstance()), 1e-6);
+
+        // 2. High-value compact mineral blocks & shulker/obsidian must NEVER be valued as 0.15 trash
+        assertTrue(HomesteadManager.itemRarityValue(Items.DIAMOND_BLOCK.getDefaultInstance()) >= 40.0);
+        assertTrue(HomesteadManager.itemRarityValue(Items.NETHERITE_BLOCK.getDefaultInstance()) >= 55.0);
+        assertTrue(HomesteadManager.itemRarityValue(Items.IRON_BLOCK.getDefaultInstance()) >= 15.0);
+        assertTrue(HomesteadManager.itemRarityValue(Items.SHULKER_BOX.getDefaultInstance()) >= 15.0);
+        assertTrue(HomesteadManager.itemRarityValue(Items.OBSIDIAN.getDefaultInstance()) >= 4.0);
+        // Under high distrust, diamond_block must NOT be treated as bulk material to deposit into compromised chest
+        assertTrue(HomesteadManager.evaluateDepositUtility(Items.DIAMOND_BLOCK.getDefaultInstance(), 0.70, 0.85) < 0.0,
+            "High-value diamond_block must have negative deposit utility under high chest distrust");
+
+        // 3. Non-burnable Nether planks rejected as fuel; coal_block & blaze_rod accepted
+        assertFalse(TechTreePlanner.isUsableFurnaceFuel(Items.CRIMSON_PLANKS.getDefaultInstance()),
+            "Crimson planks are non-burnable in vanilla MC 1.21.4");
+        assertFalse(TechTreePlanner.isUsableFurnaceFuel(Items.WARPED_PLANKS.getDefaultInstance()),
+            "Warped planks are non-burnable in vanilla MC 1.21.4");
+        assertTrue(TechTreePlanner.isUsableFurnaceFuel(Items.BIRCH_PLANKS.getDefaultInstance()));
+        assertTrue(TechTreePlanner.isUsableFurnaceFuel(Items.COAL_BLOCK.getDefaultInstance()));
+        assertTrue(TechTreePlanner.isUsableFurnaceFuel(Items.BLAZE_ROD.getDefaultInstance()));
+        assertEquals(16000, TechTreePlanner.burnDurationTicks(null, Items.COAL_BLOCK.getDefaultInstance()));
+
+        // 4. Water bucket readiness monotonicity: no bucket < empty bucket < water bucket
+        var rNoBucket = ExpeditionEconomics.computeReadiness(ExpeditionEconomics.ReadinessProfile.CAVE_MINING, 60, 120, 8, 16, 0.9, false, false, 10);
+        var rEmptyBucket = ExpeditionEconomics.computeReadiness(ExpeditionEconomics.ReadinessProfile.CAVE_MINING, 60, 120, 8, 16, 0.9, false, true, 10);
+        var rWaterBucket = ExpeditionEconomics.computeReadiness(ExpeditionEconomics.ReadinessProfile.CAVE_MINING, 60, 120, 8, 16, 0.9, true, false, 10);
+        assertTrue(rNoBucket.scores().get(ExpeditionEconomics.ReadinessDimension.WATER_BUCKET)
+                < rEmptyBucket.scores().get(ExpeditionEconomics.ReadinessDimension.WATER_BUCKET),
+            "Crafting an empty bucket must improve WATER_BUCKET readiness, never decrease it!");
+        assertTrue(rEmptyBucket.scores().get(ExpeditionEconomics.ReadinessDimension.WATER_BUCKET)
+                < rWaterBucket.scores().get(ExpeditionEconomics.ReadinessDimension.WATER_BUCKET));
+
+        // 5. ChannelArbiter lock preemption must NOT inherit old lower-priority owner's remaining lock ticks
+        ChannelArbiter arbiter = new ChannelArbiter();
+        String[] ran = {""};
+        arbiter.beginTick();
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 50, 8, "low_long_lock", () -> ran[0] = "low_long_lock");
+        arbiter.commit();
+        arbiter.beginTick();
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 90, 1, "high_short_lock", () -> ran[0] = "high_short_lock");
+        arbiter.commit();
+        assertEquals("high_short_lock", ran[0]);
+        // Next tick (lockTicks=1 expired after beginTick decrement): prio 60 should now win cleanly!
+        arbiter.beginTick();
+        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 60, 0, "mid_owner", () -> ran[0] = "mid_owner");
+        arbiter.commit();
+        assertEquals("mid_owner", ran[0],
+            "Preempting high_short_lock(1t) must NOT inherit low_long_lock's 8-tick lock duration");
+    }
 }

@@ -118,7 +118,7 @@ public final class ExpeditionEconomics {
         m.put(ReadinessDimension.WOOD_SUPPORT, p.reqLogEquiv() <= 0 ? 1.0 : UtilityCurves.clamp01(carriedLogEquiv / p.reqLogEquiv()));
         m.put(ReadinessDimension.TORCH_LIGHT, p.reqTorchEquiv() <= 0 ? 1.0 : UtilityCurves.clamp01(carriedTorchEquiv / p.reqTorchEquiv()));
         m.put(ReadinessDimension.COMBAT_KIT, UtilityCurves.clamp01(combatKitScore));
-        m.put(ReadinessDimension.WATER_BUCKET, hasWaterBucket ? 1.0 : (hasEmptyBucket ? 0.45 : 0.70));
+        m.put(ReadinessDimension.WATER_BUCKET, hasWaterBucket ? 1.0 : (hasEmptyBucket ? 0.72 : 0.60));
         m.put(ReadinessDimension.INVENTORY_SPACE, p.reqEmptySlots() <= 0 ? 1.0 : UtilityCurves.clamp01(emptySlots / p.reqEmptySlots()));
 
         double[] weights = {

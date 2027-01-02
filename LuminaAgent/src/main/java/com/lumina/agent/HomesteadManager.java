@@ -603,6 +603,7 @@ public final class HomesteadManager {
                         continue;
                     }
                     BlockPos wp = localToWorld(center, out, u, dy, v);
+                    if (!level.hasChunkAt(wp)) continue;
                     BlockState cur = level.getBlockState(wp);
                     if (role == HomesteadLayout.CellRole.FLOOR) {
                         if (cur.isAir() || cur.canBeReplaced() || !cur.isFaceSturdy(level, wp, Direction.UP)) missingFloor++;
@@ -982,11 +983,17 @@ public final class HomesteadManager {
             else if (tt >= 2.0) val = Math.max(val, 1.8);
         }
 
-        // 3. Key survival & progression resources via ItemTags / DataComponents
-        if (stack.is(Items.NETHERITE_INGOT) || stack.is(Items.NETHERITE_SCRAP) || stack.is(Items.ANCIENT_DEBRIS)) val = Math.max(val, 22.0);
+        // 3. Key survival, storage & compact mineral resources via ItemTags / DataComponents
+        if (stack.is(Items.NETHERITE_BLOCK)) val = Math.max(val, 60.0);
+        else if (stack.is(Items.DIAMOND_BLOCK)) val = Math.max(val, 45.0);
+        else if (stack.is(Items.EMERALD_BLOCK)) val = Math.max(val, 32.0);
+        else if (stack.is(Items.IRON_BLOCK) || stack.is(Items.GOLD_BLOCK) || stack.is(Items.SHULKER_BOX)
+            || BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath().endsWith("_shulker_box")) val = Math.max(val, 18.0);
+        else if (stack.is(Items.NETHERITE_INGOT) || stack.is(Items.NETHERITE_SCRAP) || stack.is(Items.ANCIENT_DEBRIS)) val = Math.max(val, 22.0);
         else if (stack.is(Items.DIAMOND)) val = Math.max(val, 12.0);
         else if (stack.is(Items.TOTEM_OF_UNDYING) || stack.is(Items.GOLDEN_APPLE)) val = Math.max(val, 9.0);
-        else if (stack.is(Items.EMERALD) || stack.is(Items.ENDER_PEARL)) val = Math.max(val, 5.0);
+        else if (stack.is(Items.EMERALD) || stack.is(Items.ENDER_PEARL) || stack.is(Items.BLAZE_ROD)
+            || stack.is(Items.GHAST_TEAR) || stack.is(Items.OBSIDIAN)) val = Math.max(val, 5.0);
         else if (stack.is(Items.IRON_INGOT)) val = Math.max(val, 2.6);
         else if (stack.is(Items.RAW_IRON) || stack.is(Items.GOLD_INGOT) || stack.is(Items.RAW_GOLD)) val = Math.max(val, 2.2);
         else if (stack.has(DataComponents.FOOD)) val = Math.max(val, 0.85);
@@ -1002,10 +1009,11 @@ public final class HomesteadManager {
      */
     public static double evaluateDepositUtility(ItemStack stack, double invFullness, double trustDeficit) {
         if (stack.isEmpty()) return -1.0;
-        double rarityNorm = Math.min(1.8, itemRarityValue(stack) / 7.5);
-        boolean bulkMaterial = stack.getItem() instanceof BlockItem
+        double rarity = itemRarityValue(stack);
+        double rarityNorm = Math.min(1.8, rarity / 7.5);
+        boolean bulkMaterial = rarity < 2.0 && (stack.getItem() instanceof BlockItem
             || stack.is(Items.COBBLESTONE) || stack.is(Items.COBBLED_DEEPSLATE)
-            || stack.is(Items.DIRT) || stack.is(ItemTags.PLANKS) || stack.is(ItemTags.LOGS);
+            || stack.is(Items.DIRT) || stack.is(ItemTags.PLANKS) || stack.is(ItemTags.LOGS));
         double bulkWeight = bulkMaterial ? 0.85 : 0.45;
         double stackFill = (double) stack.getCount() / Math.max(1, stack.getMaxStackSize());
         return invFullness * bulkWeight + 0.22 * stackFill - trustDeficit * rarityNorm * 1.15;
@@ -1052,8 +1060,8 @@ public final class HomesteadManager {
     public static Set<Integer> computeEssentialCarrySlots(AgentPlayer bot) {
         Inventory inv = bot.getInventory();
         Set<Integer> keep = new HashSet<>();
-        int bestSword = -1, bestAxe = -1, bestPick = -1, bestRanged = -1, bestTrident = -1, shield = -1, waterBucket = -1, rod = -1;
-        double swordScore = -1, axeScore = -1, pickScore = -1, tridentScore = -1;
+        int bestSword = -1, bestAxe = -1, bestPick = -1, bestShovel = -1, bestRanged = -1, bestTrident = -1, shield = -1, waterBucket = -1, emptyBucket = -1, rod = -1;
+        double swordScore = -1, axeScore = -1, pickScore = -1, shovelScore = -1, rangedScore = -1, tridentScore = -1, shieldScore = -1, rodScore = -1;
         int keptFoodNutr = 0, keptTorches = 0, keptBlocks = 0, keptArrows = 0, keptPearls = 0, keptWind = 0;
 
         for (int i = 0; i < 36; i++) {
@@ -1070,16 +1078,28 @@ public final class HomesteadManager {
                 double sc = InventoryManager.weaponScore(st);
                 if (sc > tridentScore) { tridentScore = sc; bestTrident = i; }
             } else if (it instanceof PickaxeItem) {
-                double sc = toolTierScore(st);
+                double sc = toolTierScore(st) * 10.0 + (st.isEnchanted() ? 3.0 : 0.0)
+                    + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 0.0);
                 if (sc > pickScore) { pickScore = sc; bestPick = i; }
-            } else if ((it instanceof BowItem || it instanceof CrossbowItem) && bestRanged < 0) {
-                bestRanged = i;
-            } else if (it instanceof ShieldItem && shield < 0) {
-                shield = i;
-            } else if ((st.is(Items.WATER_BUCKET) || st.is(Items.BUCKET)) && waterBucket < 0) {
+            } else if (it instanceof net.minecraft.world.item.ShovelItem) {
+                double sc = toolTierScore(st) * 10.0 + (st.isEnchanted() ? 3.0 : 0.0);
+                if (sc > shovelScore) { shovelScore = sc; bestShovel = i; }
+            } else if (it instanceof BowItem || it instanceof CrossbowItem) {
+                double sc = (it instanceof BowItem ? 10.0 : 9.5) + (st.isEnchanted() ? 5.0 : 0.0)
+                    + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 0.0);
+                if (sc > rangedScore) { rangedScore = sc; bestRanged = i; }
+            } else if (it instanceof ShieldItem) {
+                double sc = (st.isEnchanted() ? 5.0 : 0.0)
+                    + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 1.0);
+                if (sc > shieldScore) { shieldScore = sc; shield = i; }
+            } else if (st.is(Items.WATER_BUCKET) && waterBucket < 0) {
                 waterBucket = i;
-            } else if (it instanceof FishingRodItem && rod < 0) {
-                rod = i;
+            } else if (st.is(Items.BUCKET) && emptyBucket < 0) {
+                emptyBucket = i;
+            } else if (it instanceof FishingRodItem) {
+                double sc = (st.isEnchanted() ? 5.0 : 0.0)
+                    + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 1.0);
+                if (sc > rodScore) { rodScore = sc; rod = i; }
             } else if (st.is(Items.TORCH) && keptTorches < 24) {
                 keep.add(i);
                 keptTorches += st.getCount();
@@ -1111,9 +1131,11 @@ public final class HomesteadManager {
         if (bestAxe >= 0) keep.add(bestAxe);
         if (bestTrident >= 0) keep.add(bestTrident);
         if (bestPick >= 0) keep.add(bestPick);
+        if (bestShovel >= 0) keep.add(bestShovel);
         if (bestRanged >= 0) keep.add(bestRanged);
         if (shield >= 0) keep.add(shield);
         if (waterBucket >= 0) keep.add(waterBucket);
+        else if (emptyBucket >= 0) keep.add(emptyBucket);
         if (rod >= 0) keep.add(rod);
 
         // Precursor Food Protection: when ready-to-eat rations are low (<96 nutr), protect cookable raw meat/fish
@@ -1249,14 +1271,16 @@ public final class HomesteadManager {
         // 1. Mining tool capability via DataComponents.TOOL (speed + obsidian/diamond/iron harvest legality + durability)
         Tool tool = st.get(DataComponents.TOOL);
         if (tool != null) {
-            boolean canHarvestDiamond = st.isCorrectToolForDrops(Blocks.DIAMOND_ORE.defaultBlockState());
+            if (st.getItem() instanceof net.minecraft.world.item.ShearsItem) return 1.5;
             boolean canHarvestObsidian = st.isCorrectToolForDrops(Blocks.OBSIDIAN.defaultBlockState());
+            boolean canHarvestDiamond = st.isCorrectToolForDrops(Blocks.DIAMOND_ORE.defaultBlockState());
             boolean canHarvestIron = st.isCorrectToolForDrops(Blocks.IRON_ORE.defaultBlockState());
             if (canHarvestObsidian || maxDmg >= 1800) {
                 return maxDmg >= 1800 ? 5.0 : 4.0;
             }
             if (canHarvestDiamond || maxDmg >= 1200) return maxDmg >= 1200 ? 4.0 : 3.0;
-            if (canHarvestIron || (maxDmg >= 200 && maxDmg < 1200)) return 3.0;
+            // Stone pickaxe harvests iron_ore (tier 2.0, maxDmg=131), whereas Iron tools have maxDmg >= 250!
+            if (canHarvestIron) return maxDmg >= 245 ? 3.0 : 2.0;
 
             float maxRuleSpeed = tool.defaultMiningSpeed();
             for (Tool.Rule r : tool.rules()) {
@@ -1264,7 +1288,7 @@ public final class HomesteadManager {
             }
             if (maxDmg >= 1800) return 5.0;
             if (maxDmg >= 1200) return 4.0;
-            if (maxDmg >= 200) return 3.0;
+            if (maxDmg >= 245) return 3.0;
             if (maxDmg >= 100 && maxRuleSpeed >= 3.5f) return 2.0;
             if (maxDmg >= 25) return 1.0;
         }
@@ -1360,6 +1384,7 @@ public final class HomesteadManager {
             String pk = HomesteadLayout.posKey(pos);
             DATA.containerBeliefs.remove(pk);
             DATA.furnaceBeliefs.remove(pk);
+            rebuildAggregateBelievedStock();
             changed = true;
         }
         if (site.doorPos != null) {
@@ -1412,9 +1437,7 @@ public final class HomesteadManager {
             if (cap == HomesteadLayout.StationCapability.STORAGE) {
                 boolean hadLoot = !DATA.believedChestStock.isEmpty();
                 String stolenSummary = summarizeStockTopItems(DATA.believedChestStock);
-                if (getOwnedStoragePositions().isEmpty()) {
-                    DATA.believedChestStock.clear();
-                }
+                rebuildAggregateBelievedStock();
                 DATA.storageTrustDeficit = Math.min(1.0, DATA.storageTrustDeficit + 0.78);
                 DATA.siteInsecurity = Math.min(1.0, DATA.siteInsecurity + 0.52);
                 insecurityRaised = true;
@@ -3421,12 +3444,14 @@ public final class HomesteadManager {
                     ? ws.tickPacedMenuInteraction(
                         level, bot, activeSink, bot.getController().getGaze(), arbiter, "migration_unload_dst", 27,
                         () -> {
-                            Container c = openAndAuditOwnedStorage(bot, activeSink);
+                            Container c = ws.getPacedOpsExecuted() == 0
+                                ? openAndAuditOwnedStorage(bot, activeSink)
+                                : resolveAccessibleOwnedContainer(level, activeSink);
                             if (c == null) return false;
                             return depositOneSurplusStackIntoOpenedStorage(bot, activeSink, c);
                         },
                         () -> {
-                            Container c = openAndAuditOwnedStorage(bot, activeSink);
+                            Container c = resolveAccessibleOwnedContainer(level, activeSink);
                             if (c != null) finishPacedStorageDepositSession(bot, activeSink, c);
                         }
                     )
@@ -3482,13 +3507,26 @@ public final class HomesteadManager {
         }
 
         Container srcCont = resolveAccessibleOwnedContainer(level, srcPos);
-        boolean hasItemsInSrc = false;
-        if (srcCont != null) {
-            for (int s = 0; s < srcCont.getContainerSize(); s++) {
-                if (!srcCont.getItem(s).isEmpty()) {
-                    hasItemsInSrc = true;
-                    break;
+        if (srcCont == null) {
+            // Chest lid temporarily blocked: NEVER fall through into Phase 3 and smash a full chest!
+            BlockPos aboveLid = srcPos.above();
+            BlockState aboveSt = level.getBlockState(aboveLid);
+            if (!aboveSt.isAir() && !aboveSt.getCollisionShape(level, aboveLid).isEmpty()
+                && CompatBridge.canEditClaim(bot, aboveLid)
+                && !SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, aboveLid, aboveSt)) {
+                if (MovementExecutor.canMineFromEye(level, bot, aboveLid, MovementPhysics.INTERACT_REACH)) {
+                    moveExec.tickProgressiveMineBlock(bot, level, bot.getController().getGaze(), aboveLid, arbiter, "migration_unblock_lid", false, true);
+                } else {
+                    moveExec.tickNavigate(bot, NavigationGoal.InteractTarget.of(aboveLid, null), false, true, true, 0.90, true, fallMit, arbiter);
                 }
+            }
+            return true;
+        }
+        boolean hasItemsInSrc = false;
+        for (int s = 0; s < srcCont.getContainerSize(); s++) {
+            if (!srcCont.getItem(s).isEmpty()) {
+                hasItemsInSrc = true;
+                break;
             }
         }
 
@@ -3637,12 +3675,14 @@ public final class HomesteadManager {
                     ? ws.tickPacedMenuInteraction(
                         level, bot, sink, bot.getController().getGaze(), arbiter, "relocate_deposit_new", 27,
                         () -> {
-                            Container newCont = openAndAuditOwnedStorage(bot, sink);
+                            Container newCont = ws.getPacedOpsExecuted() == 0
+                                ? openAndAuditOwnedStorage(bot, sink)
+                                : resolveAccessibleOwnedContainer(level, sink);
                             if (newCont == null) return false;
                             return depositOneSurplusStackIntoOpenedStorage(bot, sink, newCont);
                         },
                         () -> {
-                            Container newCont = openAndAuditOwnedStorage(bot, sink);
+                            Container newCont = resolveAccessibleOwnedContainer(level, sink);
                             if (newCont != null) finishPacedStorageDepositSession(bot, sink, newCont);
                         }
                     )
@@ -3746,7 +3786,7 @@ public final class HomesteadManager {
     ) {
         SiteSnapshot oldSite = DATA.oldSiteToMigrate;
         // Sort placed blocks Top-Down (highest Y first, TORCH/DOOR before WALL/FLOOR)
-        oldSite.placedBlocks.removeIf(r -> level.getBlockState(r.pos()).isAir());
+        oldSite.placedBlocks.removeIf(r -> level.hasChunkAt(r.pos()) && level.getBlockState(r.pos()).isAir());
         if (oldSite.placedBlocks.isEmpty()) {
             finishRelocation(bot);
             return false;
@@ -3813,8 +3853,12 @@ public final class HomesteadManager {
     private static BlockPos pickNextOldStationPos(ServerLevel level, SiteSnapshot old) {
         old.ensureDefaultsAndMigrate();
         for (HomesteadLayout.StationRecord sr : old.stations) {
-            if (sr != null && sr.pos != null && !level.getBlockState(sr.pos.toPos()).isAir()) {
-                return sr.pos.toPos();
+            if (sr != null && sr.pos != null
+                && sr.capabilityEnum() != HomesteadLayout.StationCapability.STORAGE) {
+                BlockPos p = sr.pos.toPos();
+                if (!level.hasChunkAt(p) || !level.getBlockState(p).isAir()) {
+                    return p;
+                }
             }
         }
         return null;
