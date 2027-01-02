@@ -660,7 +660,8 @@ public final class Pathfinder {
         BlockPos curBlock = BlockPos.containing(cur.key.x() + 0.5, cur.surfaceY + 0.05, cur.key.z() + 0.5);
         boolean curInWater = isWater(level, wv, curBlock);
         double effectiveMaxUp = curInWater ? Math.max(maxJumpUp, 1.15) : maxJumpUp;
-        int minScanY = (int) Math.floor(cur.surfaceY - MAX_DROP_SCAN);
+        int effectiveDropScan = (goalSurf < cur.surfaceY - 1.5) ? MAX_DROP_SCAN : 6;
+        int minScanY = (int) Math.floor(cur.surfaceY - effectiveDropScan);
         int maxScanY = (int) Math.ceil(cur.surfaceY + effectiveMaxUp + 1.0);
         double[] surfaces = sampleColumnCached(level, wv, cache, nx, nz, minScanY, maxScanY, caps.botRef());
 
@@ -670,7 +671,7 @@ public final class Pathfinder {
 
         for (double ny : surfaces) {
             double dy = ny - cur.surfaceY;
-            if (dy > effectiveMaxUp || dy < -MAX_DROP_SCAN) continue;
+            if (dy > effectiveMaxUp || dy < -effectiveDropScan) continue;
 
             BlockPos landPos = BlockPos.containing(nx + 0.5, ny + 0.05, nz + 0.5);
             BlockPos supportPos = BlockPos.containing(nx + 0.5, ny - 0.08, nz + 0.5);

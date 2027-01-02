@@ -630,5 +630,19 @@ class NavigationAndMiningInvariantsTest {
         assertEquals(new BlockPos(0, 6, 6), g3, "Attempt 3 must rotate to South");
         assertEquals(new BlockPos(-6, 6, 0), g4, "Attempt 4 must rotate to West");
         assertEquals(new BlockPos(0, 8, 0), g5, "Attempt 5 must escalate to vertical shaft");
+
+        // 4. Algebraic NBV yaw octant matches exact MC atan2(dz, dx)*180/pi - 90 across 360 degrees
+        for (int deg = 0; deg < 360; deg += 5) {
+            // Skip exact 22.5-deg boundaries where floating point rounding is ambiguous
+            if ((deg % 45) == 22 || (deg % 45) == 23) continue;
+            double rad = Math.toRadians(deg);
+            double dx = Math.cos(rad);
+            double dz = Math.sin(rad);
+            double yawDeg = Math.toDegrees(Math.atan2(dz, dx)) - 90.0;
+            double normYaw = ((yawDeg % 360.0) + 360.0) % 360.0;
+            int expectedSector = ((int) Math.floor((normYaw + 22.5) / 45.0)) & 7;
+            assertEquals(expectedSector, LocalVoxelGrid.computeYawOctant(dx, dz),
+                "Algebraic octant mismatch at angle=" + deg + " deg");
+        }
     }
 }

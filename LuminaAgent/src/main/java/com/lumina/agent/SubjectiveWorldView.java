@@ -386,7 +386,16 @@ public final class SubjectiveWorldView {
         LocalVoxelGrid.VoxelClassifier classifier = (wx, wy, wz) -> {
             mp.set(wx, wy, wz);
             if (!level.hasChunkAt(mp)) return LocalVoxelGrid.CLASSIFY_OPAQUE_OCCUPIED;
-            return classifyBlockForVoxelGrid(level, mp, level.getBlockState(mp));
+            BlockState st = level.getBlockState(mp);
+            if (homesteadManager != null) {
+                Block b = st.getBlock();
+                if (b instanceof CraftingTableBlock
+                    || b instanceof net.minecraft.world.level.block.AbstractFurnaceBlock
+                    || b instanceof net.minecraft.world.level.block.CampfireBlock) {
+                    homesteadManager.getBeliefStore().recordObservedWorkstation(mp, st);
+                }
+            }
+            return classifyBlockForVoxelGrid(level, mp, st);
         };
 
         // 24 foveal/mid-FOV rays (6 yaw columns x 4 pitch rows, jittered across 4 phases -> 96 rays per 0.2s)

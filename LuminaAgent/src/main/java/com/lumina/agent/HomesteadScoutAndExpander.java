@@ -391,10 +391,13 @@ final class HomesteadScoutAndExpander {
 
         int minR = centerHint != null ? 0 : 6;
         int maxR = centerHint != null ? 24 : 44;
+        long deadlineNs = System.nanoTime() + 1_500_000L; // Hard 1.5ms main-thread ceiling for homestead scouting
 
         for (int r = minR; r <= maxR; r += 4) {
+            if (System.nanoTime() >= deadlineNs) break;
             int samples = r == 0 ? 1 : 12;
             for (int k = 0; k < samples; k++) {
+                if ((k & 3) == 3 && System.nanoTime() >= deadlineNs) break;
                 double ang = (2.0 * Math.PI * k) / samples;
                 int cx = searchOrigin.getX() + (int) Math.round(Math.cos(ang) * r);
                 int cz = searchOrigin.getZ() + (int) Math.round(Math.sin(ang) * r);

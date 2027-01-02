@@ -473,22 +473,17 @@ public final class LocalVoxelGrid {
                     double dx = (wx + 0.5) - eyeX;
                     double dy = (wy + 0.5) - eyeY;
                     double dz = (wz + 0.5) - eyeZ;
-                    double distSq = dx * dx + dy * dy + dz * dz;
+                    double horizSq = dx * dx + dz * dz;
+                    double distSq = horizSq + dy * dy;
                     if (distSq < 1.2) continue;
-                    double dist = Math.sqrt(distSq);
-                    double horiz = Math.sqrt(dx * dx + dz * dz);
 
-                    // Minecraft yaw: -Z=180, +Z=0, -X=90, +X=-90 => atan2(dz, dx)*180/pi - 90
-                    double yawDeg = Math.toDegrees(Math.atan2(dz, dx)) - 90.0;
-                    double normYaw = ((yawDeg % 360.0) + 360.0) % 360.0;
-                    int yawSector = ((int) Math.floor((normYaw + 22.5) / 45.0)) & 7;
-
-                    double pitchDeg = -Math.toDegrees(Math.atan2(dy, Math.max(1e-4, horiz)));
-                    int pitchBand = pitchDeg < -26.0 ? 0 : (pitchDeg > 26.0 ? 2 : 1);
+                    // Pure algebraic octant & pitch-band bin (zero atan2/toDegrees/sqrt per frontier voxel!)
+                    int yawSector = computeYawOctant(dx, dz);
+                    int pitchBand = (dy * dy > 0.237882 * horizSq) ? (dy > 0.0 ? 0 : 2) : 1;
                     int bin = pitchBand * 8 + yawSector;
 
                     // Distance-attenuated volumetric information gain (favor close-mid range unexplored openings)
-                    double gain = unk / (1.0 + 0.18 * dist);
+                    double gain = unk / (1.0 + 0.18 * Math.sqrt(distSq));
                     binGain[bin] += gain;
                     if (gain > binBestCellScore[bin]) {
                         binBestCellScore[bin] = gain;
@@ -679,10 +674,26 @@ public final class LocalVoxelGrid {
         return inBounds(wx, wy, wz) && getState(wx, wy, wz) == STATE_UNKNOWN;
     }
 
+    private static final double TAN_22_5 = 0.41421356237309503;
+
+    /** Exact algebraic 8-sector MC yaw binning matching atan2(dz, dx)*180/pi - 90 without transcendental calls. */
+    static int computeYawOctant(double dx, double dz) {
+        double ax = Math.abs(dx);
+        double az = Math.abs(dz);
+        if (ax <= TAN_22_5 * az) return dz >= 0.0 ? 0 : 4;
+        if (az <= TAN_22_5 * ax) return dx < 0.0 ? 2 : 6;
+        return dx < 0.0 ? (dz >= 0.0 ? 1 : 3) : (dz < 0.0 ? 5 : 7);
+    }
+
+    private static int fastMod(int val, int mod) {
+        int r = val % mod;
+        return r < 0 ? r + mod : r;
+    }
+
     private int ringIndex(int wx, int wy, int wz) {
-        int rx = Math.floorMod(wx, SIZE_X);
-        int ry = Math.floorMod(wy, SIZE_Y);
-        int rz = Math.floorMod(wz, SIZE_Z);
+        int rx = fastMod(wx, SIZE_X);
+        int ry = fastMod(wy, SIZE_Y);
+        int rz = fastMod(wz, SIZE_Z);
         return (ry * SIZE_X + rx) * SIZE_Z + rz;
     }
 

@@ -808,14 +808,25 @@ public final class TacticalBlackboard {
         }
 
         UUID followUuid = bot.getController().getBlackboard().followTargetUuid;
-        // Converged strictly to the vanilla 64m visual/nametag perception ceiling (eliminates redundant 112m AABB scan!)
-        double scanRadius = 64.0;
-        List<LivingEntity> nearby = level.getEntitiesOfClass(
-            LivingEntity.class, bot.getBoundingBox().inflate(scanRadius, 24.0, scanRadius),
-            e -> e.isAlive() && e != bot
+        // Split scan: O(P) server players up to 64m + tight 26m mob AABB (replaces 128x48x128 full-entity AABB!)
+        double mobRadius = (huntTypes != null && !huntTypes.isEmpty()) ? 32.0 : 26.0;
+        List<LivingEntity> nearby = new ArrayList<>(32);
+        for (ServerPlayer sp : level.players()) {
+            if (sp != bot && sp.isAlive() && sp.distanceToSqr(bot) <= 64.0 * 64.0) {
+                nearby.add(sp);
+            }
+        }
+        List<LivingEntity> nearbyMobs = level.getEntitiesOfClass(
+            LivingEntity.class, bot.getBoundingBox().inflate(mobRadius, 18.0, mobRadius),
+            e -> e.isAlive() && e != bot && !(e instanceof ServerPlayer)
         );
+        if (nearbyMobs.size() > 16) {
+            nearbyMobs.sort(java.util.Comparator.comparingDouble(bot::distanceToSqr));
+        }
+        nearby.addAll(nearbyMobs);
 
         boolean anyObservingMe = false;
+        int visualRaycastsUsed = 0;
 
         for (LivingEntity le : nearby) {
             String arch = BuiltInRegistries.ENTITY_TYPE.getKey(le.getType()).getPath();
@@ -830,7 +841,12 @@ public final class TacticalBlackboard {
             if (!isPlayer && !isTracked && !inHuntTypes && dist > 26.0) continue;
             if (isPlayer && !isCompanion && dist > 64.0) continue;
 
-            int visionTier = canPerceiveEntityVisually(bot, le);
+            // Cap non-player visual raycasts per tick at 16 (closest mobs & tracked beliefs evaluated first!)
+            int visionTier = 0;
+            if (isPlayer || isTracked || visualRaycastsUsed < 16) {
+                if (!isPlayer) visualRaycastsUsed++;
+                visionTier = canPerceiveEntityVisually(bot, le);
+            }
             boolean canSee = visionTier > 0;
             boolean nametagSeen = !canSee && isPlayer && canSeePlayerNametag(bot, (ServerPlayer) le);
 

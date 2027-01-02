@@ -256,9 +256,34 @@ public final class ItemValuationService {
             || (st.getItem() instanceof BlockItem bi && bi.getBlock() instanceof DoorBlock);
     }
 
+    private record CachedEssentialSlots(int fingerprint, Set<Integer> slots) {}
+    private static final Map<Integer, CachedEssentialSlots> ESSENTIAL_SLOT_CACHE = new java.util.concurrent.ConcurrentHashMap<>(8);
+
+    /** Fast O(36) structural fingerprint of main inventory slots (item identity + count + damage + enchant hash). */
+    static int computeInventoryFingerprint(Inventory inv) {
+        int h = 1;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty()) {
+                h = 31 * h;
+            } else {
+                h = 31 * h + System.identityHashCode(st.getItem());
+                h = 31 * h + st.getCount();
+                h = 31 * h + (st.isDamageableItem() ? st.getDamageValue() : 0);
+                h = 31 * h + (st.isEnchanted() ? 17 : 0);
+            }
+        }
+        return h;
+    }
+
     /** Protects active L1 weapons, best tools, shield, MLG bucket, torches, <=1 field table/furnace, and personal rations from L3 eviction. */
     public static Set<Integer> computeEssentialCarrySlots(AgentPlayer bot) {
         Inventory inv = bot.getInventory();
+        int invFp = computeInventoryFingerprint(inv);
+        CachedEssentialSlots cached = ESSENTIAL_SLOT_CACHE.get(bot.getId());
+        if (cached != null && cached.fingerprint() == invFp) {
+            return cached.slots();
+        }
         Set<Integer> keep = new HashSet<>();
         int bestSword = -1, bestAxe = -1, bestPick = -1, bestShovel = -1, bestRanged = -1, bestTrident = -1, shield = -1, waterBucket = -1, emptyBucket = -1, rod = -1;
         int firstTable = -1, firstFurnace = -1;
@@ -358,7 +383,9 @@ public final class ItemValuationService {
                 }
             }
         }
-        return keep;
+        Set<Integer> unmod = java.util.Collections.unmodifiableSet(keep);
+        ESSENTIAL_SLOT_CACHE.put(bot.getId(), new CachedEssentialSlots(invFp, unmod));
+        return unmod;
     }
 
     /**

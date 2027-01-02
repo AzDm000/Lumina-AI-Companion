@@ -92,12 +92,38 @@ public final class CompatBridge {
         }
     }
 
+    private record ClaimCacheEntry(boolean value, long expireTick) {}
+    private static final java.util.concurrent.ConcurrentHashMap<Long, ClaimCacheEntry> INSIDE_CLAIM_CACHE = new java.util.concurrent.ConcurrentHashMap<>(256);
+    private static final java.util.concurrent.ConcurrentHashMap<Long, ClaimCacheEntry> PERM_CLAIM_CACHE = new java.util.concurrent.ConcurrentHashMap<>(512);
+    private static final long CLAIM_CACHE_TTL_TICKS = 100L;
+
+    private static long packClaimCell4(int dimHash, int x, int y, int z) {
+        long cx = (x >> 2) & 0x3FFFFFL;
+        long cz = (z >> 2) & 0x3FFFFFL;
+        long cy = ((y >> 2) + 512) & 0x3FFL;
+        long dh = (dimHash & 0x3FFL);
+        return (dh << 54) | (cx << 32) | (cz << 10) | cy;
+    }
+
     private static boolean checkFlanPerm(ServerPlayer player, BlockPos pos, Object permObj) {
         initFlanIfNeeded();
         if (!flanPresent || permObj == null || player == null || pos == null) return true;
+        ServerLevel level = player.serverLevel();
+        long tick = level.getGameTime();
+        long key = packClaimCell4(
+            System.identityHashCode(level.dimension()) ^ (player.getId() * 31) ^ System.identityHashCode(permObj),
+            pos.getX(), pos.getY(), pos.getZ()
+        );
+        ClaimCacheEntry cached = PERM_CLAIM_CACHE.get(key);
+        if (cached != null && tick <= cached.expireTick()) {
+            return cached.value();
+        }
         try {
             Object res = flanCanInteractMethod.invoke(null, player, pos, permObj);
-            return !(res instanceof Boolean b) || b;
+            boolean allowed = !(res instanceof Boolean b) || b;
+            if (PERM_CLAIM_CACHE.size() > 2048) PERM_CLAIM_CACHE.clear();
+            PERM_CLAIM_CACHE.put(key, new ClaimCacheEntry(allowed, tick + CLAIM_CACHE_TTL_TICKS));
+            return allowed;
         } catch (Throwable t) {
             return true;
         }
@@ -153,6 +179,12 @@ public final class CompatBridge {
     public static boolean isInsideAnyClaim(ServerLevel level, BlockPos pos) {
         initFlanIfNeeded();
         if (!flanPresent || flanGetStorageMethod == null || level == null || pos == null) return false;
+        long tick = level.getGameTime();
+        long key = packClaimCell4(System.identityHashCode(level.dimension()), pos.getX(), pos.getY(), pos.getZ());
+        ClaimCacheEntry cached = INSIDE_CLAIM_CACHE.get(key);
+        if (cached != null && tick <= cached.expireTick()) {
+            return cached.value();
+        }
         try {
             Object storage = flanGetStorageMethod.invoke(null, level);
             if (storage == null) return false;
@@ -168,8 +200,10 @@ public final class CompatBridge {
             }
             if (getter == null) return false;
             Object container = getter.invoke(storage, pos);
-            if (container == null) return false;
-            return !"GlobalClaim".equals(container.getClass().getSimpleName());
+            boolean inside = container != null && !"GlobalClaim".equals(container.getClass().getSimpleName());
+            if (INSIDE_CLAIM_CACHE.size() > 1024) INSIDE_CLAIM_CACHE.clear();
+            INSIDE_CLAIM_CACHE.put(key, new ClaimCacheEntry(inside, tick + CLAIM_CACHE_TTL_TICKS));
+            return inside;
         } catch (Throwable ignored) {
         }
         return false;

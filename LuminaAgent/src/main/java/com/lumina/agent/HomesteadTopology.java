@@ -246,14 +246,16 @@ public final class HomesteadTopology {
         BlockState targetSt = level.getBlockState(targetPos);
         Set<BlockPos> virtualTarget = (targetSt.isAir() || targetSt.canBeReplaced()) ? Set.of(targetPos.immutable()) : null;
 
-        for (int dy = 1; dy >= -2; dy--) {
-            for (int dx = -3; dx <= 3; dx++) {
-                for (int dz = -3; dz <= 3; dz++) {
+        int raycasts = 0;
+        for (int dy = 1; dy >= -2 && raycasts < 24; dy--) {
+            for (int dx = -3; dx <= 3 && raycasts < 24; dx++) {
+                for (int dz = -3; dz <= 3 && raycasts < 24; dz++) {
                     if (dx == 0 && dz == 0 && dy == 0) continue;
                     if (dx * dx + dz * dz > 10) continue;
                     BlockPos stand = targetPos.offset(dx, dy, dz);
                     if (!isVirtuallyStandable(level, stand, null)) continue;
 
+                    raycasts++;
                     BlockHitResult hit = WorkstationSession.raycastBlockHitFromStand(
                         level, stand, targetPos, INTERACT_REACH, virtualTarget
                     );
@@ -268,6 +270,9 @@ public final class HomesteadTopology {
                     if (score < bestScore) {
                         bestScore = score;
                         best = stand.immutable();
+                        if (bestScore <= 1.8 && (preferInsidePredicate == null || inside)) {
+                            return best;
+                        }
                     }
                 }
             }

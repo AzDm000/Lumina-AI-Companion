@@ -59,9 +59,12 @@ final class WildResourceGatherer {
         double bestScore = -1e9;
 
         int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+        long deadlineNs = System.nanoTime() + 1_000_000L; // Hard 1.0ms main-thread budget
+        boolean cheapCommonRock = wanted == TechTreePlanner.MineResource.COBBLESTONE;
         BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
         for (int r = 1; r <= radius; r++) {
-            if (best != null && r > 8) break;
+            if (best != null && (r > 8 || (cheapCommonRock && r > 4))) break;
+            if (r > 2 && System.nanoTime() >= deadlineNs) break;
             for (int dx = -r; dx <= r; dx++) {
                 int wx = ox + dx;
                 for (int dz = -r; dz <= r; dz++) {

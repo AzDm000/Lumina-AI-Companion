@@ -233,7 +233,7 @@ public final class MovementExecutor {
             repathCooldown--;
         }
 
-        if (inflightSearch != null && inflightSearch.step(1.0, 70)) {
+        if (inflightSearch != null && inflightSearch.step(0.75, 36)) {
             boolean reached = inflightSearch.didReachGoal();
             path = inflightSearch.getResult();
             pathIndex = 0;
@@ -447,7 +447,7 @@ public final class MovementExecutor {
         boolean goalChanged = activeGoal == null || activeGoal.distSqr(effectiveDest) > 2.25;
         boolean pathEmpty = path.isEmpty() || pathIndex >= path.size();
         boolean approachingPartialEnd = !pathEmpty
-            && (path.size() - pathIndex) <= 5
+            && (path.size() - pathIndex) <= 3
             && path.get(path.size() - 1).pos().distSqr(effectiveDest) > 16.0;
         boolean driftedOffPath = !pathEmpty
             && bot.position().distanceToSqr(Vec3.atBottomCenterOf(path.get(pathIndex).pos())) > 6.25;
@@ -474,7 +474,7 @@ public final class MovementExecutor {
         }
 
         if (inflightSearch != null) {
-            if (inflightSearch.step(1.35, 48)) {
+            if (inflightSearch.step(0.85, 28)) {
                 cancelProgressiveMining(level);
                 boolean reachedGoal = inflightSearch.didReachGoal();
                 List<Pathfinder.PathStep> nextPath = inflightSearch.getResult();
@@ -500,7 +500,7 @@ public final class MovementExecutor {
                             repathCooldown = computeEmptyRepathBackoffTicks(consecutiveUnreachedSearches);
                         } else {
                             consecutiveUnreachedSearches = 0;
-                            repathCooldown = 20;
+                            repathCooldown = 35;
                         }
                     }
                 }

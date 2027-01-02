@@ -218,6 +218,28 @@ public final class HomesteadManager {
             return false;
         }
 
+        // O(1) transient packed BlockPos index over placedBlocks (eliminates O(N) linear scan in isOwnedBlockPos!)
+        transient Set<Long> ownedPlacedPacked = null;
+        transient int ownedPlacedPackedSize = -1;
+
+        boolean hasPlacedAt(BlockPos pos) {
+            if (placedBlocks == null || placedBlocks.isEmpty()) return false;
+            if (ownedPlacedPacked == null || ownedPlacedPackedSize != placedBlocks.size()) {
+                Set<Long> set = new HashSet<>(Math.max(16, placedBlocks.size() * 2));
+                for (PlacedBlockRecord r : placedBlocks) {
+                    set.add(BlockPos.asLong(r.x, r.y, r.z));
+                }
+                ownedPlacedPacked = set;
+                ownedPlacedPackedSize = placedBlocks.size();
+            }
+            return ownedPlacedPacked.contains(pos.asLong());
+        }
+
+        void invalidatePlacedIndex() {
+            ownedPlacedPacked = null;
+            ownedPlacedPackedSize = -1;
+        }
+
         public void registerStation(
             BlockPos pos, @Nullable BlockPos secondaryPos, HomesteadLayout.StationCapability cap, Block block
         ) {
@@ -334,6 +356,7 @@ public final class HomesteadManager {
     private volatile int cachedMissingFloor = 0;
     private volatile int cachedMissingWall = 0;
     private volatile int cachedMissingRoof = 0;
+    private long cachedMissingEnclosureTick = Long.MIN_VALUE;
     private boolean storageOverflowDetected = false;
 
     public HomesteadManager(String agentId) {
@@ -602,11 +625,15 @@ public final class HomesteadManager {
         return storages.isEmpty() ? null : storages.get(0);
     }
 
-    /** Counts missing floor, outer wall, and roof blocks across ALL rooms in the site's volumetric union. */
+    /** Counts missing floor, outer wall, and roof blocks across ALL rooms in the site's volumetric union (40-tick cached). */
     public synchronized int countMissingEnclosureBlocks(ServerLevel level) {
         if (!hasHomestead()) return 0;
         SiteSnapshot site = DATA.activeSite;
         if (!site.dimension.equals(level.dimension().location().toString())) return 0;
+        long nowTick = level.getGameTime();
+        if (cachedMissingEnclosureTick != Long.MIN_VALUE && Math.abs(nowTick - cachedMissingEnclosureTick) < 40L) {
+            return cachedMissingEnclosure;
+        }
         site.ensureDefaultsAndMigrate();
         BlockPos center = site.anchorPos();
         Direction out = site.outwardDir();
@@ -647,6 +674,7 @@ public final class HomesteadManager {
         cachedMissingWall = missingWall;
         cachedMissingRoof = missingRoof;
         cachedMissingEnclosure = missingFloor + missingWall + missingRoof;
+        cachedMissingEnclosureTick = nowTick;
         return cachedMissingEnclosure;
     }
 
@@ -687,11 +715,7 @@ public final class HomesteadManager {
 
     private static boolean isSiteOwnedBlock(@Nullable SiteSnapshot site, BlockPos pos) {
         if (site == null) return false;
-        if (site.placedBlocks != null) {
-            for (PlacedBlockRecord r : site.placedBlocks) {
-                if (r.x == pos.getX() && r.y == pos.getY() && r.z == pos.getZ()) return true;
-            }
-        }
+        if (site.hasPlacedAt(pos)) return true;
         if (site.hasStationAt(pos)) return true;
         if (site.doorPos != null) {
             BlockPos dp = site.doorPos.toPos();
@@ -1152,6 +1176,8 @@ public final class HomesteadManager {
      */
     public synchronized void checkVisualBaseIntegrity(AgentPlayer bot) {
         if (!hasHomestead() || isRelocating()) return;
+        // Throttle visual integrity sweep to 2Hz (zero gameplay difference; saves 90% of station raycasts!)
+        if ((bot.tickCount % 10) != 0) return;
         ServerLevel level = bot.serverLevel();
         SiteSnapshot site = DATA.activeSite;
         if (!site.dimension.equals(level.dimension().location().toString())) return;
@@ -1697,16 +1723,21 @@ public final class HomesteadManager {
 
     static void removePlacedRecord(SiteSnapshot site, BlockPos pos) {
         site.placedBlocks.removeIf(r -> r.x == pos.getX() && r.y == pos.getY() && r.z == pos.getZ());
+        site.invalidatePlacedIndex();
     }
 
     void recordSitePlacement(SiteSnapshot site, BlockPos pos, Block block, String role) {
         removePlacedRecord(site, pos);
         site.placedBlocks.add(new PlacedBlockRecord(pos, BuiltInRegistries.BLOCK.getKey(block).getPath(), role));
+        site.invalidatePlacedIndex();
+        cachedMissingEnclosureTick = Long.MIN_VALUE;
         saveAsync();
     }
 
     public synchronized void commitActiveSite(SiteSnapshot site) {
         site.ensureDefaultsAndMigrate();
+        site.invalidatePlacedIndex();
+        cachedMissingEnclosureTick = Long.MIN_VALUE;
         DATA.activeSite = site;
         HomeGravityField.upsert(HomeGravityField.primaryHomeDim(), "homestead", site.anchorPos(), 28.0, 1.8);
         saveAsync();

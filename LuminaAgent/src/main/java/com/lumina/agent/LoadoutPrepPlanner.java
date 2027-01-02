@@ -123,11 +123,10 @@ public final class LoadoutPrepPlanner {
      * Never reaches into backpack 9..35 without opening GUI, and strictly arbitrates through ChannelArbiter.
      */
     private static void submitEmergencyHotbarFKeyTotem(
-        AgentPlayer bot, @Nullable TacticalBlackboard tbb, ChannelArbiter arbiter
+        AgentPlayer bot, double liveTotemRisk, ChannelArbiter arbiter
     ) {
         if (bot.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) return;
-        double risk = CombatSurvivalMath.computeLiveTotemRiskIndex(bot, tbb);
-        if (risk < 0.72) return;
+        if (liveTotemRisk < 0.72) return;
         Inventory inv = bot.getInventory();
         int totemSlot = -1;
         for (int hot = 0; hot < 9; hot++) {
@@ -182,8 +181,8 @@ public final class LoadoutPrepPlanner {
         if (bot.isUsingItem() && !loadingTippedCrossbow && liveTotemRisk < 0.80) {
             return false;
         }
-        // 1. Instant hotbar 'F'-key reflex (100% legal vanilla keybind, arbitrated via ChannelArbiter.OFFHAND)
-        submitEmergencyHotbarFKeyTotem(bot, tbb, arbiter);
+        // 1. Instant hotbar 'F'-key reflex (reuses already-computed liveTotemRisk — zero duplicate scan!)
+        submitEmergencyHotbarFKeyTotem(bot, liveTotemRisk, arbiter);
 
         // Strict ScreenMode mutual exclusion: never open E-key GUI while a Container/Workstation screen is open!
         if (screenSession != null && screenSession.getScreenMode() == WorkstationSession.ScreenMode.CONTAINER_MENU) {
@@ -245,7 +244,7 @@ public final class LoadoutPrepPlanner {
         if (demandSlot < 9 && !wantRepair2x2 && --scanCooldown > 0) return false;
         scanCooldown = (demandSlot >= 9 || wantRepair2x2) ? 2 : 16;
 
-        List<SlotAction> desired = planAdaptiveSwaps(bot, tbb, arsenal, demandSlot);
+        List<SlotAction> desired = planAdaptiveSwaps(bot, tbb, arsenal, demandSlot, liveTotemRisk);
         boolean needConsolidate = safeTicks >= 60 && hasConsolidatablePartialStacksInL2(bot.getInventory());
         if (desired.isEmpty() && !needConsolidate && !wantRepair2x2) {
             requestedL2FetchSlot = -1;
@@ -334,7 +333,7 @@ public final class LoadoutPrepPlanner {
      * and naturally moves L2-transparent ammo (regular/spectral arrows) and duplicate buckets out of L1!
      */
     private List<SlotAction> planAdaptiveSwaps(
-        AgentPlayer bot, @Nullable TacticalBlackboard tbb, WeaponArsenal arsenal, int demandFetchSlot
+        AgentPlayer bot, @Nullable TacticalBlackboard tbb, WeaponArsenal arsenal, int demandFetchSlot, double precomputedTotemRisk
     ) {
         Inventory inv = bot.getInventory();
         List<SlotAction> plan = new ArrayList<>(6);
@@ -364,7 +363,7 @@ public final class LoadoutPrepPlanner {
         // B. Offhand Totem vs Shield driven by unified lethality risk index with clean hysteresis band
         ItemStack off = bot.getOffhandItem();
         boolean holdingTotem = off.is(Items.TOTEM_OF_UNDYING);
-        double totemRisk = CombatSurvivalMath.computeLiveTotemRiskIndex(bot, tbb);
+        double totemRisk = precomputedTotemRisk;
         double hpRatio = (bot.getHealth() + bot.getAbsorptionAmount()) / Math.max(1.0, bot.getMaxHealth());
         boolean wantTotem = shouldPreferOffhandTotem(holdingTotem, totemRisk, hpRatio);
         if (wantTotem && !holdingTotem) {

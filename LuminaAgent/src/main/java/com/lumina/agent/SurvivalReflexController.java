@@ -124,8 +124,8 @@ final class SurvivalReflexController {
             }
         }
 
-        // Priority 3: Reactive Falling-Block Dodge & Suffocation Escape
-        if (survival) {
+        // Priority 3: Reactive Falling-Block Dodge & Suffocation Escape (5Hz idle poll, immediate if hurt/suffocating)
+        if (survival && ((bot.tickCount & 3) == 0 || bot.hurtTime > 0 || bot.isInWall())) {
             var fallingBox = bot.getBoundingBox().inflate(0.85, 0.0, 0.85).expandTowards(0.0, 5.0, 0.0);
             var fallingList = level.getEntitiesOfClass(
                 FallingBlockEntity.class,

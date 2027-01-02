@@ -410,7 +410,6 @@ public final class AgentController {
             && TacticalBlackboard.canPerceivePlayerSocialOrVisual(bot, caller);
         if (spotted) {
             pendingCalloutSweep = null;
-            tacticalBlackboard.tickSense(bot, bb.explicitAttackUuid, bb.huntMode, bb.huntTypes);
             Vec3 eye = caller.getEyePosition();
             arbiter.submit(ChannelArbiter.Channel.LOOK, 60, 4, "callout_spotted_lock",
                 () -> gaze.trackPoint(bot, eye, 0.92f, false));
@@ -742,6 +741,7 @@ public final class AgentController {
             }
         }
         long sweepUs = (System.nanoTime() - tSweepStart) / 1000L;
+        long tPrepStart = System.nanoTime();
 
         // 2. Zero-Token Episodic Journey Breadcrumb & Co-Ride Lifecycle
         if (++journeySampleCooldown >= 10) {
@@ -925,6 +925,7 @@ public final class AgentController {
         // Stage 1: If enemy is in close melee (<4.8m), keep weapon active for knockback & sprint-separate first!
         // Stage 2: Once safe gap opens (or behind cover / elevated / GApple), commit vanilla chew until swallowed!
         long tDecideStart = System.nanoTime();
+        long prepUs = (tDecideStart - tPrepStart) / 1000L;
         boolean inActiveFight = bestCombatTarget != null && bot.distanceTo(bestCombatTarget) < 14.0;
         int gappleSlot = findGoldenAppleSlot();
         int routineFoodSlot = findRoutineSafeFoodSlot();
@@ -1322,8 +1323,8 @@ public final class AgentController {
         long commitUs = (System.nanoTime() - tCommitStart) / 1000L;
         long totalUs = (System.nanoTime() - t0Ns) / 1000L;
         AgentTelemetryProbe.recordTickTiming(
-            totalUs, senseUs, sweepUs, decideUs, commitUs,
-            chosen.name(), !movementExecutor.getCurrentPath().isEmpty() || movementExecutor.hasInflightSearch()
+            totalUs, senseUs, sweepUs, prepUs, decideUs, commitUs,
+            chosen.name(), movementExecutor.hasInflightSearch()
         );
     }
 

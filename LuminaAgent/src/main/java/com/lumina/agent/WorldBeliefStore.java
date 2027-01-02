@@ -100,9 +100,38 @@ public final class WorldBeliefStore {
         workstationCache.clear();
     }
 
+    // Event-driven Zero-X-Ray spatial index of visually observed workstations (replaces 63,878-voxel decide scan!)
+    private final Map<BlockPos, WorkstationKind> observedWorkstations = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Records or removes a visually observed workstation block (invoked by SubjectiveWorldView DDA & mutations). */
+    public void recordObservedWorkstation(@Nullable BlockPos pos, @Nullable BlockState st) {
+        if (pos == null) return;
+        WorkstationKind detected = classifyObservedWorkstation(st);
+        if (detected != null) {
+            if (observedWorkstations.size() >= 128 && !observedWorkstations.containsKey(pos)) {
+                var it = observedWorkstations.keySet().iterator();
+                if (it.hasNext()) { it.next(); it.remove(); }
+            }
+            observedWorkstations.put(pos.immutable(), detected);
+        } else {
+            observedWorkstations.remove(pos);
+        }
+    }
+
+    @Nullable
+    private static WorkstationKind classifyObservedWorkstation(@Nullable BlockState st) {
+        if (st == null || st.isAir()) return null;
+        var b = st.getBlock();
+        if (b instanceof CraftingTableBlock) return WorkstationKind.CRAFTING_TABLE;
+        if (b instanceof AbstractFurnaceBlock) return WorkstationKind.FURNACE_ANY;
+        if (b instanceof CampfireBlock) return WorkstationKind.LIT_CAMPFIRE;
+        return null;
+    }
+
     /** Hook invoked on observed block mutation to invalidate workstation cache and drop broken field furnaces. */
     public void onObservedBlockMutated(@Nullable BlockPos pos, @Nullable BlockState newState) {
         workstationCache.clear();
+        recordObservedWorkstation(pos, newState);
         if (pos != null && (newState == null || !(newState.getBlock() instanceof AbstractFurnaceBlock))) {
             fieldFurnaceBeliefs.remove(pos);
         }
@@ -409,52 +438,75 @@ public final class WorldBeliefStore {
             return best;
         }
 
-        // 2. Zero-raycast, column-sky-cached O(1) 3D subjective scan (dyRange=+-12 matches natural cavern ledges!)
+        // 2. O(K) Event-Driven Observed Workstation Index + tiny r<=3 proprioceptive ring (replaces 63,878-voxel scan!)
         int dyRange = (kind == WorkstationKind.LIT_CAMPFIRE) ? 6 : 12;
+        double rSqMax = (double) radius * radius;
+        java.util.Set<BlockPos> candidates = new java.util.HashSet<>(16);
+        for (BlockPos p : observedWorkstations.keySet()) {
+            int dx = p.getX() - ox, dy = p.getY() - oy, dz = p.getZ() - oz;
+            if (Math.abs(dy) <= dyRange && dx * dx + dz * dz <= rSqMax) {
+                candidates.add(p);
+            }
+        }
+        if (ownedSessionPos != null) candidates.add(ownedSessionPos);
+        if (homesteadManager != null) {
+            BlockPos hc = homesteadManager.getOwnedCraftingTablePos();
+            if (hc != null) candidates.add(hc);
+            BlockPos hf = homesteadManager.getOwnedFurnacePos();
+            if (hf != null) candidates.add(hf);
+        }
+        // Immediate proprioceptive 3-block arm's-reach check (catches newly placed/encountered benches before next DDA tick)
         BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
-        for (int dx = -radius; dx <= radius; dx++) {
-            int wx = ox + dx;
-            for (int dz = -radius; dz <= radius; dz++) {
-                int wz = oz + dz;
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                if (dx * dx + dz * dz > 9) continue;
+                int wx = ox + dx, wz = oz + dz;
                 if (!level.hasChunk(wx >> 4, wz >> 4)) continue;
-                int colSkyY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, wx, wz);
-                for (int dy = -dyRange; dy <= dyRange; dy++) {
-                    int wy = oy + dy;
-                    // Strict Zero-X-Ray O(1) subjective gate BEFORE reading any block state!
-                    if (!wv.isKnownOrOpenSky(wx, wy, wz, colSkyY)) continue;
-                    mp.set(wx, wy, wz);
-                    BlockState st = wv.getBelievedState(level, mp);
-                    if (!matchesKind(st, kind)) continue;
-
-                    BlockPos p = mp.immutable();
-                    BlockState live = level.getBlockState(p);
-                    if (!matchesKind(live, kind)) continue;
-                    if (!hasClaimPermission(bot, kind, p)) continue;
-
-                    boolean isOwned = (ownedSessionPos != null && p.equals(ownedSessionPos))
-                        || (homesteadManager != null && (homesteadManager.isOwnedSmeltingPos(p)
-                            || p.equals(homesteadManager.getOwnedCraftingTablePos())))
-                        || EphemeralBlockTracker.isSelfPlaced(level, p);
-
-                    boolean litExterior = live.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
-                    if (kind == WorkstationKind.FURNACE_ANY || kind == WorkstationKind.FURNACE_FOOD) {
-                        if (!isOwned && isFurnaceOccupiedByOther(p, nowMs)) continue;
-                        if (!isOwned && litExterior) continue;
-                    }
-
-                    boolean isLitOwnedFurnace = isOwned && litExterior
-                        && (kind == WorkstationKind.FURNACE_ANY || kind == WorkstationKind.FURNACE_FOOD);
-                    boolean isSmokerFood = kind == WorkstationKind.FURNACE_FOOD
-                        && BuiltInRegistries.BLOCK.getKey(live.getBlock()).getPath().contains("smoker");
-                    double horiz = Math.hypot(dx, dz);
-                    double score = computeWorkstation3DCost(
-                        horiz, Math.max(0.0, dy), Math.max(0.0, -dy), isOwned, isLitOwnedFurnace, isSmokerFood
-                    );
-                    if (score <= maxAcceptableCost && score < bestScore) {
-                        bestScore = score;
-                        best = p;
+                for (int dy = -2; dy <= 2; dy++) {
+                    mp.set(wx, oy + dy, wz);
+                    BlockState nearSt = wv.getBelievedState(level, mp);
+                    if (matchesKind(nearSt, kind)) {
+                        BlockPos im = mp.immutable();
+                        recordObservedWorkstation(im, nearSt);
+                        candidates.add(im);
                     }
                 }
+            }
+        }
+
+        for (BlockPos p : candidates) {
+            int dx = p.getX() - ox, dy = p.getY() - oy, dz = p.getZ() - oz;
+            if (Math.abs(dy) > dyRange || dx * dx + dz * dz > rSqMax) continue;
+            if (!level.hasChunkAt(p)) continue;
+            BlockState live = level.getBlockState(p);
+            if (!matchesKind(live, kind)) {
+                if (classifyObservedWorkstation(live) == null) observedWorkstations.remove(p);
+                continue;
+            }
+            if (!hasClaimPermission(bot, kind, p)) continue;
+
+            boolean isOwned = (ownedSessionPos != null && p.equals(ownedSessionPos))
+                || (homesteadManager != null && (homesteadManager.isOwnedSmeltingPos(p)
+                    || p.equals(homesteadManager.getOwnedCraftingTablePos())))
+                || EphemeralBlockTracker.isSelfPlaced(level, p);
+
+            boolean litExterior = live.getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
+            if (kind == WorkstationKind.FURNACE_ANY || kind == WorkstationKind.FURNACE_FOOD) {
+                if (!isOwned && isFurnaceOccupiedByOther(p, nowMs)) continue;
+                if (!isOwned && litExterior) continue;
+            }
+
+            boolean isLitOwnedFurnace = isOwned && litExterior
+                && (kind == WorkstationKind.FURNACE_ANY || kind == WorkstationKind.FURNACE_FOOD);
+            boolean isSmokerFood = kind == WorkstationKind.FURNACE_FOOD
+                && BuiltInRegistries.BLOCK.getKey(live.getBlock()).getPath().contains("smoker");
+            double horiz = Math.hypot(dx, dz);
+            double score = computeWorkstation3DCost(
+                horiz, Math.max(0.0, dy), Math.max(0.0, -dy), isOwned, isLitOwnedFurnace, isSmokerFood
+            );
+            if (score <= maxAcceptableCost && score < bestScore) {
+                bestScore = score;
+                best = p;
             }
         }
         workstationCache.put(cacheKey, new WorkstationCacheEntry(dim, ox, oy, oz, gameTick, ownedSessionPos, best));

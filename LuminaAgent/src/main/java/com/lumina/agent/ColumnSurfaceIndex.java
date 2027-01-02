@@ -81,31 +81,38 @@ final class ColumnSurfaceIndex {
         return best;
     }
 
+    private static final double[] EMPTY_SURFACES = new double[0];
+
     static double[] sampleColumnSurfaces(
         ServerLevel level, @Nullable SubjectiveWorldView wv, int x, int z,
         int minBlockY, int maxBlockY, @Nullable AgentPlayer bot
     ) {
+        if (!level.hasChunk(x >> 4, z >> 4)) return EMPTY_SURFACES;
         int clampedMin = Math.max(level.getMinY() + 1, minBlockY);
         int clampedMax = Math.min(level.getMaxY() - 2, maxBlockY);
-        List<Double> out = new ArrayList<>(6);
+        if (clampedMin > clampedMax) return EMPTY_SURFACES;
+
+        double[] buf = new double[16];
+        int count = 0;
         BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos(x, clampedMin, z);
         for (int y = clampedMin; y <= clampedMax; y++) {
             mp.setY(y);
             BlockState st = getState(level, wv, mp);
-            if (isClimbable(level, wv, mp)) {
-                addUniqueSurface(out, y);
+            if (st.isAir()) continue;
+            if (st.is(BlockTags.CLIMBABLE)) {
+                count = addUniqueSurface(buf, count, y);
                 continue;
             }
-            if (isWater(level, wv, mp)) {
+            if (st.getFluidState().is(FluidTags.WATER)) {
                 if (isBreathableWaterSurface(level, wv, mp)) {
-                    addUniqueSurface(out, y);
+                    count = addUniqueSurface(buf, count, y);
                 }
                 continue;
             }
-            if (st.isAir() || isInteractiveDoorOrGate(level, wv, mp, bot)) continue;
+            if (isInteractiveDoorOrGateState(level, st, mp, bot)) continue;
             if (st.is(Blocks.POWDER_SNOW)) {
                 if (bot != null && bot.getItemBySlot(EquipmentSlot.FEET).is(Items.LEATHER_BOOTS)) {
-                    addUniqueSurface(out, y + 1.0);
+                    count = addUniqueSurface(buf, count, y + 1.0);
                 }
                 continue;
             }
@@ -117,27 +124,37 @@ final class ColumnSurfaceIndex {
             VoxelShape shape = st.getCollisionShape(level, mp);
             if (shape.isEmpty()) continue;
             if (Block.isShapeFullBlock(shape)) {
-                addUniqueSurface(out, y + 1.0);
+                count = addUniqueSurface(buf, count, y + 1.0);
                 continue;
             }
             for (AABB box : shape.toAabbs()) {
                 double spanX = box.maxX - box.minX;
                 double spanZ = box.maxZ - box.minZ;
                 if (spanX < MIN_SUPPORT_SPAN || spanZ < MIN_SUPPORT_SPAN) continue;
-                addUniqueSurface(out, y + box.maxY);
+                count = addUniqueSurface(buf, count, y + box.maxY);
             }
         }
-        if (out.isEmpty()) return new double[0];
-        double[] arr = new double[out.size()];
-        for (int i = 0; i < out.size(); i++) arr[i] = out.get(i);
-        return arr;
+        if (count == 0) return EMPTY_SURFACES;
+        return java.util.Arrays.copyOf(buf, count);
     }
 
-    private static void addUniqueSurface(List<Double> list, double y) {
-        for (double prev : list) {
-            if (Math.abs(prev - y) < 0.05) return;
+    private static int addUniqueSurface(double[] buf, int count, double y) {
+        if (count >= buf.length) return count;
+        for (int i = 0; i < count; i++) {
+            if (Math.abs(buf[i] - y) < 0.05) return count;
         }
-        list.add(y);
+        buf[count] = y;
+        return count + 1;
+    }
+
+    private static boolean isInteractiveDoorOrGateState(
+        ServerLevel level, BlockState st, BlockPos pos, @Nullable AgentPlayer bot
+    ) {
+        Block b = st.getBlock();
+        boolean isOpenable = (b instanceof DoorBlock d && d.type().canOpenByHand())
+            || (b instanceof FenceGateBlock);
+        if (!isOpenable) return false;
+        return bot == null || CompatBridge.canUseDoorInClaim(bot, pos);
     }
 
     static double findBestSurfaceInColumn(

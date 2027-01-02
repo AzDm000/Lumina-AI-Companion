@@ -92,8 +92,20 @@ public final class FoodProvisioner {
         huntRoamPos = null;
     }
 
+    // O(1) per-Item cookability cache (eliminates 2,000-10,000+ RecipeManager.getRecipeFor scans per tick!)
+    private static final Map<net.minecraft.world.item.Item, Boolean> RAW_COOKABLE_CACHE = new java.util.concurrent.ConcurrentHashMap<>(128);
+    // Per-bot inventory-fingerprint memo for analyzeInventory
+    private static final Map<Integer, CachedFoodProfile> FOOD_PROFILE_CACHE = new java.util.concurrent.ConcurrentHashMap<>(8);
+
+    private record CachedFoodProfile(int fingerprint, FoodReserveProfile profile) {}
+
     public static FoodReserveProfile analyzeInventory(ServerLevel level, AgentPlayer bot) {
         Inventory inv = bot.getInventory();
+        int fp = ItemValuationService.computeInventoryFingerprint(inv);
+        CachedFoodProfile cached = FOOD_PROFILE_CACHE.get(bot.getId());
+        if (cached != null && cached.fingerprint() == fp) {
+            return cached.profile();
+        }
         int cookedNutr = 0;
         int cookedItems = 0;
         int rawCount = 0;
@@ -113,14 +125,21 @@ public final class FoodProvisioner {
                 cookedItems += st.getCount();
             }
         }
-        return new FoodReserveProfile(cookedNutr, cookedItems, rawCount, firstRaw);
+        FoodReserveProfile profile = new FoodReserveProfile(cookedNutr, cookedItems, rawCount, firstRaw);
+        FOOD_PROFILE_CACHE.put(bot.getId(), new CachedFoodProfile(fp, profile));
+        return profile;
     }
 
     public static boolean isRawCookable(ServerLevel level, ItemStack stack) {
         if (stack.isEmpty()) return false;
+        net.minecraft.world.item.Item item = stack.getItem();
+        Boolean cached = RAW_COOKABLE_CACHE.get(item);
+        if (cached != null) return cached;
         SingleRecipeInput input = new SingleRecipeInput(stack);
-        return level.recipeAccess().getRecipeFor(RecipeType.CAMPFIRE_COOKING, input, level).isPresent()
+        boolean cookable = level.recipeAccess().getRecipeFor(RecipeType.CAMPFIRE_COOKING, input, level).isPresent()
             || level.recipeAccess().getRecipeFor(RecipeType.SMOKING, input, level).isPresent();
+        RAW_COOKABLE_CACHE.put(item, cookable);
+        return cookable;
     }
 
     private static boolean isHarmfulJunkFood(ItemStack st) {

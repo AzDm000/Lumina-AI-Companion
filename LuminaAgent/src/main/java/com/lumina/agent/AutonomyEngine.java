@@ -443,7 +443,11 @@ public final class AutonomyEngine {
             abortCurrentProject(bot, "brain_cancelled", false);
             return "stopped_project";
         }
-        cachedFrontier = evaluateFrontier(level, bot);
+        long nowMs = System.currentTimeMillis();
+        if (cachedFrontier.isEmpty() || nowMs - cachedFrontierBuiltMs > 2_500L) {
+            cachedFrontier = evaluateFrontier(level, bot);
+            cachedFrontierBuiltMs = nowMs;
+        }
         for (FrontierOption opt : cachedFrontier) {
             if (opt.id().equalsIgnoreCase(projectId) || opt.id().contains(projectId.toLowerCase())) {
                 startProject(bot, opt, "brain_selected");
@@ -537,6 +541,7 @@ public final class AutonomyEngine {
         if (--frontierEvalCooldown <= 0) {
             frontierEvalCooldown = 40;
             cachedFrontier = evaluateFrontier(level, bot);
+            cachedFrontierBuiltMs = System.currentTimeMillis();
         }
 
         long now = System.currentTimeMillis();
@@ -2345,6 +2350,7 @@ public final class AutonomyEngine {
 
     @Nullable private String lastProjectAbortSummary = null;
     private long lastProjectAbortMs = 0L;
+    private long cachedFrontierBuiltMs = 0L;
 
     @Nullable
     public String getRecentProjectAbort(long nowMs) {

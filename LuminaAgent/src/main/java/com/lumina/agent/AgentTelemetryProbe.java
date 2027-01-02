@@ -52,6 +52,13 @@ public final class AgentTelemetryProbe {
         long totalMicros, long senseMicros, long sweepMicros, long decisionMicros, long commitMicros,
         String activeBehavior, boolean hasInflightPath
     ) {
+        recordTickTiming(totalMicros, senseMicros, sweepMicros, 0L, decisionMicros, commitMicros, activeBehavior, hasInflightPath);
+    }
+
+    public static void recordTickTiming(
+        long totalMicros, long senseMicros, long sweepMicros, long prepMicros, long decisionMicros, long commitMicros,
+        String activeBehavior, boolean hasInflightPath
+    ) {
         if (totalMicros > maxTickMicros) {
             maxTickMicros = totalMicros;
         }
@@ -62,8 +69,8 @@ public final class AgentTelemetryProbe {
                 activeBehavior,
                 1_500L,
                 String.format(
-                    "total=%dus (sense=%d, sweep=%d, decide=%d, commit=%d) inflightPath=%s slowCount=%d max=%dus",
-                    totalMicros, senseMicros, sweepMicros, decisionMicros, commitMicros,
+                    "total=%dus (sense=%d, sweep=%d, prep=%d, decide=%d, commit=%d) inflightPath=%s slowCount=%d max=%dus",
+                    totalMicros, senseMicros, sweepMicros, prepMicros, decisionMicros, commitMicros,
                     hasInflightPath, slowTickCount, maxTickMicros
                 )
             );

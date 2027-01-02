@@ -86,6 +86,13 @@ public final class EphemeralBlockTracker {
 
     private EphemeralBlockTracker() {}
 
+    private static final Map<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, String> DIM_KEY_CACHE =
+        new java.util.concurrent.ConcurrentHashMap<>(8);
+
+    private static String dimKey(ServerLevel level) {
+        return DIM_KEY_CACHE.computeIfAbsent(level.dimension(), k -> k.location().toString());
+    }
+
     private static Path storeFile() {
         return AgentConfig.configDir().resolve("ephemeral_blocks.json");
     }
@@ -202,7 +209,7 @@ public final class EphemeralBlockTracker {
         @Nullable String ownerScope, ReclaimClass reclaimClass
     ) {
         if (state.isAir()) return;
-        String dim = level.dimension().location().toString();
+        String dim = dimKey(level);
         String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
         boolean isFluid = state.getFluidState().is(FluidTags.WATER) || state.is(Blocks.POWDER_SNOW);
         recordEntryInternal(dim, pos, id, isFluid, reason, ownerScope, reclaimClass);
@@ -294,7 +301,7 @@ public final class EphemeralBlockTracker {
      */
     public static void markSelfPlaced(ServerLevel level, BlockPos pos) {
         if (level == null || pos == null) return;
-        if (indexSelfPlaced(level.dimension().location().toString(), pos.asLong())) {
+        if (indexSelfPlaced(dimKey(level), pos.asLong())) {
             saveAsync();
         }
     }
@@ -310,12 +317,12 @@ public final class EphemeralBlockTracker {
     }
 
     public static boolean isSelfPlaced(ServerLevel level, BlockPos pos) {
-        Set<Long> set = SELF_PLACED_INDEX.get(level.dimension().location().toString());
+        Set<Long> set = SELF_PLACED_INDEX.get(dimKey(level));
         return set != null && set.contains(pos.asLong());
     }
 
     public static void markRemoved(ServerLevel level, BlockPos pos) {
-        String dim = level.dimension().location().toString();
+        String dim = dimKey(level);
         long packed = pos.asLong();
         Set<Long> set = SELF_PLACED_INDEX.get(dim);
         boolean selfRemoved = set != null && set.remove(packed);
@@ -331,7 +338,7 @@ public final class EphemeralBlockTracker {
 
     /** Temporarily defers a stuck/occluded cleanup footprint without erasing it from tracking. */
     public static void deferEntry(ServerLevel level, BlockPos pos, long durationMs) {
-        String dim = level.dimension().location().toString();
+        String dim = dimKey(level);
         long until = System.currentTimeMillis() + Math.max(5_000L, durationMs);
         for (FootprintEntry e : ENTRIES) {
             if (e.x == pos.getX() && e.y == pos.getY() && e.z == pos.getZ() && dim.equals(e.dimension)) {
@@ -355,7 +362,7 @@ public final class EphemeralBlockTracker {
         if (now < holdCleanupUntilMs) return null;
 
         ServerLevel level = bot.serverLevel();
-        String dim = level.dimension().location().toString();
+        String dim = dimKey(level);
         List<FootprintEntry> toDrop = null;
         List<FootprintEntry> candidates = new ArrayList<>();
 
@@ -443,7 +450,7 @@ public final class EphemeralBlockTracker {
      */
     public static List<FootprintEntry> listTrackedWorkstations(ServerLevel level, BlockPos origin, double maxDist) {
         if (level == null || origin == null || ENTRIES.isEmpty()) return List.of();
-        String dim = level.dimension().location().toString();
+        String dim = dimKey(level);
         double maxDistSq = maxDist * maxDist;
         List<FootprintEntry> out = new ArrayList<>();
         for (FootprintEntry e : ENTRIES) {
