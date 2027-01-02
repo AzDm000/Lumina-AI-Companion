@@ -127,8 +127,6 @@ public final class TechTreePlanner {
     private static final Map<Item, List<SmeltRule>> SMELT_BY_OUTPUT = new HashMap<>();
     private static final Map<Item, FuelUpgradeRule> PREBAKED_FUEL_UPGRADE = new HashMap<>();
     private static final Map<Item, ScaffoldUpgradeRule> PREBAKED_SCAFFOLD_UPGRADE = new HashMap<>();
-    private static final double FUEL_DAG_CRAFT_OVERHEAD_TICKS = 4.0;
-    private static final double SCAFFOLD_DAG_CRAFT_EPSILON = 0.08;
 
     /** Pre-baked 2x2 fuel-amplification DAG edge: crafting {@code rule} yields strictly higher burn ticks per input! */
     public record FuelUpgradeRule(
@@ -254,59 +252,11 @@ public final class TechTreePlanner {
             craftCount, smeltCount, PREBAKED_FUEL_UPGRADE.size(), PREBAKED_SCAFFOLD_UPGRADE.size());
     }
 
-    /**
-     * Pre-bakes single-input 2x2 scaffold-amplification paths via Bellman-Ford DAG relaxation over live MC recipes
-     * (isomorphic to {@link #bakeFuelAmplificationDag}, zero hardcoded log/plank item IDs!):
-     * - 1x Log / Stripped Log / Stem -> 4x matching Planks (4.0x scaffold yield) EMERGES naturally;
-     * - 1x Bamboo Block -> 2x Bamboo Planks (2.0x scaffold yield) EMERGES naturally;
-     * - 4x Log -> 3x Wood (0.75x), 4x Cobble -> 4x Brick (1.0x), 1x Iron Block -> 9x Ingots (non-block),
-     *   and 3x Planks -> 6x Slabs (3x3 table) are all automatically rejected!
-     */
     static Map<Item, ScaffoldUpgradeRule> bakeScaffoldAmplificationDag(
         Map<Item, List<CraftRule>> craftByOutput,
         java.util.function.Predicate<Item> isValidScaffoldItem
     ) {
-        Map<Item, Double> bestYield = new HashMap<>();
-        Map<Item, ScaffoldUpgradeRule> upgrades = new HashMap<>();
-        List<CraftRule> singleSlotHandRules = new ArrayList<>();
-
-        for (List<CraftRule> rules : craftByOutput.values()) {
-            for (CraftRule r : rules) {
-                if (r.requires3x3Table() || r.ingredients().size() != 1) continue;
-                IngredientSlot slot = r.ingredients().get(0);
-                if (slot.count() <= 0 || slot.acceptedItems().isEmpty()) continue;
-                if (!isValidScaffoldItem.test(r.outputItem())) continue;
-                singleSlotHandRules.add(r);
-                bestYield.putIfAbsent(r.outputItem(), 1.0);
-                for (Item inItem : slot.acceptedItems()) {
-                    bestYield.computeIfAbsent(inItem, it -> isValidScaffoldItem.test(it) ? 1.0 : 0.0);
-                }
-            }
-        }
-
-        for (int pass = 0; pass < 4; pass++) {
-            boolean changed = false;
-            for (CraftRule r : singleSlotHandRules) {
-                double outUnitYield = bestYield.getOrDefault(r.outputItem(), 0.0);
-                if (outUnitYield <= 0.0) continue;
-                IngredientSlot slot = r.ingredients().get(0);
-                int inCount = slot.count();
-                double effPerInput = (r.outputCount() * outUnitYield - SCAFFOLD_DAG_CRAFT_EPSILON) / inCount;
-                for (Item inItem : slot.acceptedItems()) {
-                    if (inItem == r.outputItem()) continue;
-                    double curYield = bestYield.getOrDefault(inItem, 0.0);
-                    double rawDirect = isValidScaffoldItem.test(inItem) ? 1.0 : 0.0;
-                    double ratio = (double) r.outputCount() / inCount;
-                    if (ratio > 1.0 + 1e-6 && effPerInput > Math.max(curYield, rawDirect) + 0.05) {
-                        bestYield.put(inItem, effPerInput);
-                        upgrades.put(inItem, new ScaffoldUpgradeRule(r, inCount, r.outputCount(), ratio));
-                        changed = true;
-                    }
-                }
-            }
-            if (!changed) break;
-        }
-        return upgrades;
+        return ScaffoldExpansionController.bakeScaffoldAmplificationDag(craftByOutput, isValidScaffoldItem);
     }
 
     /** O(1) lookup of any pre-baked 2x2 scaffold-amplification rule for {@code item} (null if none). */
@@ -315,170 +265,23 @@ public final class TechTreePlanner {
         return item != null ? PREBAKED_SCAFFOLD_UPGRADE.get(item) : null;
     }
 
-    /**
-     * Just-In-Time 2x2 Morphological Expansion before placing a pillar/bridge/patch block:
-     * If {@code candidateSlot} holds a DAG-amplifiable compressed parent (e.g. Log -> 4x Planks) and this is NOT
-     * a split-second emergency, automatically uses existing expanded output or expands 1 input via 2x2 hand-craft
-     * so raw logs are NEVER wasted on scaffolding!
-     */
     public static int resolveOrExpandScaffoldSlot(
         ServerLevel level, AgentPlayer bot, int candidateSlot, boolean isEmergency
     ) {
-        if (candidateSlot < 0 || candidateSlot >= 36) return candidateSlot;
-        ensureIndexed(level);
-        Inventory inv = bot.getInventory();
-        ItemStack st = inv.getItem(candidateSlot);
-        if (st.isEmpty()) return candidateSlot;
-
-        ScaffoldUpgradeRule upg = PREBAKED_SCAFFOLD_UPGRADE.get(st.getItem());
-        if (upg == null || isEmergency) {
-            return candidateSlot;
-        }
-
-        // First check if expanded output (e.g. matching Planks) is already sitting in inventory
-        Item outItem = upg.rule().outputItem();
-        for (int i = 0; i < 36; i++) {
-            if (inv.getItem(i).is(outItem)) {
-                return i;
-            }
-        }
-        // Otherwise expand 1 unit via 2x2 hand-craft (1 Log -> 4 Planks) if inventory can accept the output!
-        if (st.getCount() >= upg.inputCount() && executeCraftRule(level, bot, upg.rule())) {
-            for (int i = 0; i < 36; i++) {
-                if (inv.getItem(i).is(outItem)) {
-                    AgentTelemetryProbe.record("AUTONOMY", "SCAFFOLD_DAG_EXPAND", 1_000L,
-                        "in=" + BuiltInRegistries.ITEM.getKey(st.getItem()).getPath()
-                            + " -> " + upg.outputCount() + "x " + BuiltInRegistries.ITEM.getKey(outItem).getPath());
-                    return i;
-                }
-            }
-        }
-        return candidateSlot;
+        return ScaffoldExpansionController.resolveOrExpandScaffoldSlot(
+            level, bot, candidateSlot, isEmergency, PREBAKED_SCAFFOLD_UPGRADE
+        );
     }
 
-    /**
-     * Calm-Window Optimal Scaffold Portfolio Rebalancing:
-     * When NOT in combat, checks the {@link ResourceShadowPricing#shouldProactivelyExpandLogToPlanks} KKT
-     * equilibrium condition and expands at most 1 surplus Log -> 4x Planks per calm cadence when cheap
-     * non-plank scaffold blocks are scarce and logs are in surplus (never bloats full bags or drains reserve!).
-     */
     public static boolean tryCalmScaffoldEquilibriumRebalance(ServerLevel level, AgentPlayer bot) {
-        ensureIndexed(level);
-        Inventory inv = bot.getInventory();
-        int readyScaffold = 0;
-        int carriedUpgradable = 0;
-        int carriedCoal = 0;
-        int emptySlots = 0;
-        ScaffoldUpgradeRule bestUpg = null;
-        int bestSourceCount = 0;
-
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.isEmpty()) {
-                emptySlots++;
-                continue;
-            }
-            if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) {
-                carriedCoal += st.getCount();
-            }
-            if (ResourceShadowPricing.isScaffoldBlock(st) || st.is(ItemTags.PLANKS)) {
-                readyScaffold += st.getCount();
-            }
-            ScaffoldUpgradeRule upg = PREBAKED_SCAFFOLD_UPGRADE.get(st.getItem());
-            if (upg != null && st.getCount() >= upg.inputCount()) {
-                carriedUpgradable += st.getCount();
-                if (st.getCount() > bestSourceCount) {
-                    bestSourceCount = st.getCount();
-                    bestUpg = upg;
-                }
-            }
-        }
-        if (bestUpg == null || carriedUpgradable <= 0) return false;
-
-        Item outItem = bestUpg.rule().outputItem();
-        boolean hasPartialOutStack = false;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.is(outItem) && st.getCount() + bestUpg.outputCount() <= st.getMaxStackSize()) {
-                hasPartialOutStack = true;
-                break;
-            }
-        }
-        boolean needsNewSlot = !hasPartialOutStack;
-        boolean subterranean = bot.getController().getWorldView().isSubterranean(level, bot.blockPosition());
-        int scaffoldTarget = subterranean ? 36 : 18;
-        int logReserve = carriedCoal < 8 ? 8 : 4;
-
-        if (!ResourceShadowPricing.shouldProactivelyExpandLogToPlanks(
-            readyScaffold, scaffoldTarget, carriedUpgradable, logReserve, emptySlots, needsNewSlot, subterranean
-        )) {
-            return false;
-        }
-        if (executeCraftRule(level, bot, bestUpg.rule())) {
-            AgentTelemetryProbe.record("AUTONOMY", "SCAFFOLD_EQUILIBRIUM_REBALANCE", 2_000L,
-                String.format("ready=%d/%d logs=%d(res=%d) -> +%dx %s",
-                    readyScaffold, scaffoldTarget, carriedUpgradable, logReserve,
-                    bestUpg.outputCount(), BuiltInRegistries.ITEM.getKey(outItem).getPath()));
-            return true;
-        }
-        return false;
+        return ScaffoldExpansionController.tryCalmScaffoldEquilibriumRebalance(level, bot, PREBAKED_SCAFFOLD_UPGRADE);
     }
 
-    /**
-     * Pre-bakes single-input 2x2 fuel-amplification paths via Bellman-Ford DAG relaxation over real MC recipes
-     * and vanilla FuelValues (zero hardcoded log/plank rules!):
-     * - 1 oak_log (300t) -> 4 oak_planks (1200t - 4t = 1196t) EMERGES naturally (+896t gain);
-     * - 1 bamboo_block (300t) -> 2 bamboo_planks (596t) EMERGES naturally (+296t gain);
-     * - 2 planks (600t) -> 4 sticks (396t), 3 planks (900t) -> 6 slabs (896t), 1 coal_block (16000t) -> 9 coal (14396t)
-     *   all have <= 0 net gain and are automatically rejected!
-     */
     static Map<Item, FuelUpgradeRule> bakeFuelAmplificationDag(
         Map<Item, List<CraftRule>> craftByOutput,
         ToIntFunction<ItemStack> burnFn
     ) {
-        Map<Item, Double> bestBurn = new HashMap<>();
-        Map<Item, FuelUpgradeRule> upgrades = new HashMap<>();
-        List<CraftRule> singleSlotHandRules = new ArrayList<>();
-
-        for (List<CraftRule> rules : craftByOutput.values()) {
-            for (CraftRule r : rules) {
-                if (r.requires3x3Table() || r.ingredients().size() != 1) continue;
-                IngredientSlot slot = r.ingredients().get(0);
-                if (slot.count() <= 0 || slot.acceptedItems().isEmpty()) continue;
-                singleSlotHandRules.add(r);
-                bestBurn.computeIfAbsent(r.outputItem(), it -> (double) Math.max(0, burnFn.applyAsInt(it.getDefaultInstance())));
-                for (Item inItem : slot.acceptedItems()) {
-                    bestBurn.computeIfAbsent(inItem, it -> (double) Math.max(0, burnFn.applyAsInt(it.getDefaultInstance())));
-                }
-            }
-        }
-
-        for (int pass = 0; pass < 4; pass++) {
-            boolean changed = false;
-            for (CraftRule r : singleSlotHandRules) {
-                double outUnitBurn = bestBurn.getOrDefault(r.outputItem(), 0.0);
-                double outTotalBurn = r.outputCount() * outUnitBurn;
-                if (outTotalBurn <= FUEL_DAG_CRAFT_OVERHEAD_TICKS) continue;
-                IngredientSlot slot = r.ingredients().get(0);
-                int inCount = slot.count();
-                double yieldPerInput = (outTotalBurn - FUEL_DAG_CRAFT_OVERHEAD_TICKS) / (double) inCount;
-                for (Item inItem : slot.acceptedItems()) {
-                    if (inItem == r.outputItem()) continue;
-                    double curBest = bestBurn.getOrDefault(inItem, 0.0);
-                    int directBurn = Math.max(0, burnFn.applyAsInt(inItem.getDefaultInstance()));
-                    // Only index genuine fuel-amplification upgrades (either amplifying an existing fuel or
-                    // converting a raw single-ingredient biomass directly into fuel with net gain > 0)
-                    if (yieldPerInput > curBest + 1e-3 && yieldPerInput > directBurn + 1e-3) {
-                        bestBurn.put(inItem, yieldPerInput);
-                        int effInt = (int) Math.round(yieldPerInput);
-                        upgrades.put(inItem, new FuelUpgradeRule(r, inCount, effInt, Math.max(1, effInt - directBurn)));
-                        changed = true;
-                    }
-                }
-            }
-            if (!changed) break;
-        }
-        return upgrades;
+        return FurnaceFuelEconomics.bakeFuelAmplificationDag(craftByOutput, burnFn);
     }
 
     private static List<IngredientSlot> toIngredientSlots(Map<Ingredient, Integer> grouped) {
@@ -1338,75 +1141,14 @@ public final class TechTreePlanner {
         boolean genuineFuelShortage
     ) {}
 
-    /** Single canonical furnace fuel predicate shared by both TechTreePlanner and AutonomyEngine (zero mismatch!). */
-    public static boolean isUsableFurnaceFuel(ItemStack st) {
-        if (st == null || st.isEmpty()) return false;
-        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
-        // MC 1.21.4: Crimson/Warped Nether planks/stems are in #minecraft:planks yet have burnDuration == 0!
-        if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
-        if (st.is(Items.COAL) || st.is(Items.CHARCOAL) || st.is(Items.COAL_BLOCK)
-            || st.is(Items.BLAZE_ROD) || st.is(Items.STICK)) return true;
-        if (st.is(ItemTags.PLANKS) || st.is(ItemTags.LOGS_THAT_BURN)) return true;
-        return id.endsWith("_planks") || id.endsWith("_log") || id.endsWith("_wood");
-    }
+    public static boolean isUsableFurnaceFuel(ItemStack st) { return FurnaceFuelEconomics.isUsableFurnaceFuel(st); }
+    public static boolean isBurnableLogItem(ItemStack st) { return FurnaceFuelEconomics.isBurnableLogItem(st); }
+    public static boolean isBurnablePlanksItem(ItemStack st) { return FurnaceFuelEconomics.isBurnablePlanksItem(st); }
+    public static int burnDurationTicks(@Nullable ServerLevel level, ItemStack st) { return FurnaceFuelEconomics.burnDurationTicks(level, st); }
+    public static int fuelPriorityTier(ItemStack st) { return FurnaceFuelEconomics.fuelPriorityTier(st); }
 
-    public static boolean isBurnableLogItem(ItemStack st) {
-        if (st == null || st.isEmpty()) return false;
-        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
-        if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
-        if (st.is(ItemTags.LOGS_THAT_BURN)) return true;
-        return id.endsWith("_log") || id.endsWith("_wood");
-    }
-
-    public static boolean isBurnablePlanksItem(ItemStack st) {
-        if (st == null || st.isEmpty()) return false;
-        String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
-        if (id.startsWith("crimson_") || id.startsWith("warped_")) return false;
-        if (st.is(ItemTags.PLANKS)) return true;
-        return id.endsWith("_planks");
-    }
-
-    /** Exact vanilla burn duration in ticks via MC 1.21.4 FuelValues (with deterministic headless fallback). */
-    public static int burnDurationTicks(@Nullable ServerLevel level, ItemStack st) {
-        if (st == null || st.isEmpty()) return 0;
-        if (level != null) {
-            return Math.max(0, level.fuelValues().burnDuration(st));
-        }
-        if (st.is(Items.COAL_BLOCK)) return 16000;
-        if (st.is(Items.BLAZE_ROD)) return 2400;
-        if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) return 1600;
-        if (isBurnablePlanksItem(st) || isBurnableLogItem(st)) return 300;
-        if (st.is(Items.STICK)) return 100;
-        return 0;
-    }
-
-    /** Energy-density preference tier when slot 1 is empty: Coal/Charcoal > BlazeRod/CoalBlock > Planks > Logs > Sticks. */
-    public static int fuelPriorityTier(ItemStack st) {
-        if (st == null || st.isEmpty()) return -1;
-        if (st.is(Items.COAL) || st.is(Items.CHARCOAL)) return 4;
-        if (st.is(Items.COAL_BLOCK) || st.is(Items.BLAZE_ROD)) return 4;
-        if (isBurnablePlanksItem(st)) return 3;
-        if (isBurnableLogItem(st)) return 2;
-        if (st.is(Items.STICK)) return 1;
-        return 0;
-    }
-
-    /**
-     * Sums effective burn ticks across inventory slots, consulting the pre-baked Fuel-Amplification DAG
-     * (so any 2x2-amplifiable fuel like logs/bamboo_blocks is valued at its exact DAG-derived yield!).
-     */
     public static int estimateEffectiveCarriedFuelBurnTicks(List<ItemStack> slots, ToIntFunction<ItemStack> burnDurationFn) {
-        int total = 0;
-        for (ItemStack st : slots) {
-            if (st == null || st.isEmpty()) continue;
-            FuelUpgradeRule upg = PREBAKED_FUEL_UPGRADE.get(st.getItem());
-            if (upg != null && st.getCount() >= upg.inputCount()) {
-                total += st.getCount() * upg.effectiveBurnPerInput();
-            } else if (isUsableFurnaceFuel(st)) {
-                total += st.getCount() * Math.max(0, burnDurationFn.applyAsInt(st));
-            }
-        }
-        return total;
+        return FurnaceFuelEconomics.estimateEffectiveCarriedFuelBurnTicks(slots, burnDurationFn, PREBAKED_FUEL_UPGRADE);
     }
 
     public static int estimateEffectiveCarriedFuelBurnTicks(Inventory inv, ToIntFunction<ItemStack> burnDurationFn) {
@@ -1415,264 +1157,52 @@ public final class TechTreePlanner {
         return estimateEffectiveCarriedFuelBurnTicks(slots, burnDurationFn);
     }
 
-    /**
-     * Executes pre-baked Fuel-Amplification DAG upgrades (O(1) lookup, zero hardcoded log/plank rules!)
-     * until {@code neededBurnTicks} is satisfied or no compatible upgradable fuel remains in inventory.
-     */
     public static boolean tryApplyPrebakedFuelUpgrades(
         ServerLevel level, AgentPlayer bot, ItemStack slot1Cur, int neededBurnTicks
     ) {
-        if (neededBurnTicks <= 0) return false;
-        ensureIndexed(level);
-        Inventory inv = bot.getInventory();
-        int remaining = neededBurnTicks;
-        boolean craftedAny = false;
-
-        for (int guard = 0; guard < 16 && remaining > 0; guard++) {
-            FuelUpgradeRule bestUpg = null;
-            for (int i = 0; i < 36; i++) {
-                ItemStack st = inv.getItem(i);
-                if (st.isEmpty()) continue;
-                FuelUpgradeRule upg = PREBAKED_FUEL_UPGRADE.get(st.getItem());
-                if (upg == null || st.getCount() < upg.inputCount()) continue;
-                if (!slot1Cur.isEmpty() && !slot1Cur.is(upg.rule().outputItem())) continue;
-                if (bestUpg == null || upg.netBurnGainPerInput() > bestUpg.netBurnGainPerInput()) {
-                    bestUpg = upg;
-                }
-            }
-            if (bestUpg == null) break;
-            if (!executeCraftRule(level, bot, bestUpg.rule())) break;
-            craftedAny = true;
-            remaining -= bestUpg.inputCount() * bestUpg.effectiveBurnPerInput();
-        }
-        return craftedAny;
+        return FurnaceFuelEconomics.tryApplyPrebakedFuelUpgrades(level, bot, slot1Cur, neededBurnTicks, PREBAKED_FUEL_UPGRADE);
     }
 
-    /**
-     * Unified Furnace Fuel Preparation & Thermodynamic Loader (shared by both AutonomyEngine and FoodProvisioner!):
-     * 1. Evaluates dual shadow prices ({@link ResourceShadowPricing}) to pick the minimum-opportunity-cost fuel
-     *    (burns Planks when Wood is saturated & Coal scarce; burns Coal when Wood is scarce & Lighting saturated!);
-     * 2. Consults the pre-baked Fuel-Amplification DAG to upgrade raw fuels (e.g. logs -> 4x planks) whenever
-     *    upgraded planks are cheaper per burn tick than alternative fuels or direct fuel is insufficient;
-     * 3. Refuses to burn DAG-upgradable raw inputs directly unless inventory is completely full and crafting failed.
-     */
     public static FurnaceFuelAssessment prepareAndLoadFurnaceFuel(
-        ServerLevel level,
-        AgentPlayer bot,
-        int inputCount,
-        ItemStack[] slot1Ref,
-        int estimatedLitRemainingTicks
+        ServerLevel level, AgentPlayer bot, int inputCount, ItemStack[] slot1Ref, int estimatedLitRemainingTicks
     ) {
-        ensureIndexed(level);
-        Inventory inv = bot.getInventory();
-        HomesteadManager hm = bot.getController().getHomesteadManager();
-        ResourceShadowPricing.Context priceCtx = ResourceShadowPricing.buildContextForBot(bot, hm, Math.max(0, inputCount));
-        ResourceShadowPricing.PriceVector prices = ResourceShadowPricing.evaluate(bot, hm, priceCtx);
-
-        ItemStack slot1Cur = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
-        int reqTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
-        int curSlot1Burn = slot1Cur.isEmpty() ? 0 : slot1Cur.getCount() * burnDurationTicks(level, slot1Cur);
-        int preDeficit = Math.max(0, reqTicks - (Math.max(0, estimatedLitRemainingTicks) + curSlot1Burn));
-
-        boolean allowUpgradableRawFallback = false;
-        if (preDeficit > 0) {
-            int directReadyFuelTicks = 0;
-            boolean hasCompatibleUpgradable = false;
-            double cheapestUpgradedCostPerTick = Double.POSITIVE_INFINITY;
-            double cheapestDirectCostPerTick = Double.POSITIVE_INFINITY;
-            for (int i = 0; i < 36; i++) {
-                ItemStack s = inv.getItem(i);
-                if (s.isEmpty()) continue;
-                FuelUpgradeRule upg = PREBAKED_FUEL_UPGRADE.get(s.getItem());
-                if (upg != null && s.getCount() >= upg.inputCount()) {
-                    if (slot1Cur.isEmpty() || slot1Cur.is(upg.rule().outputItem())) {
-                        hasCompatibleUpgradable = true;
-                        ItemStack outSample = new ItemStack(upg.rule().outputItem());
-                        int outBurn = burnDurationTicks(level, outSample);
-                        if (outBurn > 0) {
-                            cheapestUpgradedCostPerTick = Math.min(
-                                cheapestUpgradedCostPerTick, prices.burnOpportunityCostPerTick(outSample, outBurn)
-                            );
-                        }
-                    }
-                } else if (isUsableFurnaceFuel(s)) {
-                    int b = burnDurationTicks(level, s);
-                    directReadyFuelTicks += s.getCount() * b;
-                    if (b > 0) {
-                        cheapestDirectCostPerTick = Math.min(
-                            cheapestDirectCostPerTick, prices.burnOpportunityCostPerTick(s, b)
-                        );
-                    }
-                }
-            }
-            boolean upgradedIsCheaper = hasCompatibleUpgradable && cheapestUpgradedCostPerTick < cheapestDirectCostPerTick;
-            if (hasCompatibleUpgradable && (directReadyFuelTicks < preDeficit || upgradedIsCheaper)) {
-                int craftBudget = upgradedIsCheaper ? preDeficit : (preDeficit - directReadyFuelTicks);
-                boolean upgraded = tryApplyPrebakedFuelUpgrades(level, bot, slot1Cur, craftBudget);
-                if (!upgraded && directReadyFuelTicks < preDeficit) {
-                    allowUpgradableRawFallback = true;
-                }
-            }
-        }
-
-        List<ItemStack> invView = new ArrayList<>(36);
-        for (int i = 0; i < 36; i++) invView.add(inv.getItem(i));
-        Predicate<ItemStack> isUpgradableRaw = allowUpgradableRawFallback
-            ? (st -> false)
-            : (st -> st != null && !st.isEmpty() && PREBAKED_FUEL_UPGRADE.containsKey(st.getItem()));
-        return topUpFurnaceFuelThermodynamic(
-            inputCount, slot1Ref, estimatedLitRemainingTicks, invView,
-            st -> burnDurationTicks(level, st), isUpgradableRaw,
-            st -> prices.burnOpportunityCostPerTick(st, burnDurationTicks(level, st))
+        return FurnaceFuelEconomics.prepareAndLoadFurnaceFuel(
+            level, bot, inputCount, slot1Ref, estimatedLitRemainingTicks, PREBAKED_FUEL_UPGRADE
         );
     }
 
-    /**
-     * Exact Thermodynamic Furnace Fuel Loader:
-     * 1. Tops up slot 1 (even while lit or partially filled!) to cover {@code inputCount * 200} burn ticks in one go
-     *    without over-loading excess fuel;
-     * 2. Distinguishes physical stack-cap saturation ({@code slot1AtStackCap = true}, e.g. 64 sticks smelting 64 ore)
-     *    from genuine fuel shortage ({@code genuineFuelShortage = true} -> collapses cleanly into wood/fuel gathering!).
-     */
     public static FurnaceFuelAssessment topUpFurnaceFuelThermodynamic(
-        int inputCount,
-        ItemStack[] slot1Ref,
-        int estimatedLitRemainingTicks,
-        List<ItemStack> invSlots,
-        ToIntFunction<ItemStack> burnDurationFn
+        int inputCount, ItemStack[] slot1Ref, int estimatedLitRemainingTicks,
+        List<ItemStack> invSlots, ToIntFunction<ItemStack> burnDurationFn
     ) {
-        return topUpFurnaceFuelThermodynamic(inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, st -> false, null);
+        return FurnaceFuelEconomics.topUpFurnaceFuelThermodynamic(
+            inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, st -> false, null, PREBAKED_FUEL_UPGRADE
+        );
     }
 
     public static FurnaceFuelAssessment topUpFurnaceFuelThermodynamic(
-        int inputCount,
-        ItemStack[] slot1Ref,
-        int estimatedLitRemainingTicks,
-        List<ItemStack> invSlots,
-        ToIntFunction<ItemStack> burnDurationFn,
-        Predicate<ItemStack> deferUpgradableRawFuel
+        int inputCount, ItemStack[] slot1Ref, int estimatedLitRemainingTicks,
+        List<ItemStack> invSlots, ToIntFunction<ItemStack> burnDurationFn, Predicate<ItemStack> deferUpgradableRawFuel
     ) {
-        return topUpFurnaceFuelThermodynamic(inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, deferUpgradableRawFuel, null);
+        return FurnaceFuelEconomics.topUpFurnaceFuelThermodynamic(
+            inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn, deferUpgradableRawFuel, null, PREBAKED_FUEL_UPGRADE
+        );
     }
 
     public static FurnaceFuelAssessment topUpFurnaceFuelThermodynamic(
-        int inputCount,
-        ItemStack[] slot1Ref,
-        int estimatedLitRemainingTicks,
-        List<ItemStack> invSlots,
-        ToIntFunction<ItemStack> burnDurationFn,
-        Predicate<ItemStack> deferUpgradableRawFuel,
-        @Nullable ToDoubleFunction<ItemStack> burnOpportunityCostFn
+        int inputCount, ItemStack[] slot1Ref, int estimatedLitRemainingTicks,
+        List<ItemStack> invSlots, ToIntFunction<ItemStack> burnDurationFn,
+        Predicate<ItemStack> deferUpgradableRawFuel, @Nullable ToDoubleFunction<ItemStack> burnOpportunityCostFn
     ) {
-        int requiredBurnTicks = Math.max(0, inputCount) * FURNACE_COOK_TICKS_PER_ITEM;
-        ItemStack slot1 = (slot1Ref != null && slot1Ref.length > 0 && slot1Ref[0] != null) ? slot1Ref[0] : ItemStack.EMPTY;
-        int slot1UnitBurn = (!slot1.isEmpty() && isUsableFurnaceFuel(slot1))
-            ? Math.max(0, burnDurationFn.applyAsInt(slot1))
-            : 0;
-        int loadedTicks = Math.max(0, estimatedLitRemainingTicks) + (slot1.isEmpty() ? 0 : slot1.getCount() * slot1UnitBurn);
-        int totalInserted = 0;
-
-        while (loadedTicks < requiredBurnTicks) {
-            int deficit = requiredBurnTicks - loadedTicks;
-            if (!slot1.isEmpty()) {
-                if (deferUpgradableRawFuel != null && deferUpgradableRawFuel.test(slot1)) {
-                    // Never stack more DAG-upgradable raw inputs on top of a leftover raw fuel; let it finish burning!
-                    break;
-                }
-                int cap = slot1.getMaxStackSize() - slot1.getCount();
-                if (cap <= 0 || slot1UnitBurn <= 0) break;
-                int matchIdx = -1;
-                for (int i = 0; i < invSlots.size(); i++) {
-                    ItemStack st = invSlots.get(i);
-                    if (!st.isEmpty() && ItemStack.isSameItemSameComponents(slot1, st)) {
-                        matchIdx = i;
-                        break;
-                    }
-                }
-                if (matchIdx < 0) break;
-                ItemStack src = invSlots.get(matchIdx);
-                int needUnits = (deficit + slot1UnitBurn - 1) / slot1UnitBurn;
-                int take = Math.min(needUnits, Math.min(cap, src.getCount()));
-                if (take <= 0) break;
-                slot1.grow(take);
-                src.shrink(take);
-                totalInserted += take;
-                loadedTicks += take * slot1UnitBurn;
-            } else {
-                int bestIdx = -1;
-                double bestCostPerTick = Double.POSITIVE_INFINITY;
-                int bestTier = -1;
-                int bestBurn = -1;
-                int bestCount = -1;
-                for (int i = 0; i < invSlots.size(); i++) {
-                    ItemStack st = invSlots.get(i);
-                    if (!isUsableFurnaceFuel(st)) continue;
-                    if (deferUpgradableRawFuel != null && deferUpgradableRawFuel.test(st)) continue;
-                    int burn = burnDurationFn.applyAsInt(st);
-                    if (burn <= 0) continue;
-                    if (burnOpportunityCostFn != null) {
-                        double cost = burnOpportunityCostFn.applyAsDouble(st);
-                        boolean better = cost < bestCostPerTick - 1e-7
-                            || (Math.abs(cost - bestCostPerTick) <= 1e-7 && (burn > bestBurn || (burn == bestBurn && st.getCount() > bestCount)));
-                        if (better) {
-                            bestCostPerTick = cost;
-                            bestBurn = burn;
-                            bestCount = st.getCount();
-                            bestIdx = i;
-                        }
-                    } else {
-                        int tier = fuelPriorityTier(st);
-                        if (tier > bestTier || (tier == bestTier && (burn > bestBurn || (burn == bestBurn && st.getCount() > bestCount)))) {
-                            bestTier = tier;
-                            bestBurn = burn;
-                            bestCount = st.getCount();
-                            bestIdx = i;
-                        }
-                    }
-                }
-                if (bestIdx < 0) break;
-                ItemStack src = invSlots.get(bestIdx);
-                int cap = src.getMaxStackSize();
-                int needUnits = (deficit + bestBurn - 1) / bestBurn;
-                int take = Math.min(needUnits, Math.min(cap, src.getCount()));
-                if (take <= 0) break;
-                slot1 = src.copyWithCount(take);
-                slot1UnitBurn = bestBurn;
-                src.shrink(take);
-                totalInserted += take;
-                loadedTicks += take * bestBurn;
-            }
-        }
-
-        if (slot1Ref != null && slot1Ref.length > 0) {
-            slot1Ref[0] = slot1;
-        }
-        int remDeficit = Math.max(0, requiredBurnTicks - loadedTicks);
-        boolean slot1AtCap = !slot1.isEmpty() && slot1.getCount() >= slot1.getMaxStackSize();
-        int remainingInvBurn = estimateEffectiveCarriedFuelBurnTicks(invSlots, burnDurationFn);
-        boolean genuineShortage = (remDeficit > 0) && !slot1AtCap && (remainingInvBurn < remDeficit);
-        return new FurnaceFuelAssessment(requiredBurnTicks, loadedTicks, remDeficit, totalInserted, slot1AtCap, genuineShortage);
+        return FurnaceFuelEconomics.topUpFurnaceFuelThermodynamic(
+            inputCount, slot1Ref, estimatedLitRemainingTicks, invSlots, burnDurationFn,
+            deferUpgradableRawFuel, burnOpportunityCostFn, PREBAKED_FUEL_UPGRADE
+        );
     }
 
     @Nullable
     private static Item findUsableFuelInL3(HomesteadManager hm) {
-        if (hm == null) return null;
-        if (hm.selectOwnedStorageContaining(Items.COAL) != null) return Items.COAL;
-        if (hm.selectOwnedStorageContaining(Items.CHARCOAL) != null) return Items.CHARCOAL;
-        Map<String, Integer> stock = hm.getBelievedStockSnapshot();
-        for (Map.Entry<String, Integer> e : stock.entrySet()) {
-            if (e.getValue() == null || e.getValue() <= 0) continue;
-            String k = e.getKey();
-            if (k.startsWith("crimson_") || k.startsWith("warped_")) continue;
-            if (k.endsWith("_planks") || k.endsWith("_log")) {
-                var loc = net.minecraft.resources.ResourceLocation.tryParse(k.contains(":") ? k : "minecraft:" + k);
-                if (loc != null && BuiltInRegistries.ITEM.containsKey(loc)) {
-                    Item it = BuiltInRegistries.ITEM.getValue(loc);
-                    if (hm.selectOwnedStorageContaining(it) != null) return it;
-                }
-            }
-        }
-        return null;
+        return FurnaceFuelEconomics.findUsableFuelInL3(hm);
     }
 
     public static int countCarried(Inventory inv, Item item) {

@@ -123,7 +123,10 @@ public final class AutonomyEngine {
     private final Map<String, Long> projectCooldownUntilMs = new HashMap<>();
     private long lastSatiationDecayMs = System.currentTimeMillis();
 
-    @Nullable private BlockPos gravelReminePos = null;
+    // Extracted domain sub-engines (Phase 2B decomposition)
+    private final HomesteadProjectRunner homesteadProjectRunner = new HomesteadProjectRunner();
+    private final WildResourceGatherer wildGatherer = new WildResourceGatherer();
+    private final WorkstationCraftSmeltExecutor workstationExecutor = new WorkstationCraftSmeltExecutor();
 
     private List<FrontierOption> cachedFrontier = List.of();
     private int frontierEvalCooldown = 20;
@@ -208,18 +211,6 @@ public final class AutonomyEngine {
     private int caveWaypointStagnantTicks = 0;
     private final Map<BlockPos, Long> recentFailedCaveNodes = new HashMap<>();
     @Nullable private BlockPos lastPlacedCaveTorchPos = null;
-
-    // Multi-container deposit session tracker (flows seamlessly across all owned Chests/Barrels)
-    private final Set<BlockPos> depositFullContainersTried = new HashSet<>();
-
-    // Furnace Smelting Sub-State (external occupancy delegated to unified WorldBeliefStore)
-    @Nullable private BlockPos activeSmeltFurnacePos = null;
-    private int pendingSmeltFuelDeficitTicks = 0;
-
-    // Homestead suburban return waypoint when currently exploring far from primary Home
-    @Nullable private BlockPos homesteadReturnTarget = null;
-    private double homesteadReturnBestDist = Double.MAX_VALUE;
-    private int homesteadReturnNoProgressTicks = 0;
 
     public void onMiningIntrusionDetected(AgentPlayer bot, BlockPos breachedPos) {
         geologicalDigGoal = null;
@@ -315,10 +306,7 @@ public final class AutonomyEngine {
         caveWaypointTimeout = 0;
         caveWaypointBestDist = Double.MAX_VALUE;
         caveWaypointStagnantTicks = 0;
-        activeSmeltFurnacePos = null;
-        pendingSmeltFuelDeficitTicks = 0;
-        craftingTableNoSiteTicks = 0;
-        furnaceNoSiteTicks = 0;
+        workstationExecutor.reset();
         withdrawNavTarget = null;
         withdrawNavBestDist = Double.MAX_VALUE;
         escapeWaypointPos = null;
@@ -342,7 +330,8 @@ public final class AutonomyEngine {
             activeProjectScopeId = null;
         }
         activeProject = null;
-        depositFullContainersTried.clear();
+        homesteadProjectRunner.reset();
+        wildGatherer.reset();
         resetSubterraneanState();
     }
 
@@ -412,7 +401,7 @@ public final class AutonomyEngine {
         recordSelfHarvestSpot(pos, 6.5, 42);
     }
 
-    private void recordSelfHarvestSpot(BlockPos pos, double radius, int sweepTicks) {
+    void recordSelfHarvestSpot(BlockPos pos, double radius, int sweepTicks) {
         recentSelfHarvestPos = pos.immutable();
         recentSelfHarvestAtMs = System.currentTimeMillis();
         pendingLootSweepRadius = radius;
@@ -668,338 +657,9 @@ public final class AutonomyEngine {
     // =========================================================================
 
     public List<FrontierOption> evaluateFrontier(ServerLevel level, AgentPlayer bot) {
-        TechTreePlanner.ensureIndexed(level);
-        Inventory inv = bot.getInventory();
-        long now = System.currentTimeMillis();
-        HomesteadManager hm = homesteadOf(bot);
-        boolean inOverworld = HomeGravityField.primaryHomeDim().equals(level.dimension().location().toString());
-        double wanderlust = bot.getController().getCompanion().getMoodWanderlust();
-
-        List<FrontierOption> candidates = new ArrayList<>();
-
-        // 0. 2x2 Durability Merge Repair
-        if (TechTreePlanner.hasRepairableDamagedPair(inv)) {
-            addCandidate(candidates, now, "repair_damaged_gear", ProjectKind.REPAIR_2X2,
-                "合并修补磨损工具/鱼竿", null, 1, 0.72, 0.0, 0.2);
-        }
-
-        // 1. Highest-Tier Pickaxe Progression (ALWAYS picks highest craftable tier: Diamond -> Iron -> Stone -> Wood!)
-        int diamondsKnown = TechTreePlanner.countCarried(inv, Items.DIAMOND) + hm.getBelievedItemCount(Items.DIAMOND);
-        int totalIronAvail = totalKnownIronEquivalent(hm, inv);
-        int cobbleKnown = TechTreePlanner.countCarried(inv, Items.COBBLESTONE)
-            + TechTreePlanner.countCarried(inv, Items.COBBLED_DEEPSLATE)
-            + hm.getBelievedItemCount(Items.COBBLESTONE)
-            + hm.getBelievedItemCount(Items.COBBLED_DEEPSLATE);
-
-        double bestPickTier = bestToolTier(inv, PickaxeItem.class);
-        if (diamondsKnown >= 3 && bestPickTier < 4.0) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_diamond_pickaxe", "用偶遇钻石锻造钻石镐",
-                Items.DIAMOND_PICKAXE, 1, 0.91, "钻石充足，直接打造钻石镐");
-        } else if (totalIronAvail >= 3 && bestPickTier < 3.0) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_iron_pickaxe", "锻造铁镐",
-                Items.IRON_PICKAXE, 1, bestPickTier < 1.0 ? 0.94 : 0.87, "已有铁资源，直接锻造铁镐");
-        } else if (bestPickTier < 2.0 && (cobbleKnown >= 3 || bestPickTier >= 1.0)) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_stone_pickaxe", "升级石镐",
-                Items.STONE_PICKAXE, 1, bestPickTier < 1.0 ? 0.93 : 0.88, "直接合成石镐以开采铁矿与煤矿");
-        } else if (bestPickTier < 1.0) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_wooden_pickaxe", "制作木镐开荒",
-                Items.WOODEN_PICKAXE, 1, 0.92, "背包无镐子且无石/铁，先做木镐开荒");
-        }
-
-        // 2. Core Combat & Survival Kit (Highest Craftable Tier First: Shield, Bucket, Sword, Axe, Shovel, Bow, Arrows!)
-        boolean hasShield = HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof ShieldItem) >= 0
-            || inv.offhand.get(0).getItem() instanceof ShieldItem;
-        if (!hasShield) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_shield", "打造防身盾牌",
-                Items.SHIELD, 1, 0.87, "缺少盾牌，1块铁锭+6木板即可大幅提升生存力");
-        }
-
-        boolean hasBucket = TechTreePlanner.countCarried(inv, Items.WATER_BUCKET) > 0
-            || TechTreePlanner.countCarried(inv, Items.BUCKET) > 0;
-        if (!hasBucket && totalIronAvail >= 3) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_bucket", "打造铁桶装水防摔/灭火",
-                Items.BUCKET, 1, 0.78, "打造铁桶解锁落地水 MLG 与灭火能力");
-        }
-
-        double bestSwordTier = bestToolTier(inv, SwordItem.class);
-        double bestAxeTier = bestToolTier(inv, AxeItem.class);
-        double bestShovelTier = bestToolTier(inv, ShovelItem.class);
-        if (diamondsKnown >= 2 && bestSwordTier < 4.0) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_diamond_sword", "用偶遇的钻石打造钻石剑",
-                Items.DIAMOND_SWORD, 1, 0.90, "手头正好有偶遇的钻石，打造钻石剑！");
-        } else if (bestSwordTier < 3.0) {
-            Item swordTarget = totalIronAvail >= 2 ? Items.IRON_SWORD
-                : (cobbleKnown >= 2 || bestPickTier >= 1.0) && bestSwordTier < 2.0 ? Items.STONE_SWORD
-                : (bestSwordTier < 1.0 ? Items.WOODEN_SWORD : null);
-            if (swordTarget != null) {
-                scoreCraftCandidate(level, bot, candidates, now, "craft_" + BuiltInRegistries.ITEM.getKey(swordTarget).getPath(),
-                    "打造近战主剑", swordTarget, 1, swordTarget == Items.IRON_SWORD ? 0.82 : 0.74, "直接打造当前可合成最高阶近战主剑");
-            }
-        }
-        if (diamondsKnown >= 3 && bestAxeTier < 4.0) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_diamond_axe", "用偶遇的钻石打造钻石斧",
-                Items.DIAMOND_AXE, 1, 0.89, "偶遇钻石充足，升级破盾与伐木利器钻石斧");
-        } else if (bestAxeTier < 3.0) {
-            Item axeTarget = totalIronAvail >= 3 ? Items.IRON_AXE
-                : (cobbleKnown >= 3 || bestPickTier >= 1.0) && bestAxeTier < 2.0 ? Items.STONE_AXE
-                : (bestAxeTier < 1.0 ? Items.WOODEN_AXE : null);
-            if (axeTarget != null) {
-                double axeDesire = bestAxeTier < 1.0 ? 0.86 : (axeTarget == Items.IRON_AXE ? 0.80 : 0.75);
-                scoreCraftCandidate(level, bot, candidates, now, "craft_" + BuiltInRegistries.ITEM.getKey(axeTarget).getPath(),
-                    "打造战斧/伐木斧", axeTarget, 1, axeDesire, "直接打造当前可合成最高阶斧头用于伐木与破盾");
-            }
-        }
-        if (bestShovelTier < 1.0 && (totalIronAvail >= 1 || cobbleKnown >= 1)) {
-            Item shovelTarget = totalIronAvail >= 1 ? Items.IRON_SHOVEL : Items.STONE_SHOVEL;
-            scoreCraftCandidate(level, bot, candidates, now, "craft_" + BuiltInRegistries.ITEM.getKey(shovelTarget).getPath(),
-                "打造挖掘锹", shovelTarget, 1, 0.66, "备一把锹加速平整土地与开采砂砾取燧石");
-        }
-
-        // 2b. Ranged Kit (Bow + Multi-Source Arrows: Flint/Gravel + Feather/Chicken + Stick + Skeleton Drops!)
-        boolean hasRangedWeapon = HomesteadManager.findItemInInventory(inv,
-            s -> s.getItem() instanceof BowItem || s.getItem() instanceof CrossbowItem) >= 0;
-        int stringsKnown = TechTreePlanner.countCarried(inv, Items.STRING) + hm.getBelievedItemCount(Items.STRING);
-        if (!hasRangedWeapon && (stringsKnown >= 3 || bestSwordTier >= 2.0)) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_bow", "合成远程长弓",
-                Items.BOW, 1, stringsKnown >= 3 ? 0.82 : 0.62,
-                stringsKnown >= 3 ? "蛛丝充足，合成一把远程弓" : "通过蜘蛛网/蜘蛛/钓鱼收集丝线合成长弓");
-        }
-        int carriedArrows = WeaponArsenal.countArrows(inv);
-        if (hasRangedWeapon && carriedArrows < 16) {
-            int targetArrows = Math.min(20, carriedArrows + 8);
-            scoreCraftCandidate(level, bot, candidates, now, "craft_arrows", "收集燧石与羽毛合成箭矢",
-                Items.ARROW, targetArrows, carriedArrows < 4 ? 0.79 : 0.66,
-                "通过砂砾取燧石、野鸡取羽毛或击杀骷髅补充远程箭矢");
-        }
-
-        // 3. Armor Progression (Iron Suit Ceiling + Opportunistic Diamond!)
-        evaluateArmorSlotDesire(level, bot, candidates, now, EquipmentSlot.CHEST, Items.IRON_CHESTPLATE, Items.DIAMOND_CHESTPLATE, 8, diamondsKnown, 0.84);
-        evaluateArmorSlotDesire(level, bot, candidates, now, EquipmentSlot.LEGS, Items.IRON_LEGGINGS, Items.DIAMOND_LEGGINGS, 7, diamondsKnown, 0.81);
-        evaluateArmorSlotDesire(level, bot, candidates, now, EquipmentSlot.HEAD, Items.IRON_HELMET, Items.DIAMOND_HELMET, 5, diamondsKnown, 0.77);
-        evaluateArmorSlotDesire(level, bot, candidates, now, EquipmentSlot.FEET, Items.IRON_BOOTS, Items.DIAMOND_BOOTS, 4, diamondsKnown, 0.75);
-
-        // 4. Smelt Raw Iron / Iron Ore (supports both vanilla raw_iron and no-raw-ore iron_ore drops!) -> Iron Ingots
-        int rawIronCarried = countSmeltableIronCarried(inv);
-        if (rawIronCarried > 0) {
-            int wantIngots = TechTreePlanner.countCarried(inv, Items.IRON_INGOT) + Math.min(8, rawIronCarried);
-            scoreCraftCandidate(level, bot, candidates, now, "smelt_iron_ingots", "把铁矿/粗铁熔炼成铁锭",
-                Items.IRON_INGOT, wantIngots, 0.83, "包里有铁矿/粗铁待冶炼成铁锭");
-        }
-
-        // 5. Lifestyle & Exploration Tools (Fishing Rod, Torches, Shears, Bed, Boat, Flint & Steel)
-        boolean hasRod = HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof FishingRodItem) >= 0;
-        if (!hasRod && stringsKnown >= 2) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_fishing_rod", "用蛛丝做一根钓鱼竿",
-                Items.FISHING_ROD, 1, 0.82, "凑够了蛛丝，做根鱼竿就能随时去水边钓鱼");
-        }
-
-        int torches = TechTreePlanner.countCarried(inv, Items.TORCH);
-        int coalKnown = TechTreePlanner.countCarried(inv, Items.COAL) + TechTreePlanner.countCarried(inv, Items.CHARCOAL);
-        if (torches < 8 && coalKnown >= 1) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_torches", "补充探洞与照明火把",
-                Items.TORCH, torches + 8, 0.76, "补充火把以便进自然洞穴探矿照明与基地防刷怪");
-        }
-
-        boolean hasShears = HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof ShearsItem) >= 0;
-        boolean hasBedAnywhere = hm.hasStation(HomesteadLayout.StationCapability.SLEEP)
-            || HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof BedItem) >= 0;
-        if (!hasBedAnywhere && !hasShears && totalKnownIronEquivalent(hm, inv) >= 2) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_shears", "打造剪刀剪羊毛做床",
-                Items.SHEARS, 1, 0.74, "有铁锭先做把剪刀，遇到绵羊不用杀羊就能剪毛做床");
-        }
-        // Endogenous bed demand: once homestead exists (or wool/shears/string available), let TechTreePlanner DAG solve wool->bed!
-        if (!hasBedAnywhere && (hm.hasHomestead() || hasShears || TechTreePlanner.countCarriedTag(inv, ItemTags.WOOL) >= 3 || stringsKnown >= 12)) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_bed", "制作一张温暖的床",
-                Items.WHITE_BED, 1, hm.hasHomestead() ? 0.82 : 0.79, "收集羊毛与木板制作床，绑定基地重生点");
-        }
-
-        boolean hasBoat = HomesteadManager.findItemInInventory(inv, s -> s.getItem() instanceof BoatItem) >= 0;
-        if (!hasBoat && TechTreePlanner.countCarriedTag(inv, ItemTags.PLANKS) >= 5) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_boat", "做一艘小木船备用",
-                Items.OAK_BOAT, 1, 0.62, "木板充裕，备一艘船方便渡河与水上漫游");
-        }
-
-        if (TechTreePlanner.countCarried(inv, Items.FLINT_AND_STEEL) == 0
-            && TechTreePlanner.countCarried(inv, Items.FLINT) >= 1 && totalKnownIronEquivalent(hm, inv) >= 1) {
-            scoreCraftCandidate(level, bot, candidates, now, "craft_flint_and_steel", "顺手做个打火石",
-                Items.FLINT_AND_STEEL, 1, 0.64, "手头正好有燧石和铁锭，做个打火石备用");
-        }
-
-        // 6. Homestead Establishment, Facility Upgrade & L3 Storage Logistics
-        double invFullness = CompanionDirector.computeInventoryFullnessPressure(bot);
-        if (inOverworld && !hm.hasHomestead() && (bestPickTier >= 2.0 || invFullness >= 0.48)) {
-            double uHome = 0.44 + invFullness * 0.28;
-            addCandidate(candidates, now, "establish_homestead", ProjectKind.ESTABLISH_HOMESTEAD,
-                "选址搭建个人带门小木屋与储物箱", null, 1, uHome, 0.0, 0.4);
-        } else if (inOverworld && hm.hasHomestead()) {
-            int missingEnclosure = hm.countMissingEnclosureBlocks(level);
-            boolean missingDoor = hm.getOwnedDoorPos() == null;
-            boolean needStorageExp = hm.needsStorageExpansion();
-            boolean hasUnplacedStation = hm.hasCarriedUnplacedStation(bot);
-            boolean hasTopologyObstruction = hm.hasObservedTopologyCompromise(level, bot);
-            boolean missingStorage = !hm.hasStation(HomesteadLayout.StationCapability.STORAGE);
-            boolean missingCrafting = !hm.hasStation(HomesteadLayout.StationCapability.CRAFTING);
-            boolean missingSmelting = !hm.hasStation(HomesteadLayout.StationCapability.SMELTING);
-            double uUpgrade = HomesteadManager.computeHomesteadRestoreUrgency(
-                missingStorage, missingCrafting, missingSmelting, missingDoor,
-                needStorageExp, hasUnplacedStation, missingEnclosure, hasTopologyObstruction
-            );
-            if (uUpgrade > 0.0) {
-                String title = hasTopologyObstruction
-                    ? "清理庇护所内外的阻挡方块并恢复设施可达性"
-                    : (missingEnclosure > 0
-                        ? "补充建材并把庇护所/扩建附屋的墙体屋顶与门盖完"
-                        : (needStorageExp ? "扩容仓库木桶/箱子并在空间不足时扩建庇护所"
-                            : (missingCrafting || missingSmelting
-                                ? "补齐并重新摆放基地缺失的工作台/熔炉等核心设施"
-                                : "回基地添置与完善床/箱子/工作站设施")));
-                addCandidate(candidates, now, "upgrade_homestead", ProjectKind.UPGRADE_HOMESTEAD,
-                    title, null, 1, uUpgrade, 0.0, 0.3);
-            }
-            if (hm.hasValuableSurplusWorthStoring(bot) && !needStorageExp) {
-                double uStore = 0.38 + invFullness * 0.38;
-                addCandidate(candidates, now, "store_surplus_l3", ProjectKind.STORE_SURPLUS_L3,
-                    "回基地把富余物资归拢进私人仓库", null, 1, uStore, 0.0, 0.2);
-            }
-        }
-
-        // 7. Scarcity-Driven & Readiness-Coupled Cave Expedition (ExpeditionEconomics):
-        //    Couples BaselineKit scarce source-material deficits (iron, coal, diamond, worn gear) with 7-dim
-        //    bottleneck Readiness (food, pickaxe durability, wood/log support, torches, combat, water, bag space)
-        //    and backpropagates prerequisite boost onto the exact bottleneck prep task BEFORE going underground!
-        int totalIron = totalKnownIronEquivalent(hm, inv);
-        int totalDiamonds = TechTreePlanner.countCarried(inv, Items.DIAMOND) + hm.getBelievedItemCount(Items.DIAMOND);
-        ExpeditionEconomics.BaselineKitDeficit kitDeficit = ExpeditionEconomics.computeBaselineKitDeficit(
-            bot, hm, totalIron, coalKnown, totalDiamonds
+        return FrontierValuationService.evaluateFrontier(
+            this, level, bot, homesteadOf(bot), fishingSession, sleepSession, satiationMap, projectCooldownUntilMs
         );
-        int effPickDur = estimateEffectivePickaxeDurability(level, bot);
-        ExpeditionEconomics.ReadinessBreakdown caveReadiness = ExpeditionEconomics.evaluateBotReadiness(
-            level, bot, ExpeditionEconomics.ReadinessProfile.CAVE_MINING, effPickDur
-        );
-        SubjectiveWorldView wvEval = bot.getController().getWorldView();
-        boolean isSubNow = wvEval.isSubterranean(level, bot.blockPosition());
-        double caveScalePrior = wvEval.getTopologyGraph().computeObservedCaveScalePrior(bot.blockPosition(), isSubNow, now);
-        double effCaveDemand = computeEffectiveCaveMiningDemand(kitDeficit.caveMiningDemand(), caveScalePrior);
-        if (inOverworld && bestPickTier >= 2.0 && effCaveDemand > 0.18) {
-            double caveDesire = effCaveDemand * (0.25 + 0.75 * caveReadiness.compositeReadiness());
-            if (caveDesire > 0.20) {
-                addCandidate(candidates, now, "cave_mining_expedition", ProjectKind.CAVE_EXPEDITION,
-                    caveScalePrior >= 0.35 ? "趁大型天然矿洞暴露矿脉顺势深入扫矿（煤/铁/钻石）" : "寻找自然洞穴插火把探矿（煤/铁/钻石）",
-                    null, 1, caveDesire, 0.15 * wanderlust, 0.6);
-            }
-            // Prerequisite Pressure Backpropagation: elevate exact prep task for ANY critical bottleneck!
-            double prepBoost = caveReadiness.prerequisiteBoost(kitDeficit.caveMiningDemand());
-            if (prepBoost > 0.12) {
-                switch (caveReadiness.bottleneck()) {
-                    case WOOD_SUPPORT -> {
-                        int desiredLogs = Math.max(6, (int) Math.ceil(kitDeficit.logDeficit()));
-                        Item plankTarget = pickBiomePlankTarget(inv);
-                        addCandidate(candidates, now, "prep_expedition_wood", ProjectKind.CRAFT_TARGET,
-                            "下矿前先备足原木/木板（地下合成火把与备用镐支撑）", plankTarget, desiredLogs * 4,
-                            Math.min(0.86, 0.42 + prepBoost), 0.0, 0.3);
-                    }
-                    case TORCH_LIGHT -> scoreCraftCandidate(level, bot, candidates, now, "prep_expedition_torches",
-                        "下矿前先准备火把照明", Items.TORCH, 16, Math.min(0.84, 0.40 + prepBoost), "下矿前先准备火把照明");
-                    case FOOD -> {
-                        FoodProvisioner.FoodReserveProfile fp = FoodProvisioner.analyzeInventory(level, bot);
-                        boolean hasFurnaceCarriedOrNear = HomesteadManager.findItemInInventory(
-                            inv, s -> s.is(Items.FURNACE) || s.is(Items.SMOKER)
-                        ) >= 0 || findEmptyOrOwnedNearbyFurnace(level, bot, 20) != null;
-                        if (fp.rawCookableCount() >= 2 && !hasFurnaceCarriedOrNear) {
-                            scoreCraftCandidate(level, bot, candidates, now, "prep_expedition_furnace",
-                                "下矿前先做熔炉烤熟随身生食备足口粮", Items.FURNACE, 1,
-                                Math.min(0.84, 0.44 + prepBoost), "包里有生食但缺熔炉，先做熔炉烤熟");
-                        }
-                    }
-                    case WATER_BUCKET -> {
-                        if (TechTreePlanner.countCarried(inv, Items.WATER_BUCKET) == 0
-                            && TechTreePlanner.countCarried(inv, Items.BUCKET) == 0 && totalIronAvail >= 3) {
-                            scoreCraftCandidate(level, bot, candidates, now, "craft_bucket", "打造铁桶装水防摔/灭火",
-                                Items.BUCKET, 1, Math.min(0.82, 0.44 + prepBoost), "下矿前备一只水桶防摔防岩浆");
-                        }
-                    }
-                    case INVENTORY_SPACE -> {
-                        if (hm.hasHomestead() && hm.hasValuableSurplusWorthStoring(bot) && !hm.needsStorageExpansion()
-                            && candidates.stream().noneMatch(c -> "store_surplus_l3".equals(c.id()))) {
-                            addCandidate(candidates, now, "store_surplus_l3", ProjectKind.STORE_SURPLUS_L3,
-                                "下矿前先回基地腾空背包", null, 1, Math.min(0.86, 0.45 + prepBoost), 0.0, 0.2);
-                        }
-                    }
-                    default -> {}
-                }
-            }
-        }
-
-        // 8. Autotelic Leisure Fishing (delegated to FishingSession)
-        if (hasRod && !level.dimensionType().ultraWarm()) {
-            if (fishingSession.getOrRefreshCachedSpot(level, bot, now) != null) {
-                double foodBonus = bot.getFoodData().getFoodLevel() < 18 ? 0.14 : 0.0;
-                addCandidate(candidates, now, "leisure_fishing", ProjectKind.LEISURE_FISHING,
-                    "去附近开阔露天水岸边抛竿钓鱼放松", Items.FISHING_ROD, 3, 0.22 + foodBonus, 0.42 * Math.max(0.7, wanderlust), 0.25);
-            }
-        }
-
-        // 9. Nighttime Homestead Bed Sleep (delegated to SleepSession)
-        long dayNumber = level.getDayTime() / 24000L;
-        long timeOfDay = level.getDayTime() % 24000L;
-        boolean sleepWindow = inOverworld && (level.isThundering() || (timeOfDay >= 12600L && timeOfDay <= 23200L));
-        if (sleepWindow && sleepSession.canAttemptSleepToday(dayNumber)
-            && hm.getOwnedBedHeadPos() != null
-            && bot.blockPosition().distSqr(hm.getOwnedBedHeadPos()) <= 72.0 * 72.0) {
-            double commuteFriction = TechTreePlanner.estimateL3CommuteCost(bot, hm);
-            double sleepScale = computeCommuteDiscountFactor(commuteFriction);
-            addCandidate(candidates, now, "sleep_at_homestead", ProjectKind.SLEEP_AT_HOMESTEAD,
-                "天黑回小屋关门躺床上睡觉", null, 1, 0.64 * sleepScale, 0.20 * sleepScale, 0.2);
-        }
-
-        candidates.sort(Comparator.comparingDouble(FrontierOption::utility).reversed());
-        return candidates.size() > 6 ? new ArrayList<>(candidates.subList(0, 6)) : candidates;
-    }
-
-    private void evaluateArmorSlotDesire(
-        ServerLevel level, AgentPlayer bot, List<FrontierOption> out, long now,
-        EquipmentSlot slot, Item ironItem, Item diamondItem, int ingotCost, int diamondsKnown, double baseVal
-    ) {
-        int curTier = TechTreePlanner.armorTierScore(bot.getItemBySlot(slot));
-        if (diamondsKnown >= ingotCost && curTier < 5) {
-            String id = BuiltInRegistries.ITEM.getKey(diamondItem).getPath();
-            scoreCraftCandidate(level, bot, out, now, "craft_" + id, "用偶遇钻石打造 " + id,
-                diamondItem, 1, baseVal + 0.08, "钻石充足，顺势升级钻石护甲");
-        } else if (curTier < 4 && totalKnownIronEquivalent(homesteadOf(bot), bot.getInventory()) >= Math.max(2, ingotCost - 2)) {
-            String id = BuiltInRegistries.ITEM.getKey(ironItem).getPath();
-            scoreCraftCandidate(level, bot, out, now, "craft_" + id, "锻造铁甲组件 " + id,
-                ironItem, 1, baseVal, "补齐全身铁套防具缺口");
-        }
-    }
-
-    private void scoreCraftCandidate(
-        ServerLevel level, AgentPlayer bot, List<FrontierOption> out, long now,
-        String id, String title, Item target, int count, double deltaCap, String rationale
-    ) {
-        Long cd = projectCooldownUntilMs.get(id);
-        if (cd != null && now < cd) return;
-        TechTreePlanner.PlanStep plan = TechTreePlanner.planForItem(level, bot, target, count, true);
-        if (plan.kind() == TechTreePlanner.StepKind.ALREADY_HAVE || plan.kind() == TechTreePlanner.StepKind.UNREACHABLE) {
-            return;
-        }
-        double sat = satiationMap.getOrDefault(id, 0.0);
-        double score = (deltaCap * Math.exp(-sat)) / (1.0 + 0.22 * plan.estimatedDagCost());
-        if (score >= 0.22) {
-            out.add(new FrontierOption(id, ProjectKind.CRAFT_TARGET, title, target, count, score, rationale));
-        }
-    }
-
-    private void addCandidate(
-        List<FrontierOption> out, long now, String id, ProjectKind kind, String title,
-        @Nullable Item item, int count, double capTerm, double leisureTerm, double dagCost
-    ) {
-        Long cd = projectCooldownUntilMs.get(id);
-        if (cd != null && now < cd) return;
-        double sat = satiationMap.getOrDefault(id, 0.0);
-        double score = (capTerm + leisureTerm * Math.exp(-sat)) / (1.0 + 0.25 * dagCost);
-        if (score >= 0.22) {
-            out.add(new FrontierOption(id, kind, title, item, count, score, title));
-        }
     }
 
     // =========================================================================
@@ -1017,8 +677,8 @@ public final class AutonomyEngine {
         // Multi-source Arrow acquisition: before crafting arrows from scratch, grab any visible dropped arrows
         // or hunt a nearby visible Skeleton/Stray when TTK survival margin is favorable!
         if (activeProject.targetItem() == Items.ARROW) {
-            if (tryPickupVisibleItemDrop(level, bot, Items.ARROW, moveExec, fallMit, arbiter)) return;
-            if (tryHuntEntityForDrop(level, bot, AbstractSkeleton.class, false, moveExec, fallMit, gaze, arbiter)) {
+            if (wildGatherer.tryPickupVisibleItemDrop(this, level, bot, Items.ARROW, moveExec, fallMit, arbiter)) return;
+            if (wildGatherer.tryHuntEntityForDrop(this, level, bot, AbstractSkeleton.class, false, moveExec, fallMit, gaze, arbiter)) {
                 return;
             }
         }
@@ -1034,7 +694,7 @@ public final class AutonomyEngine {
         }
     }
 
-    private boolean executePlanStep(
+    boolean executePlanStep(
         ServerLevel level, AgentPlayer bot, TechTreePlanner.PlanStep step,
         MovementExecutor moveExec, FallMitigation fallMit, GazeController gaze, ChannelArbiter arbiter
     ) {
@@ -1050,7 +710,9 @@ public final class AutonomyEngine {
                 return false;
             }
             case USE_CRAFTING_TABLE -> {
-                WorkstationAcquireResult acquired = acquireCraftingTable(level, bot, moveExec, fallMit, arbiter);
+                WorkstationAcquireResult acquired = workstationExecutor.acquireCraftingTable(
+                    this, level, bot, homesteadOf(bot), activeProjectScopeId, moveExec, fallMit, arbiter
+                );
                 if (acquired.state() == WorkstationAcquireState.PLACING) {
                     return true;
                 }
@@ -1062,13 +724,12 @@ public final class AutonomyEngine {
                     return true;
                 }
                 if (acquired.state() != WorkstationAcquireState.READY || acquired.pos() == null) {
-                    if (++craftingTableNoSiteTicks > 40) {
-                        craftingTableNoSiteTicks = 0;
+                    if (workstationExecutor.incrementAndGetCraftingTableNoSiteTicks() > 40) {
+                        workstationExecutor.resetCraftingTableNoSiteTicks();
                         abortCurrentProject(bot, "crafting_table_no_valid_site:" + acquired.detail(), true);
                         return false;
                     }
-                    // Step away from water/steep slope onto higher dry ground instead of stalling silently
-                    BlockPos dryStep = findNearestDryFlatTile(level, bot.blockPosition(), 6);
+                    BlockPos dryStep = WorkstationCraftSmeltExecutor.findNearestDryFlatTile(level, bot.blockPosition(), 6);
                     if (dryStep != null) {
                         navigateTowardGoalWithProgress(
                             bot, moveExec, NavigationGoal.StandPoint.near(dryStep, 1.2),
@@ -1077,7 +738,7 @@ public final class AutonomyEngine {
                     }
                     return true;
                 }
-                craftingTableNoSiteTicks = 0;
+                workstationExecutor.resetCraftingTableNoSiteTicks();
                 BlockPos tablePos = acquired.pos();
                 HomesteadManager hm = homesteadOf(bot);
                 WorkstationSession ws = bot.getController().getWorkstationSession();
@@ -1199,350 +860,19 @@ public final class AutonomyEngine {
 
     record WorkstationAcquireResult(WorkstationAcquireState state, @Nullable BlockPos pos, String detail) {}
 
-    private int craftingTableNoSiteTicks = 0;
-    private int furnaceNoSiteTicks = 0;
-
-    private NavigationGoal buildWorkstationApproachGoal(
+    NavigationGoal buildWorkstationApproachGoal(
         ServerLevel level, AgentPlayer bot, HomesteadManager hm, BlockPos stationPos, boolean preferHomeAnchor
     ) {
-        if (preferHomeAnchor && hm.getHomesteadAnchor() != null && bot.blockPosition().distSqr(stationPos) > 49.0) {
-            return NavigationGoal.StandPoint.near(hm.getHomesteadAnchor(), 2.2);
-        }
-        BlockPos stand = hm.findAccessibleStandPosFor(level, stationPos, bot.blockPosition());
-        if (stand != null) {
-            return NavigationGoal.InteractTarget.of(stationPos, stand);
-        }
-        return NavigationGoal.InteractTarget.of(stationPos, null);
-    }
-
-    private WorkstationAcquireResult acquireCraftingTable(
-        ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
-    ) {
-        HomesteadManager hm = homesteadOf(bot);
-        BlockPos owned = hm.getOwnedCraftingTablePos();
-        if (owned != null && TechTreePlanner.shouldPreferHomeWorkstation(bot, hm, false)
-            && (!level.hasChunkAt(owned) || level.getBlockState(owned).getBlock() instanceof CraftingTableBlock)) {
-            return new WorkstationAcquireResult(WorkstationAcquireState.READY, owned, "owned_home_table");
-        }
-        // Only adopt a nearby external crafting table if it is perceived, claim-interactable, AND accessible!
-        BlockPos nearby = findAccessibleNearbyCraftingTable(level, bot, hm, 14);
-        if (nearby != null) {
-            return new WorkstationAcquireResult(WorkstationAcquireState.READY, nearby, "nearby_accessible_table");
-        }
-
-        int slot = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.CRAFTING_TABLE));
-        if (slot < 0) {
-            return new WorkstationAcquireResult(WorkstationAcquireState.NO_VALID_SITE, null, "no_table_in_inventory");
-        }
-
-        BlockPos placeSpot = findAdjacentWorkstationSpot(level, bot);
-        if (placeSpot == null) {
-            return new WorkstationAcquireResult(WorkstationAcquireState.NO_VALID_SITE, null, "no_placeable_spot");
-        }
-        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(placeSpot)) > MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH) {
-            return new WorkstationAcquireResult(WorkstationAcquireState.NEED_APPROACH, placeSpot, "approach_place_spot");
-        }
-        BlockPos support = placeSpot.below();
-        Vec3 hitVec = Vec3.atCenterOf(support).add(0.0, 0.5, 0.0);
-        GazeController gaze = bot.getController().getGaze();
-        arbiter.submit(ChannelArbiter.Channel.LOOK, 58, 1, "place_table_look",
-            () -> gaze.trackPoint(bot, hitVec, 1.0f, false));
-        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 58, 1, "place_table", true, () -> {
-            if (!GazeController.isLookAligned(bot, hitVec, 32.0f)) return;
-            int hot = HomesteadManager.promoteToHotbar(bot.getInventory(), slot);
-            bot.getInventory().selected = hot;
-            ItemStack st = bot.getInventory().getItem(hot);
-            if (!st.is(Items.CRAFTING_TABLE)) return;
-            if (HomesteadManager.tryVanillaPlaceViaUseItemOn(bot, level, placeSpot, st, false)
-                && level.getBlockState(placeSpot).getBlock() instanceof CraftingTableBlock) {
-                bot.swing(InteractionHand.MAIN_HAND, true);
-                bot.getController().getWorldView().onObservedBlockMutated(level, placeSpot);
-                if (!hm.isOwnedBlockPos(placeSpot)) {
-                    EphemeralBlockTracker.recordPlacedBlock(
-                        level, placeSpot, level.getBlockState(placeSpot),
-                        "temp_crafting_table", activeProjectScopeId, EphemeralBlockTracker.ReclaimClass.WORKSTATION
-                    );
-                }
-                markProgress();
-                stepActionCooldown = 6;
-            }
-        });
-        return new WorkstationAcquireResult(WorkstationAcquireState.PLACING, placeSpot, "placing_table");
-    }
-
-    @Nullable
-    private static BlockPos findAccessibleNearbyCraftingTable(
-        ServerLevel level, AgentPlayer bot, HomesteadManager hm, int radius
-    ) {
-        // Unified Single Source of Truth: delegates to WorldBeliefStore's 3D dy=+-12 + episodic recall finder!
-        return hm.getBeliefStore().findUsableWorkstation(
-            level, bot, WorldBeliefStore.WorkstationKind.CRAFTING_TABLE, radius, null
-        );
-    }
-
-    @Nullable
-    private static BlockPos findNearestDryFlatTile(ServerLevel level, BlockPos origin, int radius) {
-        BlockPos best = null;
-        double bestSq = Double.POSITIVE_INFINITY;
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-                for (int dy = -1; dy <= 2; dy++) {
-                    BlockPos p = origin.offset(dx, dy, dz);
-                    if (Pathfinder.isWater(level, p) || Pathfinder.isHazard(level, p)) continue;
-                    if (level.getBlockState(p).getCollisionShape(level, p).isEmpty()
-                        && level.getBlockState(p.below()).isFaceSturdy(level, p.below(), Direction.UP)) {
-                        double sq = p.distSqr(origin);
-                        if (sq > 1.0 && sq < bestSq) {
-                            bestSq = sq;
-                            best = p.immutable();
-                        }
-                    }
-                }
-            }
-        }
-        return best;
+        return workstationExecutor.buildWorkstationApproachGoal(level, bot, hm, stationPos, preferHomeAnchor);
     }
 
     private void tickFurnaceSmelting(
         ServerLevel level, AgentPlayer bot, @Nullable TechTreePlanner.SmeltRule rule,
         MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        if (rule == null) {
-            abortCurrentProject(bot, "null_smelt_rule", false);
-            return;
-        }
-
-        // Genuine Fuel Deficit Collapse: if previous furnace inspection revealed true burn-time shortage
-        // (NOT slot-1 stack-cap saturation!), collapse cleanly into sustainable wood harvest until deficit is covered!
-        if (pendingSmeltFuelDeficitTicks > 0) {
-            int carriedBurn = TechTreePlanner.estimateEffectiveCarriedFuelBurnTicks(
-                bot.getInventory(), st -> TechTreePlanner.burnDurationTicks(level, st)
-            );
-            if (carriedBurn >= pendingSmeltFuelDeficitTicks) {
-                pendingSmeltFuelDeficitTicks = 0;
-            } else {
-                tickSustainableWoodHarvest(level, bot, moveExec, fallMit, bot.getController().getGaze(), arbiter);
-                return;
-            }
-        }
-
-        HomesteadManager hm = homesteadOf(bot);
-        BlockPos fPos = activeSmeltFurnacePos;
-        if (fPos != null && level.hasChunkAt(fPos) && !(level.getBlockState(fPos).getBlock() instanceof AbstractFurnaceBlock)) {
-            hm.getBeliefStore().forgetFieldFurnace(fPos);
-            fPos = null;
-        }
-        if (fPos == null) {
-            WorldBeliefStore.PendingSmeltChoice pending = hm.getBeliefStore()
-                .inspectBestPendingSmelt(level, bot, rule.outputItem(), rule.acceptedInputs(), true);
-            if (pending != null && pending.furnacePos() != null
-                && (!pending.isHomeFurnace()
-                    || TechTreePlanner.shouldPreferHomeWorkstation(bot, hm, true)
-                    || TechTreePlanner.countMatchingIngredient(bot.getInventory(), rule.inputIngredient()) <= 0)) {
-                fPos = pending.furnacePos();
-            }
-        }
-        if (fPos == null) {
-            BlockPos owned = hm.getOwnedFurnacePos();
-            if (owned != null && TechTreePlanner.shouldPreferHomeWorkstation(bot, hm, true)
-                && (!level.hasChunkAt(owned) || level.getBlockState(owned).getBlock() instanceof AbstractFurnaceBlock)) {
-                fPos = owned;
-            } else {
-                fPos = findEmptyOrOwnedNearbyFurnace(level, bot, 20);
-            }
-        }
-        if (fPos == null) {
-            // Place a carried furnace via ChannelArbiter(LOOK + MAINHAND) + vanilla useItemOn (aligned with acquireCraftingTable!)
-            int slot = HomesteadManager.findItemInInventory(bot.getInventory(),
-                s -> s.is(Items.FURNACE) || s.is(Items.BLAST_FURNACE));
-            if (slot < 0) {
-                furnaceNoSiteTicks = 0;
-                abortCurrentProject(bot, "no_furnace_in_inventory", true);
-                return;
-            }
-            BlockPos spot = findAdjacentWorkstationSpot(level, bot);
-            if (spot == null) {
-                if (++furnaceNoSiteTicks > 40) {
-                    furnaceNoSiteTicks = 0;
-                    abortCurrentProject(bot, "cannot_place_furnace", true);
-                    return;
-                }
-                BlockPos dryStep = findNearestDryFlatTile(level, bot.blockPosition(), 6);
-                if (dryStep != null) {
-                    navigateTowardGoalWithProgress(
-                        bot, moveExec, NavigationGoal.StandPoint.near(dryStep, 1.2),
-                        false, true, false, 0.85, true, fallMit, arbiter
-                    );
-                }
-                return;
-            }
-            furnaceNoSiteTicks = 0;
-            double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
-            if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(spot)) > reachSq) {
-                navigateTowardGoalWithProgress(
-                    bot, moveExec, NavigationGoal.StandPoint.near(spot, 1.5),
-                    false, true, true, 0.88, true, fallMit, arbiter
-                );
-                return;
-            }
-            BlockPos support = spot.below();
-            Vec3 hitVec = Vec3.atCenterOf(support).add(0.0, 0.5, 0.0);
-            GazeController gaze = bot.getController().getGaze();
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 58, 1, "place_furnace_look",
-                () -> gaze.trackPoint(bot, hitVec, 1.0f, false));
-            arbiter.submit(ChannelArbiter.Channel.MAINHAND, 58, 1, "place_furnace", true, () -> {
-                if (!GazeController.isLookAligned(bot, hitVec, 32.0f)) return;
-                int hot = HomesteadManager.promoteToHotbar(bot.getInventory(), slot);
-                bot.getInventory().selected = hot;
-                ItemStack st = bot.getInventory().getItem(hot);
-                if (HomesteadManager.tryVanillaPlaceViaUseItemOn(bot, level, spot, st, false)
-                    && level.getBlockState(spot).getBlock() instanceof AbstractFurnaceBlock) {
-                    bot.swing(InteractionHand.MAIN_HAND, true);
-                    bot.getController().getWorldView().onObservedBlockMutated(level, spot);
-                    activeSmeltFurnacePos = spot.immutable();
-                    if (!hm.isOwnedBlockPos(spot)) {
-                        EphemeralBlockTracker.recordPlacedBlock(
-                            level, spot, level.getBlockState(spot),
-                            "temp_furnace", activeProjectScopeId, EphemeralBlockTracker.ReclaimClass.WORKSTATION
-                        );
-                    }
-                    markProgress();
-                    stepActionCooldown = 6;
-                }
-            });
-            return;
-        }
-        furnaceNoSiteTicks = 0;
-        activeSmeltFurnacePos = fPos;
-        final BlockPos furnacePos = fPos;
-        final boolean[] furnaceActiveSmelting = {false};
-        final int[] fuelShortageDeficit = {0};
-
-        WorkstationSession ws = bot.getController().getWorkstationSession();
-        double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
-        WorkstationSession.Status wsStatus = (level.hasChunkAt(furnacePos)
-            && bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(furnacePos)) <= reachSq)
-            ? ws.tickPacedMenuInteraction(
-                level, bot, furnacePos, bot.getController().getGaze(), arbiter, "smelt_furnace", 8,
-                () -> {
-                    BlockEntity be = level.getBlockEntity(furnacePos);
-                    if (!(be instanceof AbstractFurnaceBlockEntity fbe)) {
-                        activeSmeltFurnacePos = null;
-                        return false;
-                    }
-                    // Only inspect interior slots AFTER physically opening the vanilla FurnaceMenu!
-                    boolean isOwned = furnacePos.equals(hm.getOwnedFurnacePos()) || EphemeralBlockTracker.isSelfPlaced(level, furnacePos);
-                    if (!isOwned && (!fbe.getItem(0).isEmpty() || !fbe.getItem(2).isEmpty())) {
-                        hm.getBeliefStore().markFurnaceOccupiedByOther(furnacePos);
-                        activeSmeltFurnacePos = null;
-                        return false;
-                    }
-
-                    Inventory inv = bot.getInventory();
-                    // Step 1 (1 slot op): Collect smelted output from slot 2
-                    ItemStack out = fbe.getItem(2);
-                    if (!out.isEmpty()) {
-                        ItemStack copy = out.copy();
-                        if (inv.add(copy)) {
-                            fbe.setItem(2, ItemStack.EMPTY);
-                            fbe.setChanged();
-                            hm.getBeliefStore().syncOpenedFurnaceBelief(level, furnacePos, fbe);
-                            markProgress();
-                            AgentTelemetryProbe.record("AUTONOMY", "SMELT_COLLECT", 500L,
-                                "out=" + BuiltInRegistries.ITEM.getKey(out.getItem()).getPath() + "x" + out.getCount());
-                            return true;
-                        }
-                    }
-
-                    // Step 2 (1 slot op): Insert ONE matching safe input stack up to full stack limit
-                    Set<Integer> essentialSlots = HomesteadManager.computeEssentialCarrySlots(bot);
-                    for (int i = 0; i < 36; i++) {
-                        ItemStack curIn = fbe.getItem(0);
-                        ItemStack st = inv.getItem(i);
-                        if (!st.isEmpty() && rule.inputIngredient().test(st)
-                            && TechTreePlanner.isSafeConsumableIngredient(st, i, essentialSlots)) {
-                            int maxIn = st.getMaxStackSize();
-                            if (curIn.isEmpty() || (ItemStack.isSameItemSameComponents(curIn, st) && curIn.getCount() < maxIn)) {
-                                int move = Math.min(st.getCount(), maxIn - curIn.getCount());
-                                if (move > 0) {
-                                    if (curIn.isEmpty()) fbe.setItem(0, st.copyWithCount(move));
-                                    else curIn.grow(move);
-                                    st.shrink(move);
-                                    fbe.setChanged();
-                                    hm.getBeliefStore().syncOpenedFurnaceBelief(level, furnacePos, fbe);
-                                    markProgress();
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-
-                    // Step 3 (final op): Exact Thermodynamic Fuel Loading (4x log->plank DAG + cap vs shortage!)
-                    boolean lit = level.getBlockState(furnacePos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
-                    ItemStack curInput = fbe.getItem(0);
-                    if (!curInput.isEmpty()) {
-                        ItemStack slot1Cur = fbe.getItem(1);
-                        int estLitRemaining = 0;
-                        if (bot.containerMenu instanceof AbstractFurnaceMenu fm && fm.isLit()) {
-                            int refBurn = !slot1Cur.isEmpty()
-                                ? Math.max(100, TechTreePlanner.burnDurationTicks(level, slot1Cur))
-                                : 300;
-                            estLitRemaining = Math.max(1, Math.round(fm.getLitProgress() * refBurn));
-                        } else if (lit) {
-                            estLitRemaining = 100;
-                        }
-
-                        ItemStack[] slot1Ref = {fbe.getItem(1)};
-                        TechTreePlanner.FurnaceFuelAssessment assessment = TechTreePlanner.prepareAndLoadFurnaceFuel(
-                            level, bot, curInput.getCount(), slot1Ref, estLitRemaining
-                        );
-                        if (assessment.totalInsertedCount() > 0) {
-                            fbe.setItem(1, slot1Ref[0]);
-                            fbe.setChanged();
-                            hm.getBeliefStore().syncOpenedFurnaceBelief(level, furnacePos, fbe);
-                            markProgress();
-                        }
-                        if (assessment.genuineFuelShortage()) {
-                            fuelShortageDeficit[0] = assessment.remainingDeficitTicks();
-                        }
-                    }
-                    return false;
-                },
-                () -> {
-                    BlockEntity be = level.getBlockEntity(furnacePos);
-                    if (be instanceof AbstractFurnaceBlockEntity fbe) {
-                        boolean lit = level.getBlockState(furnacePos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
-                        hm.getBeliefStore().syncOpenedFurnaceBelief(level, furnacePos, fbe);
-                        furnaceActiveSmelting[0] = !fbe.getItem(0).isEmpty() && (lit || !fbe.getItem(1).isEmpty());
-                    }
-                }
-            )
-            : WorkstationSession.Status.NEED_APPROACH;
-
-        if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
-            NavigationGoal goal = buildWorkstationApproachGoal(level, bot, hm, furnacePos,
-                furnacePos.equals(hm.getOwnedFurnacePos()));
-            navigateTowardGoalWithProgress(bot, moveExec, goal, false, true, true, 0.88, true, fallMit, arbiter);
-            return;
-        }
-        if (wsStatus == WorkstationSession.Status.IN_PROGRESS) {
-            return; // Never falsely reset stalled_timeout while idling inside an unfueled furnace!
-        }
-        if (wsStatus == WorkstationSession.Status.COMPLETED && fuelShortageDeficit[0] > 0) {
-            // Genuine fuel shortage (NOT slot-1 stack cap!) -> immediately collapse into wood harvesting!
-            pendingSmeltFuelDeficitTicks = fuelShortageDeficit[0];
-            AgentTelemetryProbe.record("AUTONOMY", "SMELT_FUEL_SHORTAGE_WOOD", 2_000L,
-                "deficitTicks=" + pendingSmeltFuelDeficitTicks);
-            tickSustainableWoodHarvest(level, bot, moveExec, fallMit, bot.getController().getGaze(), arbiter);
-            return;
-        }
-        // Keep alive while furnace is actively smelting our ore (either fully fueled OR slot-1 hit stack cap!)
-        if (furnaceActiveSmelting[0]) {
-            markProgress();
-            stepActionCooldown = 25;
-        } else if (wsStatus == WorkstationSession.Status.COMPLETED) {
-            stepActionCooldown = 20;
-        }
+        workstationExecutor.tickFurnaceSmelting(
+            this, level, bot, homesteadOf(bot), activeProjectScopeId, rule, moveExec, fallMit, arbiter
+        );
     }
 
     /** Package-private delegate for HomesteadManager when gathering local wood during new-base build or container prep. */
@@ -1587,7 +917,7 @@ public final class AutonomyEngine {
         return false;
     }
 
-    private boolean tryBootstrapToolBeforeHarvest(
+    boolean tryBootstrapToolBeforeHarvest(
         ServerLevel level, AgentPlayer bot, Item[] tiersHighToLow, Class<?> toolClass, double minTier,
         @Nullable TechTreePlanner.StepKind forbiddenLeaf,
         MovementExecutor moveExec, FallMitigation fallMit, GazeController gaze, ChannelArbiter arbiter
@@ -1714,7 +1044,7 @@ public final class AutonomyEngine {
      * When Deepseek is standing inside a built-up player town/claim where trees are protected,
      * commutes outward (28..42m per hop, up to 3 hops) along the lowest-Phi_anthro bearing to reach real wilderness!
      */
-    private boolean tickWildernessCommute(
+    boolean tickWildernessCommute(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
         // CRITICAL: If underground / in a deep pit, escape to surface FIRST via shared Topology + 3D Pathfinder!
@@ -2783,69 +2113,7 @@ public final class AutonomyEngine {
     private BlockPos findExposedNaturalResource(
         ServerLevel level, AgentPlayer bot, TechTreePlanner.MineResource wanted, int radius
     ) {
-        BlockPos origin = bot.blockPosition();
-        SubjectiveWorldView wv = bot.getController().getWorldView();
-        AquaticPhysics.AquaticProfile aquaProfile = AquaticPhysics.AquaticProfile.fromBot(bot);
-        BlockPos best = null;
-        double bestScore = -1e9;
-
-        // Spiral outward & strictly enforce SubjectiveWorldView gate BEFORE reading block state (ZERO cave X-Ray!)
-        int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
-        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
-        for (int r = 1; r <= radius; r++) {
-            if (best != null && r > 8) break;
-            for (int dx = -r; dx <= r; dx++) {
-                int wx = ox + dx;
-                for (int dz = -r; dz <= r; dz++) {
-                    if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
-                    int wz = oz + dz;
-                    if (!level.hasChunk(wx >> 4, wz >> 4)) continue;
-                    int colSkyY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, wx, wz);
-                    for (int dy = -6; dy <= 5; dy++) {
-                        int wy = oy + dy;
-                        if (!wv.isKnownOrOpenSky(wx, wy, wz, colSkyY)) continue;
-                        mp.set(wx, wy, wz);
-                        BlockState st = wv.getBelievedState(level, mp);
-                        if (!matchesMineResource(st, wanted)) continue;
-                        boolean dryExposed = isExposedToDryAir(level, wv, mp);
-                        boolean waterExposed = !dryExposed && isExposedToWater(level, wv, mp);
-                        if (!dryExposed && !waterExposed) continue;
-                        BlockPos p = mp.immutable();
-                        if (!CompatBridge.canEditClaim(bot, p)) continue;
-                        if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, p, st)) continue;
-                        if (wv.sampleAnthropicPotential(level, p) >= 0.22) continue;
-                        if (homesteadOf(bot).isOwnedBlockPos(p)) continue;
-                        MovementPhysics.MiningOption oreToolOpt = MovementPhysics.evaluateBestMiningTool(bot, level, p, st);
-                        if (!MovementPhysics.canSafelyBreakWithoutDestroyingOre(st, oreToolOpt)) continue;
-
-                        double dist = Math.sqrt(p.distSqr(origin));
-                        double score = 20.0 - dist;
-
-                        if (waterExposed) {
-                            // Evaluate true underwater oxygen budget & vanilla 5x/25x slowdown before committing!
-                            boolean canStandOnBed = hasGroundedAdjacentWaterFoothold(level, p);
-                            int mineTicks = AquaticPhysics.predictMiningTicksInContext(
-                                bot, level, p, st, aquaProfile, true, canStandOnBed
-                            );
-                            if (mineTicks > 180) continue;
-                            double depthToBreath = AquaticPhysics.estimateObservedDepthToBreath(
-                                wv.getVoxelGrid(), level, wv, p
-                            );
-                            if (!AquaticPhysics.canSafelyExecuteUnderwater(aquaProfile, dist, mineTicks, depthToBreath)) {
-                                continue;
-                            }
-                            score -= (mineTicks * 0.12 + depthToBreath * 1.4);
-                        }
-
-                        if (score > bestScore) {
-                            bestScore = score;
-                            best = p.immutable();
-                        }
-                    }
-                }
-            }
-        }
-        return best;
+        return WildResourceGatherer.findExposedNaturalResource(level, bot, homesteadOf(bot), wanted, radius);
     }
 
     @Nullable
@@ -2899,317 +2167,43 @@ public final class AutonomyEngine {
     }
 
     private static boolean isExposedToDryAir(ServerLevel level, @Nullable SubjectiveWorldView wv, BlockPos pos) {
-        for (Direction d : Direction.values()) {
-            BlockPos nb = pos.relative(d);
-            BlockState adj = wv != null ? wv.getBelievedState(level, nb) : level.getBlockState(nb);
-            if (adj.getFluidState().is(net.minecraft.tags.FluidTags.WATER)
-                || adj.getFluidState().is(net.minecraft.tags.FluidTags.LAVA)) {
-                continue;
-            }
-            if (adj.isAir() || adj.getCollisionShape(level, nb).isEmpty()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean isExposedToWater(ServerLevel level, @Nullable SubjectiveWorldView wv, BlockPos pos) {
-        for (Direction d : Direction.values()) {
-            BlockPos nb = pos.relative(d);
-            BlockState adj = wv != null ? wv.getBelievedState(level, nb) : level.getBlockState(nb);
-            if (adj.getFluidState().is(net.minecraft.tags.FluidTags.WATER)
-                && adj.getCollisionShape(level, nb).isEmpty()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean hasGroundedAdjacentWaterFoothold(ServerLevel level, BlockPos orePos) {
-        for (Direction d : Direction.values()) {
-            BlockPos nb = orePos.relative(d);
-            BlockState adj = level.getBlockState(nb);
-            if (adj.getFluidState().is(net.minecraft.tags.FluidTags.WATER)
-                && adj.getCollisionShape(level, nb).isEmpty()
-                && !level.getBlockState(nb.below()).getCollisionShape(level, nb.below()).isEmpty()) {
-                return true;
-            }
-        }
-        return false;
+        return WildResourceGatherer.isExposedToDryAir(level, wv, pos);
     }
 
     private static boolean matchesMineResource(BlockState st, TechTreePlanner.MineResource wanted) {
-        if (st.isAir()) return false;
-        if (wanted != TechTreePlanner.MineResource.GRAVEL && wanted != TechTreePlanner.MineResource.COBWEB && isDiamondOre(st)) {
-            return true; // Opportunistically harvest exposed diamonds during ore expeditions!
-        }
-        String id = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
-        return switch (wanted) {
-            case IRON -> id.equals("iron_ore") || id.equals("deepslate_iron_ore");
-            case COAL -> id.equals("coal_ore") || id.equals("deepslate_coal_ore");
-            case SAND -> st.is(Blocks.SAND) || st.is(Blocks.RED_SAND);
-            case GRAVEL -> st.is(Blocks.GRAVEL);
-            case COBWEB -> st.is(Blocks.COBWEB);
-            case COBBLESTONE -> st.is(Blocks.STONE) || st.is(Blocks.DEEPSLATE) || st.is(Blocks.COBBLESTONE) || st.is(Blocks.ANDESITE);
-        };
+        return WildResourceGatherer.matchesMineResource(st, wanted);
     }
 
-    // =========================================================================
-    // Multi-Source Raw Material Gatherers (Bow / Arrow / Shield / Leather Chains)
-    // =========================================================================
+    private static boolean isDiamondOre(BlockState st) { return WildResourceGatherer.isDiamondOre(st); }
+    private static boolean isNaturalCaveRock(BlockState st) { return WildResourceGatherer.isNaturalCaveRock(st); }
 
-    /**
-     * Multi-source STRING acquisition (100% player-symmetric, zero wallhack):
-     * 1) Visible dropped string -> 2) Visually exposed natural COBWEB -> 3) Visible Spider/CaveSpider hunt
-     * -> 4) Opportunistic open-water fishing if rod carried -> 5) Wilderness exploration.
-     */
     private void tickGatherString(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec,
         FallMitigation fallMit, GazeController gaze, ChannelArbiter arbiter
     ) {
-        if (tryPickupVisibleItemDrop(level, bot, Items.STRING, moveExec, fallMit, arbiter)) return;
-
-        // Source 2: Visually exposed natural cobwebs (caves/mineshafts) broken with sword/shears!
-        BlockPos cobweb = findExposedNaturalResource(level, bot, TechTreePlanner.MineResource.COBWEB, 22);
-        if (cobweb != null) {
-            if (!MovementExecutor.canMineFromEye(level, bot, cobweb, 4.0)) {
-                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(cobweb, 3.80, null),
-                    false, true, false, 0.88, true, fallMit, arbiter);
-            } else {
-                moveExec.clearPathOnly();
-                int swordOrShear = HomesteadManager.findItemInInventory(bot.getInventory(),
-                    s -> s.getItem() instanceof SwordItem || s.getItem() instanceof ShearsItem);
-                int cobwebSlot = swordOrShear >= 0 ? HomesteadManager.promoteToHotbar(bot.getInventory(), swordOrShear) : -1;
-                final BlockPos webPos = cobweb.immutable();
-                moveExec.tickProgressiveMineBlock(bot, level, gaze, webPos, arbiter, "gather_cobweb_string", true, true, cobwebSlot, () -> {
-                    recordSelfHarvestSpot(webPos, 6.5, 48);
-                    pickupDropsAround(level, bot, webPos, 3.2);
-                    markProgress();
-                });
-            }
-            return;
-        }
-
-        // Source 3: Visually perceived Spider / CaveSpider when equipment/EHP TTK survival margin is favorable
-        if (tryHuntEntityForDrop(level, bot, Spider.class, false, moveExec, fallMit, gaze, arbiter)) {
-            return;
-        }
-
-        // Source 4: Opportunistic open-water fishing during calm daytime if carrying a rod
-        if (HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.getItem() instanceof FishingRodItem) >= 0
-            && !level.dimensionType().ultraWarm() && fishingSession.hasCachedSpot()) {
-            tickLeisureFishing(level, bot, moveExec, fallMit, gaze, arbiter);
-            return;
-        }
-
-        // Source 5: Roam outward to find caves/spiders/cobwebs
-        if (!tickWildernessCommute(level, bot, moveExec, fallMit, arbiter)) {
-            abortCurrentProject(bot, "no_string_source_found", true);
-        }
+        wildGatherer.tickGatherString(this, level, bot, homesteadOf(bot), fishingSession, moveExec, fallMit, gaze, arbiter);
     }
 
-    /**
-     * Multi-source FLINT acquisition (100% vanilla player method):
-     * 1) Visible dropped flint -> 2) Place & re-mine carried GRAVEL on safe wilderness tile with Shovel bootstrap
-     * -> 3) Visually exposed natural GRAVEL outcrops -> 4) Wilderness exploration toward riverbanks/caves.
-     */
     private void tickGatherFlint(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec,
         FallMitigation fallMit, GazeController gaze, ChannelArbiter arbiter
     ) {
-        if (tryPickupVisibleItemDrop(level, bot, Items.FLINT, moveExec, fallMit, arbiter)) return;
-
-        // Tool-first prerequisite: craft highest immediately available Shovel before digging gravel!
-        if (tryBootstrapToolBeforeHarvest(level, bot, SHOVEL_TIERS, ShovelItem.class, 1.0,
-            TechTreePlanner.StepKind.EXPLORE_CAVE_MINE, moveExec, fallMit, gaze, arbiter)) {
-            return;
-        }
-
-        // Source 2: Active or new gravel re-mine cycle (place carried gravel block -> break -> repeat until flint!)
-        if (gravelReminePos != null) {
-            BlockState gs = level.getBlockState(gravelReminePos);
-            if (gs.is(Blocks.GRAVEL) && bot.blockPosition().distSqr(gravelReminePos) <= 25.0) {
-                if (!MovementExecutor.canMineFromEye(level, bot, gravelReminePos, 4.0)) {
-                    moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(gravelReminePos, 3.80, null),
-                        false, false, false, 0.88, false, fallMit, arbiter);
-                } else {
-                    moveExec.clearPathOnly();
-                    final BlockPos reminePos = gravelReminePos.immutable();
-                    moveExec.tickProgressiveMineBlock(bot, level, gaze, reminePos, arbiter, "remine_gravel_flint", true, true, -1, () -> {
-                        recordSelfHarvestSpot(reminePos, 6.5, 48);
-                        pickupDropsAround(level, bot, reminePos, 3.2);
-                        if (reminePos.equals(gravelReminePos)) gravelReminePos = null;
-                        markProgress();
-                    });
-                }
-                return;
-            }
-            gravelReminePos = null;
-        }
-
-        int gravelSlot = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.GRAVEL));
-        if (gravelSlot >= 0) {
-            BlockPos placeSpot = findAdjacentWorkstationSpot(level, bot);
-            if (placeSpot != null
-                && bot.getController().getWorldView().sampleAnthropicPotential(level, placeSpot) < 0.25) {
-                BlockPos support = placeSpot.below();
-                Vec3 hitVec = Vec3.atCenterOf(support).add(0.0, 0.5, 0.0);
-                arbiter.submit(ChannelArbiter.Channel.LOOK, 56, 1, "place_gravel_look",
-                    () -> gaze.trackPoint(bot, hitVec, 1.0f, false));
-                arbiter.submit(ChannelArbiter.Channel.MAINHAND, 56, 1, "place_gravel", true, () -> {
-                    if (!GazeController.isLookAligned(bot, hitVec, 32.0f)) return;
-                    int hot = HomesteadManager.promoteToHotbar(bot.getInventory(), gravelSlot);
-                    bot.getInventory().selected = hot;
-                    ItemStack st = bot.getInventory().getItem(hot);
-                    if (!st.is(Items.GRAVEL)) return;
-                    var hit = new net.minecraft.world.phys.BlockHitResult(hitVec, Direction.UP, support, false);
-                    var res = bot.gameMode.useItemOn(bot, level, st, InteractionHand.MAIN_HAND, hit);
-                    if (res.consumesAction() && level.getBlockState(placeSpot).is(Blocks.GRAVEL)) {
-                        bot.swing(InteractionHand.MAIN_HAND, true);
-                        gravelReminePos = placeSpot.immutable();
-                        EphemeralBlockTracker.recordPlacedBlock(level, placeSpot, level.getBlockState(placeSpot), "gravel_flint_remine");
-                        markProgress();
-                    }
-                });
-                return;
-            }
-        }
-
-        // Source 3: Visually exposed natural gravel veins (riverbeds / caves)
-        BlockPos gravelPos = findExposedNaturalResource(level, bot, TechTreePlanner.MineResource.GRAVEL, 22);
-        if (gravelPos != null) {
-            if (!MovementExecutor.canMineFromEye(level, bot, gravelPos, 4.0)) {
-                moveExec.tickNavigate(bot, new NavigationGoal.InteractTarget(gravelPos, 3.80, null),
-                    false, true, false, 0.88, true, fallMit, arbiter);
-            } else {
-                moveExec.clearPathOnly();
-                final BlockPos natGravel = gravelPos.immutable();
-                moveExec.tickProgressiveMineBlock(bot, level, gaze, natGravel, arbiter, "mine_natural_gravel", true, true, -1, () -> {
-                    recordSelfHarvestSpot(natGravel, 6.5, 48);
-                    pickupDropsAround(level, bot, natGravel, 3.2);
-                    markProgress();
-                });
-            }
-            return;
-        }
-
-        // Source 4: Roam outward to discover riverbanks / gravel outcrops
-        if (!tickWildernessCommute(level, bot, moveExec, fallMit, arbiter)) {
-            abortCurrentProject(bot, "no_gravel_for_flint", true);
-        }
+        wildGatherer.tickGatherFlint(this, level, bot, homesteadOf(bot), SHOVEL_TIERS, moveExec, fallMit, gaze, arbiter);
     }
 
-    /**
-     * Multi-source FEATHER acquisition (humane wild adult chickens only, zero farm griefing):
-     * 1) Visible dropped feathers -> 2) Wild, adult, unnamed, unclaimed, unfenced Chicken -> 3) Wilderness roam.
-     */
     private void tickGatherFeather(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec,
         FallMitigation fallMit, GazeController gaze, ChannelArbiter arbiter
     ) {
-        if (tryPickupVisibleItemDrop(level, bot, Items.FEATHER, moveExec, fallMit, arbiter)) return;
-        if (tryHuntEntityForDrop(level, bot, Chicken.class, true, moveExec, fallMit, gaze, arbiter)) return;
-        if (!tickWildernessCommute(level, bot, moveExec, fallMit, arbiter)) {
-            abortCurrentProject(bot, "no_wild_chicken_for_feather", true);
-        }
+        wildGatherer.tickGatherFeather(this, level, bot, moveExec, fallMit, gaze, arbiter);
     }
 
-    /**
-     * Multi-source LEATHER acquisition (wild adult unfenced cows only, zero farm griefing):
-     * 1) Visible dropped leather -> 2) Wild, adult, unnamed, unclaimed, unfenced Cow -> 3) Wilderness roam.
-     */
     private void tickGatherLeather(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec,
         FallMitigation fallMit, GazeController gaze, ChannelArbiter arbiter
     ) {
-        if (tryPickupVisibleItemDrop(level, bot, Items.LEATHER, moveExec, fallMit, arbiter)) return;
-        if (tryHuntEntityForDrop(level, bot, Cow.class, true, moveExec, fallMit, gaze, arbiter)) return;
-        if (!tickWildernessCommute(level, bot, moveExec, fallMit, arbiter)) {
-            abortCurrentProject(bot, "no_wild_cow_for_leather", true);
-        }
+        wildGatherer.tickGatherLeather(this, level, bot, moveExec, fallMit, gaze, arbiter);
     }
-
-    private boolean tryPickupVisibleItemDrop(
-        ServerLevel level, AgentPlayer bot, Item wantedItem,
-        MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
-    ) {
-        List<ItemEntity> drops = level.getEntitiesOfClass(
-            ItemEntity.class, bot.getBoundingBox().inflate(18.0, 5.0, 18.0),
-            e -> e.isAlive() && !e.hasPickUpDelay() && e.getItem().is(wantedItem)
-                && !InventoryManager.wasRecentlyDroppedBySelf(e.getUUID())
-                && SubjectiveWorldView.hasTrueVisualLine(bot, e.position().add(0, 0.25, 0))
-                && bot.getController().getCompanion().isPoliteToPickup(bot, e)
-        );
-        if (drops.isEmpty()) return false;
-        drops.sort(Comparator.comparingDouble(bot::distanceToSqr));
-        ItemEntity nearest = drops.get(0);
-        if (bot.distanceTo(nearest) <= 1.8) {
-            if (!canInventoryAccept(bot.getInventory(), nearest.getItem())) {
-                HomesteadManager.ensureL2CapacityFor(bot, nearest.getItem());
-            }
-            nearest.playerTouch(bot);
-            markProgress();
-        } else {
-            moveExec.tickNavigate(bot, nearest.blockPosition(), 1.3, true, false, false, 0.90, true, fallMit, arbiter);
-            if (bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) markProgress();
-        }
-        return true;
-    }
-
-    private <T extends LivingEntity> boolean tryHuntEntityForDrop(
-        ServerLevel level, AgentPlayer bot, Class<T> entityClass, boolean passiveLivestockRules,
-        MovementExecutor moveExec, FallMitigation fallMit, GazeController gaze, ChannelArbiter arbiter
-    ) {
-        List<T> targets = level.getEntitiesOfClass(
-            entityClass, bot.getBoundingBox().inflate(26.0, 6.0, 26.0),
-            e -> e.isAlive()
-                && TacticalBlackboard.canPerceiveEntityVisually(bot, e) > 0
-                && CombatSurvivalMath.isHuntFavorable(bot, e, bot.distanceTo(e))
-                && (!passiveLivestockRules || (
-                    !e.isBaby()
-                        && !e.hasCustomName()
-                        && (!(e instanceof Mob m) || !m.isPersistenceRequired())
-                        && !CompatBridge.isInsideAnyClaim(level, e.blockPosition())
-                        && !FoodProvisioner.isLikelyFencedLivestock(level, bot, e.blockPosition())
-                ))
-        );
-        if (targets.isEmpty()) return false;
-        targets.sort(Comparator.comparingDouble(bot::distanceToSqr));
-        T target = targets.get(0);
-
-        if (bot.getController().distanceToHitbox(target) <= 3.1) {
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 64, 1, "gather_hunt_look",
-                () -> gaze.trackPoint(bot, target.getEyePosition(), 1.0f, false));
-            arbiter.submit(ChannelArbiter.Channel.MAINHAND, 64, 1, "gather_hunt_attack", false, () -> {
-                bot.getController().selectBestHotbarMeleeWeapon();
-                var combat = bot.getController().getCombatBehavior();
-                if (combat.getAttackCooldownTicks() == 0 && bot.getAttackStrengthScale(0.0f) >= 0.94f) {
-                    bot.swing(InteractionHand.MAIN_HAND, true);
-                    bot.attack(target);
-                    combat.setAttackCooldownTicks(Math.max(4, (int) Math.ceil(bot.getCurrentItemAttackStrengthDelay())));
-                    recordSelfHarvestSpot(target.blockPosition(), 6.0, 40);
-                    markProgress();
-                }
-            });
-        } else {
-            moveExec.tickNavigate(bot, target.blockPosition(), 1.8, true, false, false, 0.90, true, fallMit, arbiter);
-            if (bot.getDeltaMovement().horizontalDistanceSqr() > 0.002) markProgress();
-        }
-        return true;
-    }
-
-    private static boolean isDiamondOre(BlockState st) {
-        return st.is(Blocks.DIAMOND_ORE) || st.is(Blocks.DEEPSLATE_DIAMOND_ORE);
-    }
-
-    private static boolean isNaturalCaveRock(BlockState st) {
-        return st.is(Blocks.STONE) || st.is(Blocks.DEEPSLATE) || st.is(Blocks.TUFF)
-            || st.is(Blocks.ANDESITE) || st.is(Blocks.DIORITE) || st.is(Blocks.GRANITE) || st.is(Blocks.GRAVEL);
-    }
-
-    // =========================================================================
-    // Open-Water Physics Fishing (delegated to FishingSession)
-    // =========================================================================
 
     private void tickLeisureFishing(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec,
@@ -3218,322 +2212,29 @@ public final class AutonomyEngine {
         fishingSession.tick(new ExecutionSession.SessionContext(level, bot, moveExec, fallMit, gaze, arbiter));
     }
 
-    // =========================================================================
-    // Humane Sheep Shearing, Homestead Building, Storage & Night Bed Sleep
-    // =========================================================================
-
     private void tickHumaneSheepShearing(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec,
         FallMitigation fallMit, GazeController gaze, ChannelArbiter arbiter
     ) {
-        int shearSlot = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.getItem() instanceof ShearsItem);
-        if (shearSlot < 0) {
-            abortCurrentProject(bot, "missing_shears", true);
-            return;
-        }
-
-        List<Sheep> flock = level.getEntitiesOfClass(Sheep.class, bot.getBoundingBox().inflate(28.0, 8.0, 28.0),
-            s -> s.isAlive() && s.readyForShearing() && CompatBridge.canInteractEntityInClaim(bot, s));
-        if (flock.isEmpty()) {
-            abortCurrentProject(bot, "no_woolly_sheep_nearby", true);
-            return;
-        }
-        flock.sort(Comparator.comparingDouble(bot::distanceToSqr));
-        Sheep target = flock.get(0);
-
-        if (bot.distanceTo(target) > 2.8) {
-            moveExec.tickNavigate(bot, target.blockPosition(), 1.8, false, false, false, 0.88, true, fallMit, arbiter);
-            return;
-        }
-
-        Vec3 sheepAim = target.position().add(0, 0.6, 0);
-        arbiter.submit(ChannelArbiter.Channel.LOOK, 52, 1, "look_sheep",
-            () -> gaze.trackPoint(bot, sheepAim, 0.80f, false));
-        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 52, 1, "shear_sheep", true, () -> {
-            if (!GazeController.isLookAligned(bot, sheepAim, 30.0f) || !target.isAlive() || !target.readyForShearing()) {
-                return;
-            }
-            int hot = HomesteadManager.promoteToHotbar(bot.getInventory(), shearSlot);
-            bot.getInventory().selected = hot;
-            ItemStack shears = bot.getInventory().getItem(hot);
-            if (!shears.is(Items.SHEARS)) return;
-            target.shear(level, SoundSource.PLAYERS, shears);
-            shears.hurtAndBreak(1, bot, EquipmentSlot.MAINHAND);
-            bot.swing(InteractionHand.MAIN_HAND, true);
-            pickupDropsAround(level, bot, target.blockPosition(), 3.5);
-            markProgress();
-            stepActionCooldown = 12;
-            AgentTelemetryProbe.record("AUTONOMY", "SHEAR_SHEEP", 500L, "pos=" + target.blockPosition().toShortString());
-        });
+        wildGatherer.tickHumaneSheepShearing(this, level, bot, moveExec, fallMit, gaze, arbiter);
     }
 
     private void tickEstablishHomestead(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        HomesteadManager hm = homesteadOf(bot);
-        if (hm.hasHomestead()) {
-            tickUpgradeHomestead(level, bot, moveExec, fallMit, arbiter);
-            return;
-        }
-        Inventory inv = bot.getInventory();
-        // Ensure we have a chest (running DAG step directly under establish_homestead so cooldowns propagate cleanly!)
-        if (HomesteadManager.findItemInInventory(inv, s -> s.is(Items.CHEST) || s.is(Items.BARREL)) < 0) {
-            TechTreePlanner.PlanStep cStep = TechTreePlanner.planForItem(level, bot, Items.CHEST, 1, false);
-            if (cStep.kind() != TechTreePlanner.StepKind.ALREADY_HAVE) {
-                executePlanStep(level, bot, cStep, moveExec, fallMit, bot.getController().getGaze(), arbiter);
-                return;
-            }
-        }
-        if (HomesteadManager.countShellBlocks(inv) < 24) {
-            tickSustainableWoodHarvest(level, bot, moveExec, fallMit, bot.getController().getGaze(), arbiter);
-            TechTreePlanner.tryQuickCraftChestOrPlanks(level, bot);
-            return;
-        }
-
-        // Decouple Exploration Freedom from Homestead Anchoring:
-        // Roaming/fishing/mining is unrestricted, but establishing a persistent homestead returns to the
-        // primary Home's suburban ring (32..110m from Christmas tree/Home) before scouting a site!
-        BlockPos returnRingTarget = HomesteadManager.computeSuburbanReturnWaypoint(bot);
-        if (returnRingTarget != null) {
-            if (homesteadReturnTarget == null || homesteadReturnTarget.distSqr(returnRingTarget) > 400.0) {
-                homesteadReturnTarget = returnRingTarget;
-                homesteadReturnBestDist = bot.position().distanceTo(Vec3.atBottomCenterOf(returnRingTarget));
-                homesteadReturnNoProgressTicks = 0;
-            }
-            double distToRing = bot.position().distanceTo(Vec3.atBottomCenterOf(homesteadReturnTarget));
-            if (distToRing > 10.0) {
-                moveExec.tickNavigate(bot, homesteadReturnTarget, 4.0, true, true, true, 0.90, true, fallMit, arbiter);
-                if (distToRing + 0.6 < homesteadReturnBestDist) {
-                    homesteadReturnBestDist = distToRing;
-                    homesteadReturnNoProgressTicks = 0;
-                    markProgress();
-                } else if (++homesteadReturnNoProgressTicks > 120) {
-                    homesteadReturnTarget = null;
-                    homesteadReturnNoProgressTicks = 0;
-                }
-                return;
-            }
-            homesteadReturnTarget = null;
-        }
-
-        HomesteadManager.SiteSnapshot site = HomesteadManager.scoutHomesteadSite(bot, null, null);
-        if (site == null) {
-            if (tickWildernessCommute(level, bot, moveExec, fallMit, arbiter)) {
-                return;
-            }
-            abortCurrentProject(bot, "no_flat_unclaimed_homestead_site", true);
-            return;
-        }
-        hm.commitActiveSite(site);
-        markProgress();
-        AgentTelemetryProbe.record("HOMESTEAD", "ESTABLISH_SITE", 0L, "anchor=" + site.anchorPos().toShortString());
+        homesteadProjectRunner.tickEstablishHomestead(this, level, bot, homesteadOf(bot), moveExec, fallMit, arbiter);
     }
 
     private void tickUpgradeHomestead(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        HomesteadManager hm = homesteadOf(bot);
-        if (!hm.hasHomestead()) {
-            abortCurrentProject(bot, "no_homestead", false);
-            return;
-        }
-        Inventory inv = bot.getInventory();
-        int missingEnclosure = hm.countMissingEnclosureBlocks(level);
-        boolean needDoor = hm.getOwnedDoorPos() == null
-            && HomesteadManager.findItemInInventory(inv,
-                s -> s.getItem() instanceof net.minecraft.world.item.BlockItem bi
-                    && bi.getBlock() instanceof DoorBlock && !s.is(Items.IRON_DOOR)) < 0;
-
-        // If enclosure is incomplete and we are out of shell blocks, withdraw from L3 chest ONLY if it holds >= 8 blocks;
-        // otherwise skip pointless trips for 2 scraps and chop wild wood + craft planks directly!
-        int carriedShell = HomesteadManager.countShellBlocks(inv);
-        if (missingEnclosure > 0 && carriedShell < Math.min(16, missingEnclosure)) {
-            BlockPos chestPos = hm.getOwnedChestPos();
-            int chestShellStock = hm.getBelievedItemCount(Items.COBBLESTONE)
-                + hm.getBelievedItemCount(Items.OAK_PLANKS)
-                + hm.getBelievedItemCount(Items.BIRCH_PLANKS)
-                + hm.getBelievedItemCount(Items.SPRUCE_PLANKS)
-                + hm.getBelievedItemCount(Items.COBBLED_DEEPSLATE);
-            if (chestPos != null && chestShellStock >= 8) {
-                WorkstationSession ws = bot.getController().getWorkstationSession();
-                double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
-                WorkstationSession.Status wsStatus = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(chestPos)) <= reachSq
-                    ? ws.tickMenuInteraction(
-                        level, bot, chestPos, bot.getController().getGaze(), arbiter, "upgrade_withdraw",
-                        WorkstationSession.computeDwellTicks(2),
-                        () -> {
-                            Container c = hm.openAndAuditOwnedChest(bot);
-                            if (c == null) return false;
-                            int want = Math.min(48, missingEnclosure + 8);
-                            hm.withdrawItemFromOpenedChest(bot, c, Items.COBBLESTONE, want);
-                            hm.withdrawItemFromOpenedChest(bot, c, Items.OAK_PLANKS, want);
-                            hm.withdrawItemFromOpenedChest(bot, c, Items.BIRCH_PLANKS, want);
-                            hm.withdrawItemFromOpenedChest(bot, c, Items.SPRUCE_PLANKS, want);
-                            hm.withdrawItemFromOpenedChest(bot, c, Items.COBBLED_DEEPSLATE, want);
-                            return true;
-                        }
-                    )
-                    : WorkstationSession.Status.NEED_APPROACH;
-                if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
-                    NavigationGoal goal = buildWorkstationApproachGoal(level, bot, hm, chestPos, true);
-                    navigateTowardGoalWithProgress(bot, moveExec, goal, true, true, true, 0.90, true, fallMit, arbiter);
-                    return;
-                }
-                if (wsStatus == WorkstationSession.Status.IN_PROGRESS) {
-                    markProgress();
-                    return;
-                }
-                if (wsStatus == WorkstationSession.Status.COMPLETED) {
-                    markProgress();
-                    stepActionCooldown = 8;
-                    return;
-                }
-            }
-            // Otherwise autonomously gather wild wood and craft planks to finish walls & roof!
-            tickSustainableWoodHarvest(level, bot, moveExec, fallMit, bot.getController().getGaze(), arbiter);
-            TechTreePlanner.tryQuickCraftChestOrPlanks(level, bot);
-            return;
-        }
-
-        // Unified 3-step Homestead Station Self-Healing Pipeline (missing -> withdraw L3 or craft via TechTreePlanner -> place):
-        // 1) Storage (Barrel / Chest)
-        if (hm.needsStorageExpansion()
-            && HomesteadManager.findItemInInventory(inv, s -> s.is(Items.BARREL) || s.is(Items.CHEST)) < 0) {
-            if (tryAcquireMissingHomesteadStation(level, bot, hm, Items.BARREL, Items.CHEST, true, moveExec, fallMit, arbiter)) {
-                return;
-            }
-        }
-
-        // 2) Crafting Table (2x2 craftable from logs/planks or withdrawn from L3 chest!)
-        boolean missingCrafting = !hm.hasStation(HomesteadLayout.StationCapability.CRAFTING);
-        if (missingCrafting && HomesteadManager.findItemInInventory(inv, s -> s.is(Items.CRAFTING_TABLE)) < 0) {
-            if (tryAcquireMissingHomesteadStation(level, bot, hm, Items.CRAFTING_TABLE, null, true, moveExec, fallMit, arbiter)) {
-                return;
-            }
-        }
-
-        // 3) Furnace / Smelting station
-        boolean missingSmelting = !hm.hasStation(HomesteadLayout.StationCapability.SMELTING);
-        if (missingSmelting && HomesteadManager.findItemInInventory(inv,
-            s -> s.is(Items.FURNACE) || s.is(Items.BLAST_FURNACE) || s.is(Items.SMOKER)) < 0) {
-            if (tryAcquireMissingHomesteadStation(level, bot, hm, Items.FURNACE, null, true, moveExec, fallMit, arbiter)) {
-                return;
-            }
-        }
-
-        // 4) Wooden Door
-        if (needDoor) {
-            if (tryAcquireMissingHomesteadStation(level, bot, hm, Items.OAK_DOOR, null, false, moveExec, fallMit, arbiter)) {
-                return;
-            }
-        }
-
-        // Build envelope (including newly expanded walls/roof/partition clear), storage columns, stations, door, lighting
-        HomesteadManager.SiteSnapshot active = hm.getActiveSiteInternal();
-        if (active != null && hm.tickBuildSiteStep(bot, active, moveExec, fallMit, arbiter, false)) {
-            if (hm.consumeBuildStepProgress() || bot.getDeltaMovement().horizontalDistanceSqr() > 0.002
-                || moveExec.isExecutingMacroDetour()) {
-                markProgress();
-            }
-            return;
-        }
-        if (hm.countMissingEnclosureBlocks(level) > 0) {
-            return;
-        }
-        // Only declare PROJECT_DONE when all required core stations & partition cleanup ACTUALLY landed!
-        boolean stillMissingCore = hm.needsStorageExpansion()
-            || !hm.hasStation(HomesteadLayout.StationCapability.CRAFTING)
-            || !hm.hasStation(HomesteadLayout.StationCapability.SMELTING)
-            || (active != null && !active.pendingPartitionClear.isEmpty());
-        if (stillMissingCore) {
-            abortCurrentProject(bot, "homestead_upgrade_blocked", true);
-            return;
-        }
-        completeCurrentProject(bot, 0.45);
-    }
-
-    /** Generic 3-step station acquisition helper: L3 chest belief withdraw -> TechTreePlanner craft/gather -> ready to place. */
-    private boolean tryAcquireMissingHomesteadStation(
-        ServerLevel level, AgentPlayer bot, HomesteadManager hm,
-        Item primaryItem, @Nullable Item fallbackItem, boolean allowL3Belief,
-        MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
-    ) {
-        TechTreePlanner.PlanStep step;
-        if (allowL3Belief && hm.getBelievedItemCount(primaryItem) > 0) {
-            step = new TechTreePlanner.PlanStep(
-                TechTreePlanner.StepKind.WITHDRAW_L3_CHEST, null, null, primaryItem, 1, null, 1.2
-            );
-        } else if (allowL3Belief && fallbackItem != null && hm.getBelievedItemCount(fallbackItem) > 0) {
-            step = new TechTreePlanner.PlanStep(
-                TechTreePlanner.StepKind.WITHDRAW_L3_CHEST, null, null, fallbackItem, 1, null, 1.2
-            );
-        } else {
-            step = TechTreePlanner.planForItem(level, bot, primaryItem, 1, allowL3Belief);
-            if (step.kind() == TechTreePlanner.StepKind.UNREACHABLE && fallbackItem != null) {
-                step = TechTreePlanner.planForItem(level, bot, fallbackItem, 1, allowL3Belief);
-            }
-        }
-        if (step.kind() != TechTreePlanner.StepKind.ALREADY_HAVE && step.kind() != TechTreePlanner.StepKind.UNREACHABLE) {
-            executePlanStep(level, bot, step, moveExec, fallMit, bot.getController().getGaze(), arbiter);
-            return true;
-        }
-        return false;
+        homesteadProjectRunner.tickUpgradeHomestead(this, level, bot, homesteadOf(bot), moveExec, fallMit, arbiter);
     }
 
     private void tickStoreSurplusL3(
         ServerLevel level, AgentPlayer bot, MovementExecutor moveExec, FallMitigation fallMit, ChannelArbiter arbiter
     ) {
-        HomesteadManager hm = homesteadOf(bot);
-        BlockPos cp = hm.selectBestDepositStoragePos(depositFullContainersTried);
-        if (cp == null) {
-            depositFullContainersTried.clear();
-            if (!hm.getOwnedStoragePositions().isEmpty()) {
-                hm.markStorageOverflowDetected();
-            }
-            abortCurrentProject(bot, "all_storage_full_need_expansion", false);
-            return;
-        }
-        final boolean[] moreToDeposit = {false};
-        WorkstationSession ws = bot.getController().getWorkstationSession();
-        double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
-        WorkstationSession.Status wsStatus = bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(cp)) <= reachSq
-            ? ws.tickPacedMenuInteraction(
-                level, bot, cp, bot.getController().getGaze(), arbiter, "l3_deposit", 27,
-                () -> {
-                    Container c = ws.getPacedOpsExecuted() == 0
-                        ? hm.openAndAuditOwnedStorage(bot, cp)
-                        : HomesteadManager.resolveAccessibleOwnedContainer(level, cp);
-                    if (c == null) return false;
-                    return hm.depositOneSurplusStackIntoOpenedStorage(bot, cp, c);
-                },
-                () -> {
-                    Container c = HomesteadManager.resolveAccessibleOwnedContainer(level, cp);
-                    if (c != null) hm.finishPacedStorageDepositSession(bot, cp, c);
-                    moreToDeposit[0] = hm.hasValuableSurplusWorthStoring(bot);
-                }
-            )
-            : WorkstationSession.Status.NEED_APPROACH;
-
-        if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
-            NavigationGoal goal = buildWorkstationApproachGoal(level, bot, hm, cp, true);
-            navigateTowardGoalWithProgress(bot, moveExec, goal, true, true, true, 0.90, true, fallMit, arbiter);
-            return;
-        }
-        if (wsStatus == WorkstationSession.Status.IN_PROGRESS) {
-            markProgress();
-            return;
-        }
-        if (wsStatus == WorkstationSession.Status.COMPLETED) {
-            if (moreToDeposit[0]) {
-                depositFullContainersTried.add(cp.immutable());
-                markProgress();
-                return;
-            }
-            depositFullContainersTried.clear();
-            completeCurrentProject(bot, 0.40);
-        } else {
-            depositFullContainersTried.add(cp.immutable());
-        }
+        homesteadProjectRunner.tickStoreSurplusL3(this, level, bot, homesteadOf(bot), moveExec, fallMit, arbiter);
     }
 
     private void tickSleepAtHomestead(
@@ -3544,35 +2245,8 @@ public final class AutonomyEngine {
         ));
     }
 
-    // =========================================================================
-    // Low-Frequency System 2 Endogenous Reflection & Utility Helpers
-    // =========================================================================
-
     private void emitIdleReflectionToBrain(AgentPlayer bot, List<FrontierOption> options) {
-        ServerLevel level = bot.serverLevel();
-        List<ServerPlayer> nearPlayers = level.getEntitiesOfClass(ServerPlayer.class,
-            bot.getBoundingBox().inflate(24.0, 10.0, 24.0),
-            p -> p.isAlive() && !(p instanceof AgentPlayer) && TacticalBlackboard.canPerceivePlayerSocialOrVisual(bot, p));
-
-        JsonArray arr = new JsonArray();
-        for (int i = 0; i < Math.min(5, options.size()); i++) {
-            FrontierOption o = options.get(i);
-            JsonObject jo = new JsonObject();
-            jo.addProperty("id", o.id());
-            jo.addProperty("title", o.title());
-            jo.addProperty("utility", Math.round(o.utility() * 100.0) / 100.0);
-            jo.addProperty("rationale", o.rationale());
-            arr.add(jo);
-        }
-
-        JsonObject payload = new JsonObject();
-        payload.addProperty("homestead", homesteadOf(bot).describeStatus());
-        payload.addProperty("hasNearbyPlayer", !nearPlayers.isEmpty());
-        if (!nearPlayers.isEmpty()) {
-            payload.addProperty("nearbyPlayerName", nearPlayers.get(0).getGameProfile().getName());
-        }
-        payload.add("frontier", arr);
-        BridgeServer.emitIdleReflectionEvent(bot, payload);
+        FrontierValuationService.emitIdleReflectionToBrain(bot, homesteadOf(bot), options);
     }
 
     /** Single invariant sub-state reset invoked on EVERY project start, completion, and abort (eliminates zombie locks!). */
@@ -3598,12 +2272,10 @@ public final class AutonomyEngine {
         geologicalDigTicks = 0;
         geologicalDigNoProgressTicks = 0;
         geologicalDigBestY = Integer.MAX_VALUE;
-        activeSmeltFurnacePos = null;
-        pendingSmeltFuelDeficitTicks = 0;
-        furnaceNoSiteTicks = 0;
+        workstationExecutor.reset();
         withdrawNavTarget = null;
         withdrawNavBestDist = Double.MAX_VALUE;
-        gravelReminePos = null;
+        wildGatherer.reset();
         for (ExecutionSession s : registeredSessions) {
             if (s == treeSession && treeSession.needsFinalizerTeardown()) continue;
             s.onCancel(null);
@@ -3624,7 +2296,7 @@ public final class AutonomyEngine {
             "id=" + opt.id() + " u=" + String.format("%.2f", opt.utility()) + " src=" + source);
     }
 
-    private void completeCurrentProject(AgentPlayer bot, double satiationDelta) {
+    void completeCurrentProject(AgentPlayer bot, double satiationDelta) {
         if (activeProject == null) return;
         String id = activeProject.id();
         satiationMap.merge(id, satiationDelta, Double::sum);
@@ -3640,7 +2312,7 @@ public final class AutonomyEngine {
         calmIdleTicks = 30;
     }
 
-    private void abortCurrentProject(AgentPlayer bot, String reason, boolean applyCooldown) {
+    void abortCurrentProject(AgentPlayer bot, String reason, boolean applyCooldown) {
         if (activeProject == null) return;
         String id = activeProject.id();
         if (applyCooldown) {
@@ -3661,39 +2333,21 @@ public final class AutonomyEngine {
         frontierEvalCooldown = 10;
     }
 
-    private void markProgress() {
+    void markProgress() {
         lastProgressAtMs = System.currentTimeMillis();
         projectNoProgressActiveTicks = 0;
     }
 
-    /**
-     * Unified progress-preserving long-range navigation wrapper:
-     * Credits net distance closing (>=0.80m) AND active macro-detour maneuvers so long (>100m) commutes
-     * to bed/warehouse never falsely trip the 48s stalled_timeout while genuinely making headway.
-     */
-    /** Sums remaining durability across all carried pickaxes in L1+L2 (0..35). */
-    static int countTotalPickaxeDurability(Inventory inv) {
-        int total = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && st.getItem() instanceof PickaxeItem) {
-                total += Math.max(1, st.getMaxDamage() - st.getDamageValue());
-            }
-        }
-        return total;
+    void setStepActionCooldown(int ticks) {
+        this.stepActionCooldown = ticks;
     }
 
-    /** Effective pickaxe durability reserve = carried pickaxes + immediately L1/L2-craftable backup pickaxe. */
+    static int countTotalPickaxeDurability(Inventory inv) {
+        return FrontierValuationService.countTotalPickaxeDurability(inv);
+    }
+
     private int estimateEffectivePickaxeDurability(ServerLevel level, AgentPlayer bot) {
-        int carried = countTotalPickaxeDurability(bot.getInventory());
-        TechTreePlanner.PlanStep backup = TechTreePlanner.planHighestImmediateTool(
-            level, bot, PICKAXE_TIERS, 1.0, TechTreePlanner.StepKind.EXPLORE_CAVE_MINE
-        );
-        if (backup != null && backup.targetItem() != null) {
-            int craftedMax = backup.targetItem().getDefaultInstance().getMaxDamage();
-            carried += Math.max(59, craftedMax);
-        }
-        return carried;
+        return FrontierValuationService.estimateEffectivePickaxeDurability(level, bot);
     }
 
     /**
@@ -3762,24 +2416,19 @@ public final class AutonomyEngine {
         );
     }
 
-    /** Effective cave mining demand blending baseline kit scarcity with observed natural-cave scale prior G_cave. */
     static double computeEffectiveCaveMiningDemand(double baseKitDemand, double caveScalePrior) {
-        double d = UtilityCurves.clamp01(baseKitDemand);
-        double g = UtilityCurves.clamp01(caveScalePrior);
-        return UtilityCurves.clamp01(d + (1.0 - d) * 0.55 * g);
+        return FrontierValuationService.computeEffectiveCaveMiningDemand(baseKitDemand, caveScalePrior);
     }
 
-    /** Elastic iron batch target for CAVE_EXPEDITION: 8 in small tunnels -> up to 20 in large open caverns. */
     static int computeCaveExpeditionIronTarget(double caveScalePrior) {
-        return 8 + (int) Math.floor(12.0 * UtilityCurves.clamp01(caveScalePrior));
+        return FrontierValuationService.computeCaveExpeditionIronTarget(caveScalePrior);
     }
 
-    /** Smooth commute-friction discount exp(-C_commute / 6.0) shared by non-urgent surface home chores. */
     static double computeCommuteDiscountFactor(double commuteFriction) {
-        return Math.exp(-Math.max(0.0, commuteFriction) / 6.0);
+        return FrontierValuationService.computeCommuteDiscountFactor(commuteFriction);
     }
 
-    private void navigateTowardGoalWithProgress(
+    void navigateTowardGoalWithProgress(
         AgentPlayer bot, MovementExecutor moveExec, NavigationGoal navGoal,
         boolean sprint, boolean allowPlace, boolean allowMine,
         double returnProb, boolean allowParkour, FallMitigation fallMit, ChannelArbiter arbiter
@@ -3898,86 +2547,20 @@ public final class AutonomyEngine {
     }
 
     private static int countSmeltableIronCarried(Inventory inv) {
-        return TechTreePlanner.countCarried(inv, Items.RAW_IRON)
-            + TechTreePlanner.countCarried(inv, Items.IRON_ORE)
-            + TechTreePlanner.countCarried(inv, Items.DEEPSLATE_IRON_ORE);
+        return FrontierValuationService.countSmeltableIronCarried(inv);
     }
 
     private static int totalKnownIronEquivalent(HomesteadManager hm, Inventory inv) {
-        return TechTreePlanner.countCarried(inv, Items.IRON_INGOT)
-            + countSmeltableIronCarried(inv)
-            + hm.getBelievedItemCount(Items.IRON_INGOT)
-            + hm.getBelievedItemCount(Items.RAW_IRON)
-            + hm.getBelievedItemCount(Items.IRON_ORE)
-            + hm.getBelievedItemCount(Items.DEEPSLATE_IRON_ORE);
+        return FrontierValuationService.totalKnownIronEquivalent(hm, inv);
     }
 
     private static double bestToolTier(Inventory inv, Class<?> itemClass) {
-        double best = 0.0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && itemClass.isInstance(st.getItem())) {
-                best = Math.max(best, HomesteadManager.toolTierScore(st));
-            }
-        }
-        return best;
-    }
-
-    /** Selects a plank output matching the bot's carried log species (avoids OAK biome-lock clear-cutting!). */
-    private static Item pickBiomePlankTarget(Inventory inv) {
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.isEmpty()) continue;
-            if (st.is(Items.BIRCH_LOG) || st.is(Items.BIRCH_WOOD)) return Items.BIRCH_PLANKS;
-            if (st.is(Items.SPRUCE_LOG) || st.is(Items.SPRUCE_WOOD)) return Items.SPRUCE_PLANKS;
-            if (st.is(Items.JUNGLE_LOG) || st.is(Items.JUNGLE_WOOD)) return Items.JUNGLE_PLANKS;
-            if (st.is(Items.ACACIA_LOG) || st.is(Items.ACACIA_WOOD)) return Items.ACACIA_PLANKS;
-            if (st.is(Items.DARK_OAK_LOG) || st.is(Items.DARK_OAK_WOOD)) return Items.DARK_OAK_PLANKS;
-            if (st.is(Items.MANGROVE_LOG) || st.is(Items.MANGROVE_WOOD)) return Items.MANGROVE_PLANKS;
-            if (st.is(Items.CHERRY_LOG) || st.is(Items.CHERRY_WOOD)) return Items.CHERRY_PLANKS;
-            if (st.is(Items.OAK_LOG) || st.is(Items.OAK_WOOD)) return Items.OAK_PLANKS;
-        }
-        return Items.OAK_PLANKS;
+        return FrontierValuationService.bestToolTier(inv, itemClass);
     }
 
     @Nullable
     static BlockPos findAdjacentWorkstationSpot(ServerLevel level, AgentPlayer bot) {
-        BlockPos origin = bot.blockPosition();
-        // Fast pass: direct 4 horizontal neighbors at same Y
-        for (Direction d : Direction.Plane.HORIZONTAL) {
-            BlockPos p = origin.relative(d);
-            if (isValidWorkstationSpot(level, bot, p)) return p;
-        }
-        // Expanded slope/riverbank pass: radius <= 3, dy in {0, 1, -1} so riverbanks & slopes never deadlock!
-        BlockPos best = null;
-        double bestDistSq = Double.POSITIVE_INFINITY;
-        for (int dy : new int[]{0, 1, -1}) {
-            for (int dx = -3; dx <= 3; dx++) {
-                for (int dz = -3; dz <= 3; dz++) {
-                    if (dx == 0 && dz == 0 && dy == 0) continue;
-                    int dSq = dx * dx + dz * dz;
-                    if (dSq > 9) continue;
-                    BlockPos p = origin.offset(dx, dy, dz);
-                    if (!isValidWorkstationSpot(level, bot, p)) continue;
-                    double score = dSq + Math.abs(dy) * 1.5;
-                    if (score < bestDistSq) {
-                        bestDistSq = score;
-                        best = p.immutable();
-                    }
-                }
-            }
-        }
-        return best;
-    }
-
-    private static boolean isValidWorkstationSpot(ServerLevel level, AgentPlayer bot, BlockPos p) {
-        return level.getBlockState(p).canBeReplaced()
-            && !Pathfinder.isWater(level, p)
-            && !Pathfinder.isHazard(level, p)
-            && level.isUnobstructed(Blocks.FURNACE.defaultBlockState(), p, net.minecraft.world.phys.shapes.CollisionContext.empty())
-            && level.getBlockState(p.below()).isFaceSturdy(level, p.below(), Direction.UP)
-            && !Pathfinder.isHazard(level, p.below())
-            && CompatBridge.canEditClaim(bot, p);
+        return WorkstationCraftSmeltExecutor.findAdjacentWorkstationSpot(level, bot);
     }
 
     boolean isCaveNodeExcluded(BlockPos pos, long nowMs) {
@@ -3991,57 +2574,29 @@ public final class AutonomyEngine {
     }
 
     @Nullable
-    private BlockPos findEmptyOrOwnedNearbyFurnace(ServerLevel level, AgentPlayer bot, int r) {
+    BlockPos findEmptyOrOwnedNearbyFurnace(ServerLevel level, AgentPlayer bot, int r) {
         return homesteadOf(bot).getBeliefStore().findUsableWorkstation(
-            level, bot, WorldBeliefStore.WorkstationKind.FURNACE_ANY, r, activeSmeltFurnacePos
+            level, bot, WorldBeliefStore.WorkstationKind.FURNACE_ANY, r, workstationExecutor.getActiveSmeltFurnacePos()
         );
     }
 
     static void pickupDropsAroundPublic(ServerLevel level, AgentPlayer bot, BlockPos center, double r) {
-        pickupDropsAround(level, bot, center, r);
+        WildResourceGatherer.pickupDropsAround(level, bot, center, r);
     }
 
     private static void pickupDropsAround(ServerLevel level, AgentPlayer bot, BlockPos center, double r) {
-        List<ItemEntity> drops = level.getEntitiesOfClass(ItemEntity.class, new AABB(center).inflate(r));
-        for (ItemEntity ie : drops) {
-            if (ie.isAlive() && !ie.hasPickUpDelay() && bot.distanceTo(ie) <= 2.4
-                && !InventoryManager.wasRecentlyDroppedBySelf(ie.getUUID())) {
-                ie.playerTouch(bot);
-            }
-        }
+        WildResourceGatherer.pickupDropsAround(level, bot, center, r);
     }
 
     private static void pickupDropsAroundWithEviction(ServerLevel level, AgentPlayer bot, BlockPos center, double r) {
-        List<ItemEntity> drops = level.getEntitiesOfClass(ItemEntity.class, new AABB(center).inflate(r));
-        for (ItemEntity ie : drops) {
-            if (ie.isAlive() && !ie.hasPickUpDelay() && bot.distanceTo(ie) <= 2.6
-                && !InventoryManager.wasRecentlyDroppedBySelf(ie.getUUID())
-                && TreeHarvestSession.isTreeHarvestDrop(ie.getItem())) {
-                if (!canInventoryAccept(bot.getInventory(), ie.getItem())) {
-                    HomesteadManager.ensureL2CapacityFor(bot, ie.getItem());
-                }
-                ie.playerTouch(bot);
-            }
-        }
+        WildResourceGatherer.pickupDropsAroundWithEviction(level, bot, center, r);
     }
 
     private static Item matchingSaplingForLog(Block logBlock) {
-        String id = BuiltInRegistries.BLOCK.getKey(logBlock).getPath();
-        if (id.contains("spruce")) return Items.SPRUCE_SAPLING;
-        if (id.contains("birch")) return Items.BIRCH_SAPLING;
-        if (id.contains("jungle")) return Items.JUNGLE_SAPLING;
-        if (id.contains("acacia")) return Items.ACACIA_SAPLING;
-        if (id.contains("dark_oak")) return Items.DARK_OAK_SAPLING;
-        if (id.contains("cherry")) return Items.CHERRY_SAPLING;
-        if (id.contains("pale_oak")) return Items.PALE_OAK_SAPLING;
-        return Items.OAK_SAPLING;
+        return WildResourceGatherer.matchingSaplingForLog(logBlock);
     }
 
     private static int findSaplingSlot(Inventory inv, @Nullable Item preferred) {
-        if (preferred != null) {
-            int s = HomesteadManager.findItemInInventory(inv, st -> st.is(preferred));
-            if (s >= 0) return s;
-        }
-        return HomesteadManager.findItemInInventory(inv, st -> st.is(ItemTags.SAPLINGS));
+        return WildResourceGatherer.findSaplingSlot(inv, preferred);
     }
 }
