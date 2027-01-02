@@ -506,17 +506,26 @@ public final class TechTreePlanner {
 
         int missing = desiredTotal - carried;
         HomesteadManager hm = bot.getController().getHomesteadManager();
+        PlanStep l3Direct = null;
         if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
             int inL3 = hm.getBelievedItemCount(target);
             if (inL3 > 0) {
                 double commute = estimateL3CommuteCost(bot, hm);
-                return new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, target, Math.min(missing, inL3), null, 1.4 + commute);
+                l3Direct = new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, target, Math.min(missing, inL3), null, 1.4 + commute);
             }
         }
 
         Set<Item> visiting = new HashSet<>();
         Map<Item, PlanStep> memo = new HashMap<>();
-        return resolveMissingRecursive(level, bot, target, missing, allowL3Belief, visiting, memo, 0);
+        PlanStep localPlan = resolveMissingRecursive(level, bot, target, missing, allowL3Belief, visiting, memo, 0);
+        return chooseCheaperPlanStep(l3Direct, localPlan);
+    }
+
+    /** Fair minimum-cost DAG arbitration between two candidate steps (e.g. L3 home withdrawal vs local craft/smelt). */
+    static PlanStep chooseCheaperPlanStep(@Nullable PlanStep a, @Nullable PlanStep b) {
+        if (a == null || a.kind() == StepKind.UNREACHABLE) return b;
+        if (b == null || b.kind() == StepKind.UNREACHABLE) return a;
+        return a.estimatedDagCost() <= b.estimatedDagCost() ? a : b;
     }
 
     /**
@@ -664,21 +673,19 @@ public final class TechTreePlanner {
             List<SmeltRule> smeltRules = SMELT_BY_OUTPUT.getOrDefault(target, List.of());
             for (SmeltRule sRule : smeltRules) {
                 HomesteadManager hmSmelt = bot.getController().getHomesteadManager();
-                // Check unified WorldBeliefStore FIRST: if owned home furnace already has finished output or
-                // actively smelting raw input for this rule, tend/collect it instead of re-mining more ore!
-                if (allowL3Belief && hmSmelt.hasHomestead() && hmSmelt.getOwnedFurnacePos() != null) {
-                    WorldBeliefStore.SmeltTransitSummary transit = hmSmelt.getBeliefStore()
-                        .inspectPendingSmelt(target, sRule.acceptedInputs());
-                    if (transit.totalAvailableOrPending() > 0) {
-                        double c = 1.2 + estimateL3CommuteCost(bot, hmSmelt);
-                        if (c < bestCost) {
-                            bestCost = c;
-                            bestSubStep = new PlanStep(
-                                StepKind.SMELT_IN_FURNACE, null, sRule, target,
-                                Math.min(needed, transit.totalAvailableOrPending()), null, c
-                            );
-                        }
-                        continue;
+                // Check unified WorldBeliefStore across BOTH active field furnaces AND owned home furnaces;
+                // compete fairly on total DAG accessCost so nearby field furnaces beat mining/home while distant
+                // home furnaces never block local cave smelting!
+                WorldBeliefStore.PendingSmeltChoice pending = hmSmelt.getBeliefStore()
+                    .inspectBestPendingSmelt(level, bot, target, sRule.acceptedInputs(), allowL3Belief);
+                if (pending != null && pending.summary().totalAvailableOrPending() > 0) {
+                    double c = pending.accessCost();
+                    if (c < bestCost) {
+                        bestCost = c;
+                        bestSubStep = new PlanStep(
+                            StepKind.SMELT_IN_FURNACE, null, sRule, target,
+                            Math.min(needed, pending.summary().totalAvailableOrPending()), null, c
+                        );
                     }
                 }
 
@@ -699,7 +706,7 @@ public final class TechTreePlanner {
 
                 if (haveInput > 0) {
                     // Thermodynamic fuel budget check: ensure carried fuel (counting 1 log = 4 planks = 1200t)
-                    // can cover the planned smelt batch (capped by single-stack coal limit); otherwise withdraw L3 or chop wood!
+                    // can cover the planned smelt batch; compete L3 home fuel fairly against local wood harvesting!
                     int plannedSmelt = Math.min(haveInput, Math.max(1, needed));
                     int requiredBurnTicks = plannedSmelt * FURNACE_COOK_TICKS_PER_ITEM;
                     int carriedBurnTicks = estimateEffectiveCarriedFuelBurnTicks(inv, st -> burnDurationTicks(level, st));
@@ -718,7 +725,6 @@ public final class TechTreePlanner {
                                     bestCost = c;
                                     bestSubStep = new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, l3Fuel, withdrawCount, null, c);
                                 }
-                                continue;
                             }
                         }
                         int missingLogs = Math.max(1, (requiredBurnTicks - carriedBurnTicks + 1199) / 1200);
@@ -734,7 +740,7 @@ public final class TechTreePlanner {
                         bestSubStep = new PlanStep(StepKind.SMELT_IN_FURNACE, null, sRule, target, needed, null, smeltCost);
                     }
                 } else {
-                    // Check L3 chest for raw input (e.g. raw_iron) with logarithmic commute friction
+                    // Compete L3 chest raw input (e.g. raw_iron) fairly against local cave mining by total DAG cost!
                     HomesteadManager hm = bot.getController().getHomesteadManager();
                     if (allowL3Belief && hm.hasHomestead() && hm.getOwnedChestPos() != null) {
                         Item l3Raw = findAcceptedItemInL3(hm, sRule.acceptedInputs());
@@ -744,7 +750,6 @@ public final class TechTreePlanner {
                                 bestCost = c;
                                 bestSubStep = new PlanStep(StepKind.WITHDRAW_L3_CHEST, null, null, l3Raw, needed, null, c);
                             }
-                            continue;
                         }
                     }
                     Item rawTarget = choosePreferredSmeltInput(sRule.acceptedInputs(), target);

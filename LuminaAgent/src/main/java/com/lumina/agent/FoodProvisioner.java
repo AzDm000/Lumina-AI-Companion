@@ -353,15 +353,20 @@ public final class FoodProvisioner {
                         level, bot, targetFurnace, gaze, arbiter, "cook_furnace", 4,
                         () -> {
                             if (!(level.getBlockEntity(targetFurnace) instanceof AbstractFurnaceBlockEntity fbe)) return false;
-                            if (!targetFurnace.equals(ownedFurnacePos) && (!fbe.getItem(0).isEmpty() || !fbe.getItem(2).isEmpty())) {
-                                bot.getController().getHomesteadManager().getBeliefStore().markFurnaceOccupiedByOther(targetFurnace);
+                            HomesteadManager foodHm = bot.getController().getHomesteadManager();
+                            boolean isOwnedOrSelf = targetFurnace.equals(ownedFurnacePos)
+                                || foodHm.isOwnedSmeltingPos(targetFurnace)
+                                || EphemeralBlockTracker.isSelfPlaced(level, targetFurnace);
+                            if (!isOwnedOrSelf && (!fbe.getItem(0).isEmpty() || !fbe.getItem(2).isEmpty())) {
+                                foodHm.getBeliefStore().markFurnaceOccupiedByOther(targetFurnace);
                                 return false;
                             }
                             return stepOwnedFurnaceOp(level, bot, targetFurnace, fbe);
                         },
                         () -> {
                             if (level.getBlockEntity(targetFurnace) instanceof AbstractFurnaceBlockEntity fbe) {
-                                bot.getController().getHomesteadManager().syncOpenedFurnaceBelief(targetFurnace, fbe);
+                                bot.getController().getHomesteadManager().getBeliefStore()
+                                    .syncOpenedFurnaceBelief(level, targetFurnace, fbe);
                                 if (fbe.getItem(0).isEmpty() && fbe.getItem(2).isEmpty()) {
                                     ownedFurnacePos = null;
                                     furnaceBelievedPendingCount = 0;
@@ -437,6 +442,7 @@ public final class FoodProvisioner {
                 fbe.setItem(2, out);
             }
             fbe.setChanged();
+            bot.getController().getHomesteadManager().getBeliefStore().syncOpenedFurnaceBelief(level, pos, fbe);
             AgentTelemetryProbe.record("PROVISION", "FURNACE_COLLECT", 500L,
                 "item=" + cookedName + "x" + count + " pos=" + pos.toShortString());
             return true;
@@ -460,6 +466,7 @@ public final class FoodProvisioner {
                     furnaceWatchUntilMs = System.currentTimeMillis() + 55_000L;
                     furnaceBelievedPendingCount = fbe.getItem(0).getCount() + fbe.getItem(2).getCount();
                     fbe.setChanged();
+                    bot.getController().getHomesteadManager().getBeliefStore().syncOpenedFurnaceBelief(level, pos, fbe);
                     AgentTelemetryProbe.record("PROVISION", "FURNACE_INSERT", 1_000L,
                         "count=" + toMove + " pos=" + pos.toShortString());
                     return true;
@@ -479,6 +486,7 @@ public final class FoodProvisioner {
             if (fuelRes.totalInsertedCount() > 0) {
                 fbe.setItem(1, slot1Ref[0]);
                 fbe.setChanged();
+                bot.getController().getHomesteadManager().getBeliefStore().syncOpenedFurnaceBelief(level, pos, fbe);
             }
         }
         return false;

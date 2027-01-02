@@ -18,6 +18,7 @@ npm-debug.log*
 **/config/lumina_agent/
 homestead.json
 ephemeral_blocks.json
+self_placed_blocks.json
 memory.json
 
 # IDE & OS

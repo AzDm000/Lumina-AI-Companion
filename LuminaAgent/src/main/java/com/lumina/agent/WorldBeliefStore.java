@@ -4,17 +4,20 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.BlastFurnaceBlock;
 import net.minecraft.world.level.block.CampfireBlock;
 import net.minecraft.world.level.block.CraftingTableBlock;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -50,13 +53,106 @@ public final class WorldBeliefStore {
         }
     }
 
+    /** Physically observed contents of an active field furnace (zero X-Ray: only updated while menu is open). */
+    public record FieldFurnaceBelief(
+        String dimension,
+        BlockPos pos,
+        Map<String, Integer> items,
+        boolean lit,
+        long updatedAtMs
+    ) {}
+
+    /** Minimum-cost in-transit smelting site across active field furnaces and owned home furnaces. */
+    public record PendingSmeltChoice(
+        SmeltTransitSummary summary,
+        @Nullable BlockPos furnacePos,
+        boolean isHomeFurnace,
+        double accessCost
+    ) {}
+
+    private record WorkstationCacheKey(WorkstationKind kind, int radius) {}
+
+    private record WorkstationCacheEntry(
+        String dim,
+        int ox,
+        int oy,
+        int oz,
+        long gameTick,
+        @Nullable BlockPos ownedSessionPos,
+        @Nullable BlockPos result
+    ) {}
+
     private static final long DEFAULT_OCCUPIED_TTL_MS = 180_000L;
+    private static final long WORKSTATION_CACHE_TTL_TICKS = 10L;
+    private static final double FIELD_SMELT_MAX_TRAVEL = 56.0;
 
     private final HomesteadManager homesteadManager;
     private final Map<BlockPos, Long> occupiedByOtherFurnaces = new ConcurrentHashMap<>();
+    private final Map<BlockPos, FieldFurnaceBelief> fieldFurnaceBeliefs = new ConcurrentHashMap<>();
+    private final Map<WorkstationCacheKey, WorkstationCacheEntry> workstationCache = new ConcurrentHashMap<>();
 
     public WorldBeliefStore(HomesteadManager homesteadManager) {
         this.homesteadManager = homesteadManager;
+    }
+
+    /** Invalidates cached 3D workstation discovery entries whenever blocks mutate or workstations change. */
+    public void invalidateWorkstationCache() {
+        workstationCache.clear();
+    }
+
+    /** Hook invoked on observed block mutation to invalidate workstation cache and drop broken field furnaces. */
+    public void onObservedBlockMutated(@Nullable BlockPos pos, @Nullable BlockState newState) {
+        workstationCache.clear();
+        if (pos != null && (newState == null || !(newState.getBlock() instanceof AbstractFurnaceBlock))) {
+            fieldFurnaceBeliefs.remove(pos);
+        }
+    }
+
+    /**
+     * Unified Zero-X-Ray Furnace Belief Sync (Home + Field):
+     * Immediately persists physically observed slot contents during paced furnace interactions (right after
+     * inserting raw ore in Op 2, before Op 3 loads fuel!) so inventory conservation never drops to zero mid-session.
+     */
+    public void syncOpenedFurnaceBelief(@Nullable ServerLevel level, @Nullable BlockPos pos, @Nullable AbstractFurnaceBlockEntity fbe) {
+        if (pos == null || fbe == null) return;
+        if (homesteadManager != null && homesteadManager.isOwnedSmeltingPos(pos)) {
+            homesteadManager.syncOpenedFurnaceBelief(pos, fbe);
+            fieldFurnaceBeliefs.remove(pos);
+            return;
+        }
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (int s = 0; s < 3; s++) {
+            ItemStack st = fbe.getItem(s);
+            if (!st.isEmpty()) {
+                String id = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
+                counts.merge(id, st.getCount(), Integer::sum);
+            }
+        }
+        boolean lit = level != null && level.hasChunkAt(pos)
+            && level.getBlockState(pos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
+        String dim = level != null ? level.dimension().location().toString() : "minecraft:overworld";
+        syncFieldFurnaceCounts(dim, pos, counts, lit, System.currentTimeMillis());
+    }
+
+    /** Pure-logic setter for unit tests and internal sync of field furnace slot counts. */
+    void syncFieldFurnaceCounts(
+        String dim, BlockPos pos, @Nullable Map<String, Integer> counts, boolean lit, long nowMs
+    ) {
+        if (pos == null) return;
+        if (counts == null || counts.isEmpty()) {
+            fieldFurnaceBeliefs.remove(pos);
+            return;
+        }
+        fieldFurnaceBeliefs.put(pos.immutable(),
+            new FieldFurnaceBelief(dim, pos.immutable(), Map.copyOf(counts), lit, nowMs));
+    }
+
+    /** Removes a field furnace's in-transit belief when reclaimed, destroyed, or invalidated. */
+    public void forgetFieldFurnace(@Nullable BlockPos pos) {
+        if (pos != null) {
+            fieldFurnaceBeliefs.remove(pos);
+            workstationCache.clear();
+        }
     }
 
     /** AVAILABLE_STOCK: believed count of {@code item} stored in owned L3 chests/barrels. */
@@ -65,22 +161,96 @@ public final class WorldBeliefStore {
         return homesteadManager.getBelievedItemCount(item);
     }
 
-    /** Believed count of {@code item} currently inside any owned home furnace (output, input, or fuel). */
+    /** Believed count of {@code item} currently inside any owned home or tracked field furnace. */
     public int countInOwnedFurnaces(Item item) {
-        if (item == null || homesteadManager == null) return 0;
+        if (item == null) return 0;
         String id = BuiltInRegistries.ITEM.getKey(item).getPath();
-        return homesteadManager.getBelievedFurnaceStockSnapshot().getOrDefault(id, 0);
+        int total = (homesteadManager != null)
+            ? homesteadManager.getBelievedFurnaceStockSnapshot().getOrDefault(id, 0)
+            : 0;
+        for (FieldFurnaceBelief fb : fieldFurnaceBeliefs.values()) {
+            total += fb.items().getOrDefault(id, 0);
+        }
+        return total;
     }
 
     /**
      * IN_TRANSIT_SMELTING: summarizes finished outputs AND raw inputs currently believed to be inside
-     * owned home furnaces for a given smelting recipe, along with estimated cook ETA in ticks.
+     * owned home furnaces AND active field furnaces for a given smelting recipe.
      */
     public SmeltTransitSummary inspectPendingSmelt(Item outputItem, @Nullable Collection<Item> acceptedInputs) {
-        if (outputItem == null || homesteadManager == null || !homesteadManager.hasHomestead()) {
+        if (outputItem == null) {
             return new SmeltTransitSummary(0, 0, 0);
         }
-        return summarizeFurnaceTransit(homesteadManager.getBelievedFurnaceStockSnapshot(), outputItem, acceptedInputs);
+        Map<String, Integer> merged = new LinkedHashMap<>();
+        if (homesteadManager != null && homesteadManager.hasHomestead()) {
+            for (var e : homesteadManager.getBelievedFurnaceStockSnapshot().entrySet()) {
+                merged.merge(e.getKey(), e.getValue(), Integer::sum);
+            }
+        }
+        for (FieldFurnaceBelief fb : fieldFurnaceBeliefs.values()) {
+            for (var e : fb.items().entrySet()) {
+                merged.merge(e.getKey(), e.getValue(), Integer::sum);
+            }
+        }
+        return summarizeFurnaceTransit(merged, outputItem, acceptedInputs);
+    }
+
+    /** Pure-logic spatial access cost for an active field furnace in DAG cost units (comparable to SMELT_IN_FURNACE=2.0). */
+    static double computeFieldSmeltAccessCost(double horizDist, double dyUp, double dyDown) {
+        double travel = Math.max(0.0, horizDist) + 2.2 * Math.max(0.0, dyUp) + 0.8 * Math.max(0.0, dyDown);
+        return 0.8 + 0.08 * travel;
+    }
+
+    /**
+     * Selects the minimum-cost in-transit smelting site across active field furnaces AND owned home furnaces,
+     * eliminating both mid-session GUI hijacks and distant-home vs local-cave misrouting.
+     */
+    @Nullable
+    public PendingSmeltChoice inspectBestPendingSmelt(
+        @Nullable ServerLevel level,
+        @Nullable AgentPlayer bot,
+        Item outputItem,
+        @Nullable Collection<Item> acceptedInputs,
+        boolean allowL3Home
+    ) {
+        if (outputItem == null) return null;
+        PendingSmeltChoice best = null;
+        String dim = level != null ? level.dimension().location().toString() : null;
+        BlockPos origin = bot != null ? bot.blockPosition() : BlockPos.ZERO;
+
+        for (FieldFurnaceBelief fb : fieldFurnaceBeliefs.values()) {
+            if (dim != null && !dim.equals(fb.dimension())) continue;
+            if (level != null && level.hasChunkAt(fb.pos())
+                && !(level.getBlockState(fb.pos()).getBlock() instanceof AbstractFurnaceBlock)) {
+                fieldFurnaceBeliefs.remove(fb.pos());
+                continue;
+            }
+            SmeltTransitSummary s = summarizeFurnaceTransit(fb.items(), outputItem, acceptedInputs);
+            if (s.totalAvailableOrPending() <= 0) continue;
+            double horiz = Math.hypot(fb.pos().getX() - origin.getX(), fb.pos().getZ() - origin.getZ());
+            double dy = fb.pos().getY() - origin.getY();
+            double travel = horiz + 2.2 * Math.max(0.0, dy) + 0.8 * Math.max(0.0, -dy);
+            if (travel > FIELD_SMELT_MAX_TRAVEL) continue;
+            double cost = computeFieldSmeltAccessCost(horiz, Math.max(0.0, dy), Math.max(0.0, -dy));
+            if (best == null || cost < best.accessCost()) {
+                best = new PendingSmeltChoice(s, fb.pos(), false, cost);
+            }
+        }
+
+        if (allowL3Home && homesteadManager != null && homesteadManager.hasHomestead()
+            && homesteadManager.getOwnedFurnacePos() != null) {
+            SmeltTransitSummary homeSummary = summarizeFurnaceTransit(
+                homesteadManager.getBelievedFurnaceStockSnapshot(), outputItem, acceptedInputs
+            );
+            if (homeSummary.totalAvailableOrPending() > 0) {
+                double homeCost = 1.2 + (bot != null ? TechTreePlanner.estimateL3CommuteCost(bot, homesteadManager) : 0.0);
+                if (best == null || homeCost < best.accessCost()) {
+                    best = new PendingSmeltChoice(homeSummary, homesteadManager.getOwnedFurnacePos(), true, homeCost);
+                }
+            }
+        }
+        return best;
     }
 
     /** Pure-logic helper for unit testing furnace transit summaries without a live Minecraft server. */
@@ -181,6 +351,27 @@ public final class WorldBeliefStore {
         int ox = origin.getX();
         int oy = origin.getY();
         int oz = origin.getZ();
+        String dim = level.dimension().location().toString();
+        long gameTick = level.getGameTime();
+        WorkstationCacheKey cacheKey = new WorkstationCacheKey(kind, radius);
+        WorkstationCacheEntry cached = workstationCache.get(cacheKey);
+        if (cached != null
+            && cached.dim().equals(dim)
+            && Math.abs(gameTick - cached.gameTick()) <= WORKSTATION_CACHE_TTL_TICKS
+            && Objects.equals(cached.ownedSessionPos(), ownedSessionPos)) {
+            int ddx = ox - cached.ox();
+            int ddy = oy - cached.oy();
+            int ddz = oz - cached.oz();
+            if (ddx * ddx + ddy * ddy + ddz * ddz <= 4) {
+                BlockPos cachedPos = cached.result();
+                if (cachedPos == null) return null;
+                if (level.hasChunkAt(cachedPos) && matchesKind(level.getBlockState(cachedPos), kind)
+                    && hasClaimPermission(bot, kind, cachedPos)) {
+                    return cachedPos;
+                }
+            }
+        }
+
         BlockPos best = null;
         double bestScore = Double.POSITIVE_INFINITY;
         // Max acceptable J(w) before crafting a brand-new temporary workstation becomes cheaper than commuting back
@@ -204,6 +395,14 @@ public final class WorldBeliefStore {
                 bestScore = score;
                 best = p.immutable();
             }
+        }
+
+        // Exact Lower-Bound Pruning: no unowned workstation can ever score below unownedLowerBound (0.0, or -4.0 for smoker).
+        // When an owned episodic workstation already beats that lower bound, skip the 42,000-voxel 3D scan completely!
+        double unownedLowerBound = (kind == WorkstationKind.FURNACE_FOOD) ? -4.0 : 0.0;
+        if (best != null && bestScore <= unownedLowerBound) {
+            workstationCache.put(cacheKey, new WorkstationCacheEntry(dim, ox, oy, oz, gameTick, ownedSessionPos, best));
+            return best;
         }
 
         // 2. Zero-raycast, column-sky-cached O(1) 3D subjective scan (dyRange=+-12 matches natural cavern ledges!)
@@ -254,6 +453,7 @@ public final class WorldBeliefStore {
                 }
             }
         }
+        workstationCache.put(cacheKey, new WorkstationCacheEntry(dim, ox, oy, oz, gameTick, ownedSessionPos, best));
         return best;
     }
 

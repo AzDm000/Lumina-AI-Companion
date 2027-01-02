@@ -1272,4 +1272,99 @@ class RefactorConvergenceInvariantsTest {
         assertTrue(pOpenCavern < 0.30, "Cold-start open cavern with healthy stone pickaxe (126 dur) must NOT false-escape (p=" + pOpenCavern + ")");
         assertTrue(pOpenCavernLowDur >= 0.95, "Even in open cavern, genuinely low pickaxe durability (45) must still trigger return (p=" + pOpenCavernLowDur + ")");
     }
+
+    @Test
+    void oreValueConservationFieldSmeltPersistenceAndDagFairnessInvariants() throws Exception {
+        // 1. Ore Value-Conservation Invariant: tier-gated valuable ores MUST require willDrop=true
+        var stonePickNoDrop = new MovementPhysics.MiningOption(4, 75, false);
+        var ironPickDrops = new MovementPhysics.MiningOption(4, 38, true);
+        assertFalse(MovementPhysics.canSafelyBreakWithoutDestroyingOre(Blocks.DIAMOND_ORE.defaultBlockState(), stonePickNoDrop),
+            "Stone pickaxe (willDrop=false) must NEVER break diamond_ore");
+        assertFalse(MovementPhysics.canSafelyBreakWithoutDestroyingOre(Blocks.DEEPSLATE_DIAMOND_ORE.defaultBlockState(), new MovementPhysics.MiningOption(4, 113, false)),
+            "Stone pickaxe (willDrop=false) must NEVER break deepslate_diamond_ore");
+        assertFalse(MovementPhysics.canSafelyBreakWithoutDestroyingOre(Blocks.GOLD_ORE.defaultBlockState(), stonePickNoDrop),
+            "Stone pickaxe (willDrop=false) must NEVER break gold_ore");
+        assertFalse(MovementPhysics.canSafelyBreakWithoutDestroyingOre(Blocks.IRON_ORE.defaultBlockState(), new MovementPhysics.MiningOption(4, 90, false)),
+            "Wooden pickaxe/barehand (willDrop=false) must NEVER break iron_ore");
+        assertTrue(MovementPhysics.canSafelyBreakWithoutDestroyingOre(Blocks.DIAMOND_ORE.defaultBlockState(), ironPickDrops),
+            "Iron pickaxe (willDrop=true) must be allowed to mine diamond_ore");
+        assertTrue(MovementPhysics.canSafelyBreakWithoutDestroyingOre(Blocks.IRON_ORE.defaultBlockState(), new MovementPhysics.MiningOption(4, 34, true)),
+            "Stone pickaxe (willDrop=true) must be allowed to mine iron_ore");
+        assertTrue(MovementPhysics.canSafelyBreakWithoutDestroyingOre(Blocks.STONE.defaultBlockState(), new MovementPhysics.MiningOption(0, 150, false)),
+            "Non-valuable stone must remain breakable for emergency escape even without optimal tool");
+        assertTrue(MovementPhysics.canSafelyBreakWithoutDestroyingOre(Blocks.GLOWSTONE.defaultBlockState(), new MovementPhysics.MiningOption(0, 15, false)),
+            "Glowstone (does not requireCorrectToolForDrops) must remain harvestable without Silk Touch");
+
+        // 2. Field-Furnace In-Transit Conservation (works even without homestead & mid-session before fuel loads!)
+        WorldBeliefStore beliefStore = new WorldBeliefStore(null);
+        BlockPos fieldFurnace = new BlockPos(-28, -31, 240);
+        long now = System.currentTimeMillis();
+        beliefStore.syncFieldFurnaceCounts("minecraft:overworld", fieldFurnace, Map.of("raw_iron", 9), false, now);
+
+        WorldBeliefStore.SmeltTransitSummary pending = beliefStore.inspectPendingSmelt(Items.IRON_INGOT, List.of(Items.RAW_IRON));
+        assertEquals(9, pending.rawInputCount(),
+            "Field furnace raw_iron loaded in Op 2 must immediately be visible in inspectPendingSmelt across ticks");
+        assertEquals(9, pending.totalAvailableOrPending());
+
+        double adjacentFieldCost = WorldBeliefStore.computeFieldSmeltAccessCost(1.5, 0.0, 0.0);
+        assertTrue(adjacentFieldCost < 1.2 && adjacentFieldCost < 2.0,
+            "Active adjacent field furnace access cost (" + adjacentFieldCost + ") must beat fresh smelt (2.0) and mining (6.6)");
+
+        // Breaking/reclaiming the field furnace immediately clears its in-transit belief
+        beliefStore.onObservedBlockMutated(fieldFurnace, Blocks.AIR.defaultBlockState());
+        assertEquals(0, beliefStore.inspectPendingSmelt(Items.IRON_INGOT, List.of(Items.RAW_IRON)).totalAvailableOrPending(),
+            "Broken/reclaimed field furnace must clear its in-transit belief immediately");
+
+        // 3. Fair DAG L3-vs-Local Competition (no unconditional L3 short-circuit from deep caves)
+        var l3DeepCave = new TechTreePlanner.PlanStep(
+            TechTreePlanner.StepKind.WITHDRAW_L3_CHEST, null, null, Items.IRON_INGOT, 3, null, 16.4
+        );
+        var localSmelt = new TechTreePlanner.PlanStep(
+            TechTreePlanner.StepKind.SMELT_IN_FURNACE, null, null, Items.IRON_INGOT, 3, null, 2.0
+        );
+        assertSame(localSmelt, TechTreePlanner.chooseCheaperPlanStep(l3DeepCave, localSmelt),
+            "Deep underground, local smelting (2.0) must beat hiking 150m home for L3 chest (16.4)");
+
+        var l3NearHome = new TechTreePlanner.PlanStep(
+            TechTreePlanner.StepKind.WITHDRAW_L3_CHEST, null, null, Items.IRON_INGOT, 3, null, 2.4
+        );
+        var localMine = new TechTreePlanner.PlanStep(
+            TechTreePlanner.StepKind.EXPLORE_CAVE_MINE, null, null, Items.RAW_IRON, 3, TechTreePlanner.MineResource.IRON, 6.6
+        );
+        assertSame(l3NearHome, TechTreePlanner.chooseCheaperPlanStep(l3NearHome, localMine),
+            "Near home on surface, L3 chest withdrawal (2.4) must beat cave mining (6.6)");
+
+        // 4. Decoupled Self-Placed Identity survives MAX_AGE_MS cleanup expiry and restarts
+        java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("lumina_ephemeral_self_id_");
+        try {
+            java.nio.file.Path ephFile = tmpDir.resolve("ephemeral_blocks.json");
+            java.nio.file.Path selfFile = tmpDir.resolve("self_placed_blocks.json");
+            BlockPos oldPillarPos = new BlockPos(-29, -21, 232);
+            BlockPos caveTorchPos = new BlockPos(-31, -33, 240);
+
+            EphemeralBlockTracker.clearForTest();
+            EphemeralBlockTracker.recordEntryInternal(
+                "minecraft:overworld", oldPillarPos, "cobblestone", false, "pillar_step",
+                "maneuver", EphemeralBlockTracker.ReclaimClass.TERRAIN
+            );
+            // Age the pillar footprint 2 hours past MAX_AGE_MS (25 min)
+            EphemeralBlockTracker.snapshotEntriesForTest().get(0).placedAtMs = now - 2L * 60L * 60L * 1000L;
+            assertTrue(EphemeralBlockTracker.markSelfPlacedRaw("minecraft:overworld", caveTorchPos));
+            EphemeralBlockTracker.saveToFilesSync(ephFile, selfFile);
+
+            // Simulate next-day server restart reload
+            EphemeralBlockTracker.loadFromFiles(ephFile, selfFile, now);
+            assertTrue(EphemeralBlockTracker.snapshotEntriesForTest().isEmpty(),
+                "Expired terrain cleanup entries must still expire from RAII ENTRIES after MAX_AGE_MS");
+            assertTrue(EphemeralBlockTracker.isSelfPlacedRaw("minecraft:overworld", oldPillarPos),
+                "Expired self-placed pillar must RETAIN self-placed identity so it never triggers foreign Phi_anthro");
+            assertTrue(EphemeralBlockTracker.isSelfPlacedRaw("minecraft:overworld", caveTorchPos),
+                "Self-placed cave torch must persist across restarts without triggering false surprise_intrusion");
+        } finally {
+            EphemeralBlockTracker.clearForTest();
+            java.nio.file.Files.deleteIfExists(tmpDir.resolve("ephemeral_blocks.json"));
+            java.nio.file.Files.deleteIfExists(tmpDir.resolve("self_placed_blocks.json"));
+            java.nio.file.Files.deleteIfExists(tmpDir);
+        }
+    }
 }

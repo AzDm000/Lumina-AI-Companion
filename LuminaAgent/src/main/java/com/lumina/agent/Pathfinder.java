@@ -846,7 +846,7 @@ public final class Pathfinder {
                     double phi = wv != null ? wv.sampleAnthropicPotential(level, frontFeet) : 0.0;
                     if (phi < 0.42) {
                         MovementPhysics.MiningOption mine = MovementPhysics.evaluateBestMiningTool(bot, level, frontFeet, obstacle);
-                        if (mine.mineTicks() <= 90) {
+                        if (mine.mineTicks() <= 90 && MovementPhysics.canSafelyBreakWithoutDestroyingOre(obstacle, mine)) {
                             double startup = cur.usedMutation ? 0.0 : MovementPhysics.MUTATION_MODE_STARTUP_PENALTY;
                             double anthroPenalty = miningAnthroPenalty(phi);
                             double lightBonus = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, frontFeet) * 0.4;
@@ -876,17 +876,20 @@ public final class Pathfinder {
                     if (headOk && destOk) {
                         int mineTicks = 0;
                         int bestTool = -1;
+                        boolean oresSafe = true;
                         if (needMineHead) {
                             var m = MovementPhysics.evaluateBestMiningTool(bot, level, curHead, curHeadSt);
+                            if (!MovementPhysics.canSafelyBreakWithoutDestroyingOre(curHeadSt, m)) oresSafe = false;
                             mineTicks += m.mineTicks();
                             bestTool = m.bestToolSlot();
                         }
-                        if (needMineDest) {
+                        if (oresSafe && needMineDest) {
                             var m = MovementPhysics.evaluateBestMiningTool(bot, level, destFeet, destFeetSt);
+                            if (!MovementPhysics.canSafelyBreakWithoutDestroyingOre(destFeetSt, m)) oresSafe = false;
                             mineTicks += m.mineTicks();
                             if (bestTool < 0) bestTool = m.bestToolSlot();
                         }
-                        if (mineTicks <= 130) {
+                        if (oresSafe && mineTicks <= 130) {
                             double phi = Math.max(
                                 wv != null ? wv.sampleAnthropicPotential(level, curHead) : 0.0,
                                 wv != null ? wv.sampleAnthropicPotential(level, destFeet) : 0.0
@@ -927,17 +930,20 @@ public final class Pathfinder {
                     if (headOk && feetOk) {
                         int mineTicks = 0;
                         int bestTool = -1;
+                        boolean oresSafe = true;
                         if (needMineHead) {
                             var m = MovementPhysics.evaluateBestMiningTool(bot, level, destHead, destHeadSt);
+                            if (!MovementPhysics.canSafelyBreakWithoutDestroyingOre(destHeadSt, m)) oresSafe = false;
                             mineTicks += m.mineTicks();
                             bestTool = m.bestToolSlot();
                         }
-                        if (needMineFeet) {
+                        if (oresSafe && needMineFeet) {
                             var m = MovementPhysics.evaluateBestMiningTool(bot, level, destFeet, destFeetSt);
+                            if (!MovementPhysics.canSafelyBreakWithoutDestroyingOre(destFeetSt, m)) oresSafe = false;
                             mineTicks += m.mineTicks();
                             if (bestTool < 0) bestTool = m.bestToolSlot();
                         }
-                        if (mineTicks <= 130) {
+                        if (oresSafe && mineTicks <= 130) {
                             double phi = Math.max(
                                 wv != null ? wv.sampleAnthropicPotential(level, destHead) : 0.0,
                                 wv != null ? wv.sampleAnthropicPotential(level, destFeet) : 0.0
@@ -1049,7 +1055,7 @@ public final class Pathfinder {
                     int blockSlot = MovementPhysics.selectBestBridgeBlockSlot(level, bot, curBlock, caps.returnProbability());
                     if (blockSlot >= 0) {
                         MovementPhysics.MiningOption mine = MovementPhysics.evaluateBestMiningTool(bot, level, ceilingPos, ceilingSt);
-                        if (mine.mineTicks() <= 90) {
+                        if (mine.mineTicks() <= 90 && MovementPhysics.canSafelyBreakWithoutDestroyingOre(ceilingSt, mine)) {
                             double startup = cur.usedMutation ? 0.0 : 8.0;
                             double anthroPenalty = miningAnthroPenalty(Math.max(phi, ceilPhi));
                             double stepCost = Math.max(10.0, startup + mine.mineTicks() + MovementPhysics.PILLAR_STEP_PENALTY + anthroPenalty);

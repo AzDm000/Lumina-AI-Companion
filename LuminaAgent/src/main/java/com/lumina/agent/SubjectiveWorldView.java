@@ -176,6 +176,9 @@ public final class SubjectiveWorldView {
             });
         }
         invalidateAnthropicAround(pos);
+        if (homesteadManager != null) {
+            homesteadManager.getBeliefStore().onObservedBlockMutated(pos, newState);
+        }
     }
 
     /** Pure 1-hop cavity-wall visibility propagation (strictly face-adjacent walls of a newly opened air voxel). */

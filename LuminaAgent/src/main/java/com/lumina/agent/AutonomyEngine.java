@@ -319,6 +319,7 @@ public final class AutonomyEngine {
         activeSmeltFurnacePos = null;
         pendingSmeltFuelDeficitTicks = 0;
         craftingTableNoSiteTicks = 0;
+        furnaceNoSiteTicks = 0;
         withdrawNavTarget = null;
         withdrawNavBestDist = Double.MAX_VALUE;
         escapeWaypointPos = null;
@@ -1181,6 +1182,7 @@ public final class AutonomyEngine {
     record WorkstationAcquireResult(WorkstationAcquireState state, @Nullable BlockPos pos, String detail) {}
 
     private int craftingTableNoSiteTicks = 0;
+    private int furnaceNoSiteTicks = 0;
 
     private NavigationGoal buildWorkstationApproachGoal(
         ServerLevel level, AgentPlayer bot, HomesteadManager hm, BlockPos stationPos, boolean preferHomeAnchor
@@ -1236,6 +1238,7 @@ public final class AutonomyEngine {
             if (HomesteadManager.tryVanillaPlaceViaUseItemOn(bot, level, placeSpot, st, false)
                 && level.getBlockState(placeSpot).getBlock() instanceof CraftingTableBlock) {
                 bot.swing(InteractionHand.MAIN_HAND, true);
+                bot.getController().getWorldView().onObservedBlockMutated(level, placeSpot);
                 if (!hm.isOwnedBlockPos(placeSpot)) {
                     EphemeralBlockTracker.recordPlacedBlock(
                         level, placeSpot, level.getBlockState(placeSpot),
@@ -1307,7 +1310,21 @@ public final class AutonomyEngine {
 
         HomesteadManager hm = homesteadOf(bot);
         BlockPos fPos = activeSmeltFurnacePos;
-        if (fPos == null || (level.hasChunkAt(fPos) && !(level.getBlockState(fPos).getBlock() instanceof AbstractFurnaceBlock))) {
+        if (fPos != null && level.hasChunkAt(fPos) && !(level.getBlockState(fPos).getBlock() instanceof AbstractFurnaceBlock)) {
+            hm.getBeliefStore().forgetFieldFurnace(fPos);
+            fPos = null;
+        }
+        if (fPos == null) {
+            WorldBeliefStore.PendingSmeltChoice pending = hm.getBeliefStore()
+                .inspectBestPendingSmelt(level, bot, rule.outputItem(), rule.acceptedInputs(), true);
+            if (pending != null && pending.furnacePos() != null
+                && (!pending.isHomeFurnace()
+                    || TechTreePlanner.shouldPreferHomeWorkstation(bot, hm, true)
+                    || TechTreePlanner.countMatchingIngredient(bot.getInventory(), rule.inputIngredient()) <= 0)) {
+                fPos = pending.furnacePos();
+            }
+        }
+        if (fPos == null) {
             BlockPos owned = hm.getOwnedFurnacePos();
             if (owned != null && TechTreePlanner.shouldPreferHomeWorkstation(bot, hm, true)
                 && (!level.hasChunkAt(owned) || level.getBlockState(owned).getBlock() instanceof AbstractFurnaceBlock)) {
@@ -1317,12 +1334,37 @@ public final class AutonomyEngine {
             }
         }
         if (fPos == null) {
-            // Place a carried furnace via ChannelArbiter(LOOK + MAINHAND) + vanilla useItemOn!
+            // Place a carried furnace via ChannelArbiter(LOOK + MAINHAND) + vanilla useItemOn (aligned with acquireCraftingTable!)
             int slot = HomesteadManager.findItemInInventory(bot.getInventory(),
                 s -> s.is(Items.FURNACE) || s.is(Items.BLAST_FURNACE));
-            BlockPos spot = slot >= 0 ? findAdjacentWorkstationSpot(level, bot) : null;
+            if (slot < 0) {
+                furnaceNoSiteTicks = 0;
+                abortCurrentProject(bot, "no_furnace_in_inventory", true);
+                return;
+            }
+            BlockPos spot = findAdjacentWorkstationSpot(level, bot);
             if (spot == null) {
-                abortCurrentProject(bot, "cannot_place_furnace", true);
+                if (++furnaceNoSiteTicks > 40) {
+                    furnaceNoSiteTicks = 0;
+                    abortCurrentProject(bot, "cannot_place_furnace", true);
+                    return;
+                }
+                BlockPos dryStep = findNearestDryFlatTile(level, bot.blockPosition(), 6);
+                if (dryStep != null) {
+                    navigateTowardGoalWithProgress(
+                        bot, moveExec, NavigationGoal.StandPoint.near(dryStep, 1.2),
+                        false, true, false, 0.85, true, fallMit, arbiter
+                    );
+                }
+                return;
+            }
+            furnaceNoSiteTicks = 0;
+            double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
+            if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(spot)) > reachSq) {
+                navigateTowardGoalWithProgress(
+                    bot, moveExec, NavigationGoal.StandPoint.near(spot, 1.5),
+                    false, true, true, 0.88, true, fallMit, arbiter
+                );
                 return;
             }
             BlockPos support = spot.below();
@@ -1338,6 +1380,7 @@ public final class AutonomyEngine {
                 if (HomesteadManager.tryVanillaPlaceViaUseItemOn(bot, level, spot, st, false)
                     && level.getBlockState(spot).getBlock() instanceof AbstractFurnaceBlock) {
                     bot.swing(InteractionHand.MAIN_HAND, true);
+                    bot.getController().getWorldView().onObservedBlockMutated(level, spot);
                     activeSmeltFurnacePos = spot.immutable();
                     if (!hm.isOwnedBlockPos(spot)) {
                         EphemeralBlockTracker.recordPlacedBlock(
@@ -1351,6 +1394,7 @@ public final class AutonomyEngine {
             });
             return;
         }
+        furnaceNoSiteTicks = 0;
         activeSmeltFurnacePos = fPos;
         final BlockPos furnacePos = fPos;
         final boolean[] furnaceActiveSmelting = {false};
@@ -1384,6 +1428,7 @@ public final class AutonomyEngine {
                         if (inv.add(copy)) {
                             fbe.setItem(2, ItemStack.EMPTY);
                             fbe.setChanged();
+                            hm.getBeliefStore().syncOpenedFurnaceBelief(level, furnacePos, fbe);
                             markProgress();
                             AgentTelemetryProbe.record("AUTONOMY", "SMELT_COLLECT", 500L,
                                 "out=" + BuiltInRegistries.ITEM.getKey(out.getItem()).getPath() + "x" + out.getCount());
@@ -1406,6 +1451,7 @@ public final class AutonomyEngine {
                                     else curIn.grow(move);
                                     st.shrink(move);
                                     fbe.setChanged();
+                                    hm.getBeliefStore().syncOpenedFurnaceBelief(level, furnacePos, fbe);
                                     markProgress();
                                     return true;
                                 }
@@ -1435,6 +1481,7 @@ public final class AutonomyEngine {
                         if (assessment.totalInsertedCount() > 0) {
                             fbe.setItem(1, slot1Ref[0]);
                             fbe.setChanged();
+                            hm.getBeliefStore().syncOpenedFurnaceBelief(level, furnacePos, fbe);
                             markProgress();
                         }
                         if (assessment.genuineFuelShortage()) {
@@ -1447,7 +1494,7 @@ public final class AutonomyEngine {
                     BlockEntity be = level.getBlockEntity(furnacePos);
                     if (be instanceof AbstractFurnaceBlockEntity fbe) {
                         boolean lit = level.getBlockState(furnacePos).getOptionalValue(AbstractFurnaceBlock.LIT).orElse(false);
-                        hm.syncOpenedFurnaceBelief(furnacePos, fbe);
+                        hm.getBeliefStore().syncOpenedFurnaceBelief(level, furnacePos, fbe);
                         furnaceActiveSmelting[0] = !fbe.getItem(0).isEmpty() && (lit || !fbe.getItem(1).isEmpty());
                     }
                 }
@@ -1875,10 +1922,15 @@ public final class AutonomyEngine {
         maybePlaceCaveTorch(level, bot, gaze, arbiter);
 
         // 2. Check for an active exposed ore / rock block in SubjectiveWorldView / direct LOS
-        if (activeOreOrRockPos != null && !matchesMineResource(level.getBlockState(activeOreOrRockPos), wanted)) {
-            activeOreOrRockPos = null;
-            oreApproachBestDist = Double.MAX_VALUE;
-            oreApproachNoProgressTicks = 0;
+        if (activeOreOrRockPos != null) {
+            BlockState activeSt = level.getBlockState(activeOreOrRockPos);
+            MovementPhysics.MiningOption activeOpt = MovementPhysics.evaluateBestMiningTool(bot, level, activeOreOrRockPos, activeSt);
+            if (!matchesMineResource(activeSt, wanted)
+                || !MovementPhysics.canSafelyBreakWithoutDestroyingOre(activeSt, activeOpt)) {
+                activeOreOrRockPos = null;
+                oreApproachBestDist = Double.MAX_VALUE;
+                oreApproachNoProgressTicks = 0;
+            }
         }
         if (activeOreOrRockPos == null) {
             int scanR = geologicalDigGoal != null ? 7 : 18;
@@ -2700,6 +2752,7 @@ public final class AutonomyEngine {
             var hit = new net.minecraft.world.phys.BlockHitResult(hitVec, Direction.UP, floor, false);
             var res = bot.gameMode.useItemOn(bot, level, st, InteractionHand.MAIN_HAND, hit);
             if (res.consumesAction() && level.getBlockState(target).getBlock() instanceof net.minecraft.world.level.block.TorchBlock) {
+                EphemeralBlockTracker.markSelfPlaced(level, target);
                 bot.getController().getWorldView().onObservedBlockMutated(level, target);
                 bot.swing(InteractionHand.MAIN_HAND, true);
                 lastPlacedCaveTorchPos = target;
@@ -2739,6 +2792,8 @@ public final class AutonomyEngine {
                         if (SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, p, st)) continue;
                         if (wv.sampleAnthropicPotential(level, p) >= 0.22) continue;
                         if (homesteadOf(bot).isOwnedBlockPos(p)) continue;
+                        MovementPhysics.MiningOption oreToolOpt = MovementPhysics.evaluateBestMiningTool(bot, level, p, st);
+                        if (!MovementPhysics.canSafelyBreakWithoutDestroyingOre(st, oreToolOpt)) continue;
 
                         double dist = Math.sqrt(p.distSqr(origin));
                         double score = 20.0 - dist;
@@ -3531,6 +3586,7 @@ public final class AutonomyEngine {
         geologicalDigBestY = Integer.MAX_VALUE;
         activeSmeltFurnacePos = null;
         pendingSmeltFuelDeficitTicks = 0;
+        furnaceNoSiteTicks = 0;
         withdrawNavTarget = null;
         withdrawNavBestDist = Double.MAX_VALUE;
         gravelReminePos = null;
@@ -3894,6 +3950,7 @@ public final class AutonomyEngine {
         return level.getBlockState(p).canBeReplaced()
             && !Pathfinder.isWater(level, p)
             && !Pathfinder.isHazard(level, p)
+            && level.isUnobstructed(Blocks.FURNACE.defaultBlockState(), p, net.minecraft.world.phys.shapes.CollisionContext.empty())
             && level.getBlockState(p.below()).isFaceSturdy(level, p.below(), Direction.UP)
             && !Pathfinder.isHazard(level, p.below())
             && CompatBridge.canEditClaim(bot, p);

@@ -640,6 +640,11 @@ public final class MovementExecutor {
         MovementPhysics.MiningOption toolOpt = autoSelectBestTool
             ? MovementPhysics.evaluateBestMiningTool(bot, level, targetPos, state)
             : null;
+        if (autonomous && toolOpt != null && !MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, toolOpt)) {
+            cancelProgressiveMining(level);
+            blacklistWaypoint(targetPos, level.getGameTime() + 600L);
+            return false;
+        }
         Vec3 hitCenter = losHit != null ? losHit.getLocation() : Vec3.atCenterOf(targetPos);
 
         dispatch(arbiter, ChannelArbiter.Channel.LOOK, 78, 1, owner,
@@ -661,6 +666,10 @@ public final class MovementExecutor {
                     }
                     // If unsafe combat edge blocks E-key GUI, gracefully fall back to best L1 hotbar tool (0..8)
                     MovementPhysics.MiningOption l1Fallback = MovementPhysics.evaluateBestHotbarMiningTool(bot, level, targetPos, state);
+                    if (autonomous && !MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, l1Fallback)) {
+                        cancelProgressiveMining(level);
+                        return;
+                    }
                     slot = l1Fallback.bestToolSlot();
                 }
                 if (slot >= 0 && slot < 9) {

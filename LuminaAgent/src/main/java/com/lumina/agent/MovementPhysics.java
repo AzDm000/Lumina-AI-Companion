@@ -129,6 +129,24 @@ public final class MovementPhysics {
         boolean willDrop
     ) {}
 
+    /** True for valuable ore blocks whose vanilla loot table requires a minimum tool tier to drop anything. */
+    public static boolean isTierGatedValuableOre(BlockState state) {
+        return state != null && !state.isAir()
+            && state.requiresCorrectToolForDrops()
+            && LogicalRoleCatalog.isFortuneValuableBlock(state);
+    }
+
+    /**
+     * Unified Ore Value-Conservation Invariant:
+     * Forbids autonomous excavation or obstacle-clearing from breaking tier-gated valuable ores
+     * (diamond, emerald, gold, iron, lapis, redstone, ancient_debris, etc.) when the best available tool
+     * yields zero drops ({@code !opt.willDrop()}).
+     */
+    public static boolean canSafelyBreakWithoutDestroyingOre(BlockState state, @Nullable MiningOption opt) {
+        if (!isTierGatedValuableOre(state)) return true;
+        return opt != null && opt.willDrop();
+    }
+
     public static double entityWidth() {
         return Math.max(0.40, AgentConfig.get().hitboxWidth);
     }

@@ -17,9 +17,11 @@ import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -93,41 +95,116 @@ public final class EphemeralBlockTracker {
         return AgentConfig.configDir().resolve("ephemeral_blocks.json");
     }
 
+    private static Path selfPlacedStoreFile() {
+        return AgentConfig.configDir().resolve("self_placed_blocks.json");
+    }
+
     public static void load() {
+        loadFromFiles(storeFile(), selfPlacedStoreFile(), System.currentTimeMillis());
+    }
+
+    /**
+     * Decoupled persistence loader:
+     * 1) Restores permanent self-placed block identity ({@code self_placed_blocks.json}, LRU 512/dim, NEVER expired
+     *    by {@code MAX_AGE_MS}) so overnight cave torches, pillars, and field furnaces are never misclassified as
+     *    foreign player builds ({@code Phi_anthro >= 0.42}).
+     * 2) Restores active RAII cleanup footprints ({@code ephemeral_blocks.json}, expired after {@code MAX_AGE_MS})
+     *    while preserving any legacy footprint's self-placed identity even after cleanup expiry.
+     */
+    static void loadFromFiles(Path ephemeralPath, Path selfPlacedPath, long nowMs) {
         ENTRIES.clear();
-        Path f = storeFile();
-        if (!Files.exists(f)) return;
-        try {
-            String json = Files.readString(f, StandardCharsets.UTF_8);
-            Type t = new TypeToken<List<FootprintEntry>>() {}.getType();
-            List<FootprintEntry> loaded = GSON.fromJson(json, t);
-            if (loaded != null) {
-                long now = System.currentTimeMillis();
-                for (FootprintEntry e : loaded) {
-                    if (e != null && now - e.placedAtMs <= MAX_AGE_MS) {
-                        ENTRIES.add(e);
-                        if (e.dimension != null) {
-                            SELF_PLACED_INDEX.computeIfAbsent(e.dimension, k -> ConcurrentHashMap.newKeySet())
-                                .add(e.pos().asLong());
+        SELF_PLACED_INDEX.clear();
+        SELF_PLACED_FIFO.clear();
+
+        if (selfPlacedPath != null && Files.exists(selfPlacedPath)) {
+            try {
+                String json = Files.readString(selfPlacedPath, StandardCharsets.UTF_8);
+                Type t = new TypeToken<Map<String, List<Long>>>() {}.getType();
+                Map<String, List<Long>> loadedSelf = GSON.fromJson(json, t);
+                if (loadedSelf != null) {
+                    for (var entry : loadedSelf.entrySet()) {
+                        String dim = entry.getKey();
+                        List<Long> packedList = entry.getValue();
+                        if (dim == null || packedList == null) continue;
+                        for (Long packed : packedList) {
+                            if (packed != null) indexSelfPlaced(dim, packed);
                         }
                     }
                 }
+            } catch (Exception e) {
+                LOGGER.warn("[LuminaAgent] Failed loading self_placed_blocks.json: {}", e.toString());
             }
-        } catch (Exception e) {
-            LOGGER.warn("[LuminaAgent] Failed loading ephemeral_blocks.json: {}", e.toString());
+        }
+
+        if (ephemeralPath != null && Files.exists(ephemeralPath)) {
+            try {
+                String json = Files.readString(ephemeralPath, StandardCharsets.UTF_8);
+                Type t = new TypeToken<List<FootprintEntry>>() {}.getType();
+                List<FootprintEntry> loaded = GSON.fromJson(json, t);
+                if (loaded != null) {
+                    for (FootprintEntry e : loaded) {
+                        if (e == null) continue;
+                        if (e.dimension != null) {
+                            // Preserve self-placed identity even if RAII cleanup window expired overnight!
+                            indexSelfPlaced(e.dimension, e.pos().asLong());
+                        }
+                        if (nowMs - e.placedAtMs <= MAX_AGE_MS) {
+                            ENTRIES.add(e);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                LOGGER.warn("[LuminaAgent] Failed loading ephemeral_blocks.json: {}", e.toString());
+            }
         }
     }
 
     private static void saveAsync() {
         final List<FootprintEntry> copy = new ArrayList<>(ENTRIES);
-        SAVE_EXEC.execute(() -> {
-            try {
-                Files.createDirectories(AgentConfig.configDir());
-                Files.writeString(storeFile(), GSON.toJson(copy), StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                LOGGER.warn("[LuminaAgent] Failed saving ephemeral_blocks.json: {}", e.toString());
+        final Map<String, List<Long>> selfCopy = snapshotSelfPlacedMap();
+        SAVE_EXEC.execute(() -> writeFilesAtomic(storeFile(), copy, selfPlacedStoreFile(), selfCopy));
+    }
+
+    static void saveToFilesSync(Path ephemeralPath, Path selfPlacedPath) {
+        writeFilesAtomic(ephemeralPath, new ArrayList<>(ENTRIES), selfPlacedPath, snapshotSelfPlacedMap());
+    }
+
+    private static Map<String, List<Long>> snapshotSelfPlacedMap() {
+        Map<String, List<Long>> out = new LinkedHashMap<>();
+        for (var e : SELF_PLACED_FIFO.entrySet()) {
+            List<Long> list = new ArrayList<>(e.getValue());
+            if (!list.isEmpty()) out.put(e.getKey(), list);
+        }
+        return out;
+    }
+
+    private static void writeFilesAtomic(
+        @Nullable Path ephemeralPath, List<FootprintEntry> entriesCopy,
+        @Nullable Path selfPlacedPath, Map<String, List<Long>> selfCopy
+    ) {
+        if (ephemeralPath != null) {
+            writeJsonAtomic(ephemeralPath, GSON.toJson(entriesCopy), "ephemeral_blocks.json");
+        }
+        if (selfPlacedPath != null) {
+            writeJsonAtomic(selfPlacedPath, GSON.toJson(selfCopy), "self_placed_blocks.json");
+        }
+    }
+
+    private static void writeJsonAtomic(Path target, String json, String label) {
+        try {
+            if (target.getParent() != null) {
+                Files.createDirectories(target.getParent());
             }
-        });
+            Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp");
+            Files.writeString(tmp, json, StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (Exception ignored) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            LOGGER.warn("[LuminaAgent] Failed saving {}: {}", label, e.toString());
+        }
     }
 
     /** Defers cleanup while an active bridge/pillar/combat maneuver is still underway. */
@@ -221,7 +298,7 @@ public final class EphemeralBlockTracker {
         return new ArrayList<>(ENTRIES);
     }
 
-    private static void indexSelfPlaced(String dim, long packedPos) {
+    private static boolean indexSelfPlaced(String dim, long packedPos) {
         Set<Long> set = SELF_PLACED_INDEX.computeIfAbsent(dim, k -> ConcurrentHashMap.newKeySet());
         Deque<Long> fifo = SELF_PLACED_FIFO.computeIfAbsent(dim, k -> new ConcurrentLinkedDeque<>());
         if (set.add(packedPos)) {
@@ -231,7 +308,30 @@ public final class EphemeralBlockTracker {
                 if (oldest == null) break;
                 set.remove(oldest);
             }
+            return true;
         }
+        return false;
+    }
+
+    /**
+     * Records a permanent self-placed block (e.g. cave torches) in the persistent identity ledger WITHOUT
+     * scheduling RAII teardown, preventing next-day false foreign-build detection ({@code Phi_anthro}).
+     */
+    public static void markSelfPlaced(ServerLevel level, BlockPos pos) {
+        if (level == null || pos == null) return;
+        if (indexSelfPlaced(level.dimension().location().toString(), pos.asLong())) {
+            saveAsync();
+        }
+    }
+
+    static boolean markSelfPlacedRaw(String dim, BlockPos pos) {
+        return dim != null && pos != null && indexSelfPlaced(dim, pos.asLong());
+    }
+
+    static boolean isSelfPlacedRaw(String dim, BlockPos pos) {
+        if (dim == null || pos == null) return false;
+        Set<Long> set = SELF_PLACED_INDEX.get(dim);
+        return set != null && set.contains(pos.asLong());
     }
 
     public static boolean isSelfPlaced(ServerLevel level, BlockPos pos) {
@@ -241,12 +341,17 @@ public final class EphemeralBlockTracker {
 
     public static void markRemoved(ServerLevel level, BlockPos pos) {
         String dim = level.dimension().location().toString();
+        long packed = pos.asLong();
         Set<Long> set = SELF_PLACED_INDEX.get(dim);
-        if (set != null) set.remove(pos.asLong());
-        boolean changed = ENTRIES.removeIf(
+        boolean selfRemoved = set != null && set.remove(packed);
+        if (selfRemoved) {
+            Deque<Long> fifo = SELF_PLACED_FIFO.get(dim);
+            if (fifo != null) fifo.remove(packed);
+        }
+        boolean entryRemoved = ENTRIES.removeIf(
             e -> e.x == pos.getX() && e.y == pos.getY() && e.z == pos.getZ() && dim.equals(e.dimension)
         );
-        if (changed) saveAsync();
+        if (selfRemoved || entryRemoved) saveAsync();
     }
 
     /** Temporarily defers a stuck/occluded cleanup footprint without erasing it from tracking. */
