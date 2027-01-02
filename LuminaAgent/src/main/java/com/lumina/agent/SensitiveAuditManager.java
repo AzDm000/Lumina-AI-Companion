@@ -83,11 +83,6 @@ public final class SensitiveAuditManager {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
         .withZone(ZoneId.systemDefault());
-    private static final ExecutorService SAVE_EXEC = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "LuminaAgent-AuditSave");
-        t.setDaemon(true);
-        return t;
-    });
 
     private static final Set<Block> HIGH_VALUE_BLOCKS = Set.of(
         Blocks.BEACON,
@@ -118,7 +113,7 @@ public final class SensitiveAuditManager {
     }
 
     private static final List<AuditEntry> ENTRIES = new CopyOnWriteArrayList<>();
-    private static int nextId = 1;
+    private static final java.util.concurrent.atomic.AtomicInteger NEXT_ID = new java.util.concurrent.atomic.AtomicInteger(1);
 
     private SensitiveAuditManager() {}
 
@@ -136,9 +131,11 @@ public final class SensitiveAuditManager {
             List<AuditEntry> loaded = GSON.fromJson(json, listType);
             if (loaded != null) {
                 ENTRIES.addAll(loaded);
+                int maxId = 0;
                 for (AuditEntry e : loaded) {
-                    if (e.id >= nextId) nextId = e.id + 1;
+                    if (e.id > maxId) maxId = e.id;
                 }
+                NEXT_ID.set(Math.max(NEXT_ID.get(), maxId + 1));
             }
         } catch (Exception e) {
             LOGGER.error("[LuminaAgent] Failed to load sensitive_audit.json", e);
@@ -146,15 +143,31 @@ public final class SensitiveAuditManager {
     }
 
     private static void saveAsync() {
-        final String snapshot = GSON.toJson(ENTRIES);
-        SAVE_EXEC.execute(() -> {
-            try {
-                Files.createDirectories(AgentConfig.configDir());
-                Files.writeString(auditFile(), snapshot, StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                LOGGER.error("[LuminaAgent] Failed to save sensitive_audit.json", e);
-            }
-        });
+        Path dir = AgentConfig.tryConfigDir();
+        if (dir == null) return;
+        AtomicJsonStore.writeAsync(dir.resolve("sensitive_audit.json"), GSON.toJson(ENTRIES), "sensitive_audit.json");
+    }
+
+    /** Records an admin-authorized server command executed through BridgeServer for audit transparency. */
+    public static void recordAdminCommand(AgentPlayer bot, String cmd) {
+        if (bot == null || cmd == null || cmd.isBlank()) return;
+        AuditEntry entry = new AuditEntry();
+        entry.id = NEXT_ID.getAndIncrement();
+        entry.timestampMs = System.currentTimeMillis();
+        entry.dimension = bot.serverLevel().dimension().location().toString();
+        BlockPos p = bot.blockPosition();
+        entry.x = p.getX();
+        entry.y = p.getY();
+        entry.z = p.getZ();
+        entry.blockId = "admin_command";
+        entry.summary = "/" + (cmd.length() > 120 ? cmd.substring(0, 120) : cmd);
+        entry.reason = "bridge_run_command";
+        entry.reviewed = false;
+        ENTRIES.add(entry);
+        while (ENTRIES.size() > 200) {
+            ENTRIES.remove(0);
+        }
+        saveAsync();
     }
 
     /**
@@ -306,7 +319,7 @@ public final class SensitiveAuditManager {
         if (detail == null) return;
 
         AuditEntry entry = new AuditEntry();
-        entry.id = nextId++;
+        entry.id = NEXT_ID.getAndIncrement();
         entry.timestampMs = System.currentTimeMillis();
         entry.dimension = level.dimension().location().toString();
         entry.x = pos.getX();

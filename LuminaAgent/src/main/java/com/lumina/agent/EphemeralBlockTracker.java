@@ -41,11 +41,6 @@ public final class EphemeralBlockTracker {
     private static final Logger LOGGER = LoggerFactory.getLogger("LuminaAgent");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final long MAX_AGE_MS = 25 * 60 * 1000L; // 25 min safety expiry
-    private static final ExecutorService SAVE_EXEC = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "LuminaAgent-EphemeralSave");
-        t.setDaemon(true);
-        return t;
-    });
 
     public enum ReclaimClass {
         TERRAIN,
@@ -160,13 +155,22 @@ public final class EphemeralBlockTracker {
     }
 
     private static void saveAsync() {
-        final List<FootprintEntry> copy = new ArrayList<>(ENTRIES);
-        final Map<String, List<Long>> selfCopy = snapshotSelfPlacedMap();
-        SAVE_EXEC.execute(() -> writeFilesAtomic(storeFile(), copy, selfPlacedStoreFile(), selfCopy));
+        Path dir = AgentConfig.tryConfigDir();
+        if (dir == null) return;
+        // Deep-serialize on caller thread so background writer never races with mutable FootprintEntry fields!
+        final String entriesJson = GSON.toJson(new ArrayList<>(ENTRIES));
+        final String selfJson = GSON.toJson(snapshotSelfPlacedMap());
+        AtomicJsonStore.writeAsync(dir.resolve("ephemeral_blocks.json"), entriesJson, "ephemeral_blocks.json");
+        AtomicJsonStore.writeAsync(dir.resolve("self_placed_blocks.json"), selfJson, "self_placed_blocks.json");
     }
 
     static void saveToFilesSync(Path ephemeralPath, Path selfPlacedPath) {
-        writeFilesAtomic(ephemeralPath, new ArrayList<>(ENTRIES), selfPlacedPath, snapshotSelfPlacedMap());
+        if (ephemeralPath != null) {
+            AtomicJsonStore.writeSync(ephemeralPath, GSON.toJson(new ArrayList<>(ENTRIES)), "ephemeral_blocks.json");
+        }
+        if (selfPlacedPath != null) {
+            AtomicJsonStore.writeSync(selfPlacedPath, GSON.toJson(snapshotSelfPlacedMap()), "self_placed_blocks.json");
+        }
     }
 
     private static Map<String, List<Long>> snapshotSelfPlacedMap() {
@@ -176,35 +180,6 @@ public final class EphemeralBlockTracker {
             if (!list.isEmpty()) out.put(e.getKey(), list);
         }
         return out;
-    }
-
-    private static void writeFilesAtomic(
-        @Nullable Path ephemeralPath, List<FootprintEntry> entriesCopy,
-        @Nullable Path selfPlacedPath, Map<String, List<Long>> selfCopy
-    ) {
-        if (ephemeralPath != null) {
-            writeJsonAtomic(ephemeralPath, GSON.toJson(entriesCopy), "ephemeral_blocks.json");
-        }
-        if (selfPlacedPath != null) {
-            writeJsonAtomic(selfPlacedPath, GSON.toJson(selfCopy), "self_placed_blocks.json");
-        }
-    }
-
-    private static void writeJsonAtomic(Path target, String json, String label) {
-        try {
-            if (target.getParent() != null) {
-                Files.createDirectories(target.getParent());
-            }
-            Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp");
-            Files.writeString(tmp, json, StandardCharsets.UTF_8);
-            try {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (Exception ignored) {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (Exception e) {
-            LOGGER.warn("[LuminaAgent] Failed saving {}: {}", label, e.toString());
-        }
     }
 
     /** Defers cleanup while an active bridge/pillar/combat maneuver is still underway. */

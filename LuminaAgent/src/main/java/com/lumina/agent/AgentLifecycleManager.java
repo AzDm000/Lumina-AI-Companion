@@ -214,9 +214,21 @@ public final class AgentLifecycleManager {
             }
             yaw = nearPlayer.getYRot();
         } else if (validSaved) {
-            x = cfg.lastState.x;
-            y = cfg.lastState.y;
-            z = cfg.lastState.z;
+            BlockPos savedBp = BlockPos.containing(cfg.lastState.x, cfg.lastState.y, cfg.lastState.z);
+            BlockPos safeSaved = (!Pathfinder.isHazard(targetLevel, savedBp)
+                && !Pathfinder.isHazard(targetLevel, savedBp.below())
+                && targetLevel.getBlockState(savedBp).getCollisionShape(targetLevel, savedBp).isEmpty())
+                ? null
+                : findSafeStandableNear(targetLevel, savedBp, 5);
+            if (safeSaved != null) {
+                x = safeSaved.getX() + 0.5;
+                y = safeSaved.getY();
+                z = safeSaved.getZ() + 0.5;
+            } else {
+                x = cfg.lastState.x;
+                y = cfg.lastState.y;
+                z = cfg.lastState.z;
+            }
             yaw = cfg.lastState.yaw;
             pitch = cfg.lastState.pitch;
             gm = "creative".equalsIgnoreCase(cfg.lastState.gameMode) ? GameType.CREATIVE : GameType.SURVIVAL;
@@ -278,15 +290,17 @@ public final class AgentLifecycleManager {
             modelRebindTicks = 30; // Re-broadcast after 1.5s to ensure late clients receive it
 
             activeBot = bot;
+            BridgeServer.bumpLifeEpoch("spawn");
             LOGGER.info("[LuminaAgent] Spawned {} at {} ({}, {}, {}) mode={}",
                 name, targetLevel.dimension().location(), Math.round(x), Math.round(y), Math.round(z), gm.getName());
             BridgeServer.emitLifecycleEvent("online", "Deepseek joined the server");
             return true;
         } catch (Throwable t) {
-            LOGGER.error("[LuminaAgent] Failed to spawn {} (isolated to prevent server crash)", name, t);
+            LOGGER.error("[LuminaAgent] Failed to spawn {} (isolated to prevent server crash; backing off 30s)", name, t);
             conn.closeVirtual();
             activeBot = null;
-            mode = Mode.FORCED_SLEEP;
+            // Back off cleanly instead of permanently locking mode=FORCED_SLEEP on transient spawn errors!
+            wakeCountdownTicks = 600;
             return false;
         }
     }
@@ -313,6 +327,7 @@ public final class AgentLifecycleManager {
         } catch (Exception e) {
             LOGGER.error("[LuminaAgent] Error during despawn", e);
         }
+        BridgeServer.bumpLifeEpoch("despawn:" + reason);
         BridgeServer.emitLifecycleEvent("sleeping", reason);
     }
 

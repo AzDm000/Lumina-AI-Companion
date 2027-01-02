@@ -34,8 +34,11 @@ public final class AgentCommands {
             .then(Commands.literal("wake").executes(ctx -> {
                 ServerPlayer sender = ctx.getSource().getPlayer();
                 AgentLifecycleManager.setMode(ctx.getSource().getServer(), AgentLifecycleManager.Mode.FORCED_AWAKE);
-                if (sender != null && AgentLifecycleManager.getBot() == null) {
-                    AgentLifecycleManager.spawn(ctx.getSource().getServer(), sender);
+                boolean ok = AgentLifecycleManager.getBot() != null
+                    || AgentLifecycleManager.spawn(ctx.getSource().getServer(), sender);
+                if (!ok) {
+                    ctx.getSource().sendFailure(Component.literal("[Deepseek] 唤醒失败，请查看服务端日志。"));
+                    return 0;
                 }
                 ctx.getSource().sendSuccess(() -> Component.literal("[Deepseek] 已手动唤醒并锁定在线。").withStyle(ChatFormatting.GREEN), false);
                 return 1;
@@ -375,7 +378,7 @@ public final class AgentCommands {
 
     private static int removeHome(CommandContext<CommandSourceStack> ctx) {
         String name = StringArgumentType.getString(ctx, "name");
-        String dimKey = sourceDimKey(ctx);
+        String dimKey = HomeGravityField.primaryHomeDim();
         if (!HomeGravityField.remove(dimKey, name)) {
             ctx.getSource().sendFailure(Component.literal("[Deepseek Home] 未找到节点：" + name));
             return 0;
@@ -388,7 +391,7 @@ public final class AgentCommands {
     }
 
     private static int clearHomes(CommandContext<CommandSourceStack> ctx) {
-        String dimKey = sourceDimKey(ctx);
+        String dimKey = HomeGravityField.primaryHomeDim();
         int count = HomeGravityField.clear(dimKey);
         ctx.getSource().sendSuccess(
             () -> Component.literal("[Deepseek Home] 已清空 " + dimKey + " 的 " + count + " 个家节点。").withStyle(ChatFormatting.YELLOW),

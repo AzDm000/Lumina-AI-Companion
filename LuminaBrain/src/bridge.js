@@ -2,6 +2,8 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { CONFIG } from './config.js';
 
+const MAX_BUFFER_CHARS = 1024 * 1024; // 1 MB hard cap against malformed non-delimited streams
+
 /**
  * Auto-reconnecting NDJSON TCP client for LuminaAgent BridgeServer.
  */
@@ -48,6 +50,12 @@ export class BridgeClient extends EventEmitter {
 
     sock.on('data', chunk => {
       this.buffer += chunk.toString('utf8');
+      if (this.buffer.length > MAX_BUFFER_CHARS) {
+        console.error('[Bridge] Buffer overflow (>1MB without newline); resetting socket');
+        this.buffer = '';
+        sock.destroy();
+        return;
+      }
       let nl;
       while ((nl = this.buffer.indexOf('\n')) >= 0) {
         const line = this.buffer.slice(0, nl).trim();

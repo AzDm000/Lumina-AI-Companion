@@ -263,18 +263,20 @@ async function drainQueues() {
     while (botOnline) {
       let next = null;
       if (p0Queue.length > 0) {
-        // Coalesce multiple queued P0 chat messages into one combined turn for speed
-        if (p0Queue.length === 1) {
-          next = p0Queue.shift();
+        // Strict privilege boundary: NEVER coalesce non-admin player messages into an admin turn!
+        const first = p0Queue.shift();
+        if (first.isAdminTurn || p0Queue.length === 0 || p0Queue[0].isAdminTurn) {
+          next = first;
         } else {
-          const batch = p0Queue.splice(0, p0Queue.length);
-          const hasAdmin = batch.some(b => b.isAdminTurn);
-          const lastAdmin = [...batch].reverse().find(b => b.isAdminTurn && b.adminTurnId);
+          const batch = [first];
+          while (p0Queue.length > 0 && !p0Queue[0].isAdminTurn) {
+            batch.push(p0Queue.shift());
+          }
           next = {
-            triggerLabel: hasAdmin ? '管理员连续对话' : '玩家连续对话',
+            triggerLabel: '玩家连续对话',
             userPrompt: batch.map(b => b.userPrompt).join('\n'),
-            isAdminTurn: hasAdmin,
-            adminTurnId: lastAdmin ? lastAdmin.adminTurnId : null,
+            isAdminTurn: false,
+            adminTurnId: null,
             focusPlayers: batch.flatMap(b => b.focusPlayers || []),
             ambientMode: false
           };
@@ -296,7 +298,7 @@ async function drainQueues() {
 
 async function runDecisionTurn({ triggerLabel, userPrompt, isAdminTurn = false, adminTurnId = null, focusPlayers = [], ambientMode = false, combatTacticalMode = false, isDelegationFollowUp = false, rawPlayerMessage = '' }) {
   if (!botOnline) return;
-  if (!isAdminTurn && budget.isHardLimited()) {
+  if ((!isAdminTurn || isDelegationFollowUp) && budget.isHardLimited()) {
     console.warn('[Budget] Hard token limit reached; skipping non-admin turn.');
     if (budget.consumeHardLimitNotice()) {
       const s = budget.summary();
@@ -384,7 +386,7 @@ async function runDecisionTurn({ triggerLabel, userPrompt, isAdminTurn = false, 
           bridge.sendCommand('dismount');
         }
 
-        let toolOut = { ok: true, detail: 'ok' };
+        let toolOut = { ok: false, detail: `unknown_tool:${fn}` };
         if (fn === 'say' && args.text) {
           spokeViaTool = true;
           const msg = String(args.text).slice(0, 180);
@@ -450,6 +452,7 @@ async function runDecisionTurn({ triggerLabel, userPrompt, isAdminTurn = false, 
           if (args.name) sendPlayerProfile(args.name, { state: latestState });
         } else if (fn === 'stop') {
           activeDelegation = null;
+          queuedInteractionSummaries = [];
           toolOut = await bridge.request('stop');
         } else if (fn === 'break_block') {
           const requester = focusPlayers[0] || latestState?.followTarget || '';
@@ -601,17 +604,34 @@ function flushAmbientQueue() {
     return;
   }
   const batch = ambientQueue.splice(0, ambientQueue.length);
-  const lines = batch.map(m => `[${m.isAdmin ? 'ADMIN' : 'PLAYER'}] ${m.senderName}: ${m.message}`).join('\n');
-  const lastAdmin = [...batch].reverse().find(m => m.isAdmin && m.adminTurnId);
-  const hasAdmin = Boolean(lastAdmin) || batch.some(m => m.isAdmin);
-  enqueueTurn(hasAdmin ? 0 : 2, {
-    triggerLabel: hasAdmin ? '旁听公屏汇总(含管理员)' : '旁听公屏汇总',
-    userPrompt: `以下是最近公屏聊天，如果你感兴趣就简短插嘴或调整策略，没必要说话就只回复 SILENT：\n${lines}`,
-    isAdminTurn: hasAdmin,
-    adminTurnId: lastAdmin ? lastAdmin.adminTurnId : null,
-    focusPlayers: batch.map(m => m.senderName),
-    ambientMode: !hasAdmin
-  });
+  // Strict privilege isolation: partition untrusted PLAYER messages from ADMIN messages so prompt injection
+  // in public chat can NEVER ride an adminTurnId into an admin-authorized turn!
+  const playerBatch = batch.filter(m => !m.isAdmin);
+  const adminBatch = batch.filter(m => m.isAdmin);
+
+  if (playerBatch.length > 0) {
+    const lines = playerBatch.map(m => `[PLAYER] ${m.senderName}: ${m.message}`).join('\n');
+    enqueueTurn(2, {
+      triggerLabel: '旁听公屏汇总',
+      userPrompt: `以下是最近公屏聊天，如果你感兴趣就简短插嘴或调整策略，没必要说话就只回复 SILENT：\n${lines}`,
+      isAdminTurn: false,
+      adminTurnId: null,
+      focusPlayers: playerBatch.map(m => m.senderName),
+      ambientMode: true
+    });
+  }
+  if (adminBatch.length > 0) {
+    const lines = adminBatch.map(m => `[ADMIN] ${m.senderName}: ${m.message}`).join('\n');
+    const lastAdmin = [...adminBatch].reverse().find(m => m.adminTurnId);
+    enqueueTurn(0, {
+      triggerLabel: '旁听公屏汇总(管理员)',
+      userPrompt: `以下是管理员刚才的公屏聊天，请按需回应或调整策略，没必要说话就只回复 SILENT：\n${lines}`,
+      isAdminTurn: true,
+      adminTurnId: lastAdmin ? lastAdmin.adminTurnId : null,
+      focusPlayers: adminBatch.map(m => m.senderName),
+      ambientMode: false
+    });
+  }
 }
 
 bridge.on('ready', info => {
@@ -630,6 +650,7 @@ bridge.on('disconnected', () => {
     botOnline = false;
     botEpoch++;
     activeDelegation = null;
+    queuedInteractionSummaries = [];
     p0Queue.length = 0;
     p1Queue.length = 0;
     p2Queue.length = 0;
@@ -669,6 +690,7 @@ bridge.on('event', ev => {
     p2Queue.length = 0;
     if (!botOnline) {
       activeDelegation = null;
+      queuedInteractionSummaries = [];
       ambientQueue = [];
       if (ambientTimer) {
         clearTimeout(ambientTimer);
@@ -720,6 +742,7 @@ bridge.on('event', ev => {
     if (ev.state) applyState(ev.state);
     botEpoch++; // Immediately invalidate any in-flight pre-death LLM output!
     activeDelegation = null;
+    queuedInteractionSummaries = [];
     p1Queue.length = 0;
     if (ev.killerName) {
       const nextMod = memory.updateCombatHistoryMod(ev.killerName, false);
@@ -740,6 +763,8 @@ bridge.on('event', ev => {
   }
 
   if (ev.type === 'follow_dimension_changed') {
+    activeDelegation = null;
+    queuedInteractionSummaries = [];
     const portalInfo = ev.portalX != null
       ? `附近 32 格内发现传送门坐标 (${ev.portalX}, ${ev.portalY}, ${ev.portalZ})，你可以用 goto 走过去跟上。`
       : '附近 32 格内暂未发现传送门，可询问或提醒对方。';
@@ -909,8 +934,11 @@ bridge.on('event', ev => {
       if (activeDelegation && now >= activeDelegation.expiresAtMs) {
         activeDelegation = null;
       }
-      // When multiple blocks are queued, skip per-block wakes and wake cleanly on task_queue_done or failure!
-      if ((ev.event === 'block_broken' || ev.event === 'block_interacted') && Number(latestState?.pendingBlockTasks || 0) > 1) {
+      // When multiple blocks remain queued (prefer S1 wire queueRemaining over stale snapshot), wake cleanly on task_queue_done or failure!
+      const remainingQueued = ev.queueRemaining != null
+        ? Number(ev.queueRemaining)
+        : Math.max(0, Number(latestState?.pendingBlockTasks || 0) - 1);
+      if ((ev.event === 'block_broken' || ev.event === 'block_interacted') && remainingQueued > 0) {
         if (ev.event === 'block_interacted' && ev.detail) {
           queuedInteractionSummaries.push(String(ev.detail));
           if (queuedInteractionSummaries.length > 12) queuedInteractionSummaries.shift();

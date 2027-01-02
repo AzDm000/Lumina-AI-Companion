@@ -99,11 +99,6 @@ public final class HomesteadManager {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final double DISTRUST_HALF_LIFE_MS = 18.0 * 60.0 * 1000.0;
     private static final double INSECURITY_HALF_LIFE_MS = 35.0 * 60.0 * 1000.0;
-    private static final ExecutorService SAVE_EXEC = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "LuminaAgent-HomesteadSave");
-        t.setDaemon(true);
-        return t;
-    });
 
     public enum RelocatePhase {
         NONE,
@@ -407,16 +402,11 @@ public final class HomesteadManager {
     }
 
     public synchronized void saveAsync() {
+        Path dir = AgentConfig.tryConfigDir();
+        if (dir == null) return;
         final String serialized = GSON.toJson(DATA);
         final Path targetFile = storeFile();
-        SAVE_EXEC.execute(() -> {
-            try {
-                Files.createDirectories(AgentConfig.configDir());
-                Files.writeString(targetFile, serialized, StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                LOGGER.warn("[LuminaAgent] Failed saving {}: {}", targetFile.getFileName(), e.toString());
-            }
-        });
+        AtomicJsonStore.writeAsync(targetFile, serialized, targetFile.getFileName().toString());
     }
 
     public synchronized void tickDecay() {

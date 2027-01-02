@@ -21,11 +21,6 @@ import java.util.concurrent.Executors;
 public final class AgentConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger("LuminaAgent");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final ExecutorService SAVE_EXEC = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "LuminaAgent-ConfigSave");
-        t.setDaemon(true);
-        return t;
-    });
     public static final List<String> DEFAULT_ALLOWED_ADMIN_COMMANDS = List.of(
         "tp", "gamemode", "time", "weather", "gamerule", "give", "effect", "clear",
         "summon", "locate", "seed", "tell", "msg", "say", "lumina", "lmodels", "mv"
@@ -75,6 +70,16 @@ public final class AgentConfig {
 
     public static Path configDir() {
         return FabricLoader.getInstance().getConfigDir().resolve("lumina_agent");
+    }
+
+    /** Safe configDir lookup returning {@code null} in headless unit tests where FabricLoader is uninitialized. */
+    public static @org.jetbrains.annotations.Nullable Path tryConfigDir() {
+        try {
+            FabricLoader fl = FabricLoader.getInstance();
+            return fl != null ? fl.getConfigDir().resolve("lumina_agent") : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     public static Path configFile() {
@@ -141,16 +146,8 @@ public final class AgentConfig {
     }
 
     public static void save() {
-        final String json = GSON.toJson(INSTANCE);
-        final Path dir = configDir();
-        final Path file = configFile();
-        SAVE_EXEC.execute(() -> {
-            try {
-                Files.createDirectories(dir);
-                Files.writeString(file, json, StandardCharsets.UTF_8);
-            } catch (IOException e) {
-                LOGGER.error("[LuminaAgent] Failed to save config.json", e);
-            }
-        });
+        Path dir = tryConfigDir();
+        if (dir == null) return;
+        AtomicJsonStore.writeAsync(dir.resolve("config.json"), GSON.toJson(INSTANCE), "config.json");
     }
 }

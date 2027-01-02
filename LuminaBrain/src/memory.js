@@ -17,6 +17,8 @@ const PURGED_SCRIPTED_TACTIC_IDS = new Set([
   'creeper_kite'
 ]);
 
+const MAX_PLAYERS = 200;
+
 function readJson(file, fallback) {
   try {
     if (fs.existsSync(file)) {
@@ -24,6 +26,11 @@ function readJson(file, fallback) {
     }
   } catch (e) {
     console.error(`[Memory] Failed reading ${file}:`, e.message);
+    try {
+      const backup = `${file}.corrupt.${Date.now()}`;
+      fs.renameSync(file, backup);
+      console.warn(`[Memory] Preserved corrupt file as ${backup}`);
+    } catch (_) {}
   }
   return fallback;
 }
@@ -142,8 +149,26 @@ export class MemoryStore {
     rec.habits = rounded;
     rec.updatedAt = now;
     this.players[playerName] = rec;
+    this._prunePlayers();
     writeJson(this.playersFile, this.players);
     return rounded;
+  }
+
+  _prunePlayers() {
+    const entries = Object.entries(this.players);
+    if (entries.length <= MAX_PLAYERS) return;
+    entries.sort((a, b) => {
+      const ra = a[1] || {};
+      const rb = b[1] || {};
+      const scoreA = (Math.abs(Number(ra.affinity || 0)) > 0 ? 2 : 0) + (ra.pvp ? 2 : 0) + (Array.isArray(ra.notes) && ra.notes.length > 0 ? 1 : 0);
+      const scoreB = (Math.abs(Number(rb.affinity || 0)) > 0 ? 2 : 0) + (rb.pvp ? 2 : 0) + (Array.isArray(rb.notes) && rb.notes.length > 0 ? 1 : 0);
+      if (scoreA !== scoreB) return scoreA - scoreB;
+      return Number(ra.updatedAt || 0) - Number(rb.updatedAt || 0);
+    });
+    const excess = entries.length - MAX_PLAYERS;
+    for (let i = 0; i < excess; i++) {
+      delete this.players[entries[i][0]];
+    }
   }
 
   getOpponentHabits(playerName) {
@@ -190,6 +215,7 @@ export class MemoryStore {
     rec.historyMod = Math.round(Math.max(0.70, Math.min(1.75, 0.75 + 0.90 * (1.0 - winRate))) * 100) / 100;
     rec.updatedAt = now;
     this.players[playerName] = rec;
+    this._prunePlayers();
     writeJson(this.playersFile, this.players);
     return rec.historyMod;
   }
@@ -214,6 +240,7 @@ export class MemoryStore {
     }
     rec.updatedAt = Date.now();
     this.players[playerName] = rec;
+    this._prunePlayers();
     writeJson(this.playersFile, this.players);
   }
 
@@ -225,7 +252,11 @@ export class MemoryStore {
       this.tactics[existing] = entry;
     } else {
       this.tactics.push(entry);
-      if (this.tactics.length > 40) this.tactics.shift();
+      while (this.tactics.length > 40) {
+        const dropIdx = this.tactics.findIndex(t => t && t.id !== 'fair_survival_unstuck');
+        if (dropIdx >= 0) this.tactics.splice(dropIdx, 1);
+        else break;
+      }
     }
     writeJson(this.tacticsFile, this.tactics);
     return entry;

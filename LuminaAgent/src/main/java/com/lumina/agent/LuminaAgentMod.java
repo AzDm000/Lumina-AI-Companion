@@ -32,6 +32,7 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
         );
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            AtomicJsonStore.ensureRunning();
             BridgeServer.start(server);
             // Defer to first server tick so WorldManager/Fantasy finishes loading custom dimensions
             server.execute(() -> {
@@ -57,6 +58,7 @@ public final class LuminaAgentMod implements DedicatedServerModInitializer {
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             AgentLifecycleManager.despawn(server, "server_stopping");
             BridgeServer.stop();
+            AtomicJsonStore.flushAndShutdown(3_000L);
         });
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {

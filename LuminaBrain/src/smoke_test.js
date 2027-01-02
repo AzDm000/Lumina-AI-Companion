@@ -101,8 +101,28 @@ try {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-// 5. Verify S1 <-> S2 fieldWorkstations snapshot integration exists in Brain prompt formatter
+// 5. Verify S1 <-> S2 fieldWorkstations snapshot integration & admin-batch isolation in Brain
 const indexSrc = fs.readFileSync(new URL('./index.js', import.meta.url), 'utf8');
 assert.ok(indexSrc.includes('st.fieldWorkstations'), 'LuminaBrain state formatter must render S1 fieldWorkstations');
+assert.ok(indexSrc.includes('const playerBatch = batch.filter(m => !m.isAdmin)'), 'flushAmbientQueue must isolate PLAYER and ADMIN batches');
+assert.ok(indexSrc.includes('unknown_tool:'), 'Unknown tool calls must return ok=false rather than silent ok=true');
+
+// 6. Verify MemoryStore preserves corrupt JSON backup and protects builtin tactic from FIFO eviction
+const tmpCorrupt = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-brain-corrupt-'));
+try {
+  CONFIG.dataDir = tmpCorrupt;
+  fs.writeFileSync(path.join(tmpCorrupt, 'players.json'), '{not-valid-json', 'utf8');
+  const mCorrupt = new MemoryStore();
+  assert.deepEqual(mCorrupt.players, {}, 'Corrupt players.json must fall back cleanly');
+  const backups = fs.readdirSync(tmpCorrupt).filter(f => f.startsWith('players.json.corrupt.'));
+  assert.equal(backups.length, 1, 'Corrupt players.json must be preserved as backup');
+  for (let i = 0; i < 45; i++) {
+    mCorrupt.learnTactic(`t_${i}`, `trig_${i}`, `step_${i}`);
+  }
+  assert.ok(mCorrupt.tactics.some(t => t.id === 'fair_survival_unstuck'), 'Builtin fair_survival_unstuck must never be evicted by learnTactic FIFO');
+} finally {
+  CONFIG.dataDir = originalDataDir;
+  fs.rmSync(tmpCorrupt, { recursive: true, force: true });
+}
 
 console.log('ALL SMOKE TESTS PASSED');

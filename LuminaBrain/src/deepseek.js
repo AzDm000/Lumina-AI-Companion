@@ -521,39 +521,59 @@ export async function callDeepSeekFlash({ messages, allowAdminCommands = false, 
     temperature: 0.7
   };
 
-  const controller = new AbortController();
   const timeoutMs = Math.max(3000, Number(CONFIG.apiTimeoutMs || 18000));
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res;
-  try {
-    res = await fetch(`${CONFIG.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${CONFIG.apiKey}`
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
-  } catch (err) {
-    if (err?.name === 'AbortError') {
-      throw new Error(`DeepSeek API timeout after ${timeoutMs}ms`);
+  const maxAttempts = 2;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${CONFIG.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${CONFIG.apiKey}`
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        const retryable = res.status === 429 || (res.status >= 500 && res.status <= 599);
+        const err = new Error(`DeepSeek API HTTP ${res.status}: ${errText.slice(0, 300)}`);
+        if (retryable && attempt < maxAttempts) {
+          lastErr = err;
+          clearTimeout(timer);
+          await new Promise(r => setTimeout(r, 800 * attempt));
+          continue;
+        }
+        throw err;
+      }
+
+      // Keep AbortController timer alive through full body read so stalled chunked streams never deadlock S2!
+      const data = await res.json();
+      const choice = data.choices?.[0]?.message || {};
+      return {
+        content: choice.content || '',
+        toolCalls: choice.tool_calls || [],
+        usage: data.usage || null
+      };
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        throw new Error(`DeepSeek API timeout after ${timeoutMs}ms`);
+      }
+      if (attempt < maxAttempts && !String(err?.message || '').startsWith('DeepSeek API HTTP 4')) {
+        lastErr = err;
+        clearTimeout(timer);
+        await new Promise(r => setTimeout(r, 800 * attempt));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`DeepSeek API HTTP ${res.status}: ${errText.slice(0, 300)}`);
-  }
-
-  const data = await res.json();
-  const choice = data.choices?.[0]?.message || {};
-  return {
-    content: choice.content || '',
-    toolCalls: choice.tool_calls || [],
-    usage: data.usage || null
-  };
+  throw lastErr || new Error('DeepSeek API request failed');
 }
