@@ -256,11 +256,12 @@ public final class ItemValuationService {
             || (st.getItem() instanceof BlockItem bi && bi.getBlock() instanceof DoorBlock);
     }
 
-    /** Protects active L1 weapons, best tools, shield, MLG bucket, torches, and personal rations from L3 eviction. */
+    /** Protects active L1 weapons, best tools, shield, MLG bucket, torches, <=1 field table/furnace, and personal rations from L3 eviction. */
     public static Set<Integer> computeEssentialCarrySlots(AgentPlayer bot) {
         Inventory inv = bot.getInventory();
         Set<Integer> keep = new HashSet<>();
         int bestSword = -1, bestAxe = -1, bestPick = -1, bestShovel = -1, bestRanged = -1, bestTrident = -1, shield = -1, waterBucket = -1, emptyBucket = -1, rod = -1;
+        int firstTable = -1, firstFurnace = -1;
         double swordScore = -1, axeScore = -1, pickScore = -1, shovelScore = -1, rangedScore = -1, tridentScore = -1, shieldScore = -1, rodScore = -1;
         int keptFoodNutr = 0, keptTorches = 0, keptBlocks = 0, keptArrows = 0, keptPearls = 0, keptWind = 0;
 
@@ -296,6 +297,10 @@ public final class ItemValuationService {
                 waterBucket = i;
             } else if (st.is(Items.BUCKET) && emptyBucket < 0) {
                 emptyBucket = i;
+            } else if (st.is(Items.CRAFTING_TABLE) && firstTable < 0) {
+                firstTable = i;
+            } else if ((st.is(Items.FURNACE) || st.is(Items.SMOKER) || st.is(Items.BLAST_FURNACE)) && firstFurnace < 0) {
+                firstFurnace = i;
             } else if (it instanceof FishingRodItem) {
                 double sc = (st.isEnchanted() ? 5.0 : 0.0)
                     + (st.getMaxDamage() > 0 ? (double) (st.getMaxDamage() - st.getDamageValue()) / st.getMaxDamage() : 1.0);
@@ -337,6 +342,8 @@ public final class ItemValuationService {
         if (waterBucket >= 0) keep.add(waterBucket);
         else if (emptyBucket >= 0) keep.add(emptyBucket);
         if (rod >= 0) keep.add(rod);
+        if (firstTable >= 0) keep.add(firstTable);
+        if (firstFurnace >= 0) keep.add(firstFurnace);
 
         // Precursor Food Protection: protect cookable raw meat/fish when ready-to-eat rations < 96 nutrition
         if (keptFoodNutr < 96) {
@@ -382,7 +389,10 @@ public final class ItemValuationService {
             ItemStack st = inv.getItem(i);
             if (st.isEmpty() || st.isEnchanted()) continue;
             if (neededOrIncoming != null && !neededOrIncoming.isEmpty() && st.is(neededOrIncoming.getItem())) continue;
-            if (isProtectedProjectMaterial(st)) continue;
+            boolean isSurplusWorkstation = (st.is(Items.CRAFTING_TABLE) || st.is(Items.FURNACE)
+                || st.is(Items.SMOKER) || st.is(Items.BLAST_FURNACE))
+                && !essential.contains(i);
+            if (isProtectedProjectMaterial(st) && !isSurplusWorkstation) continue;
 
             int stacksOfSame = itemStackCounts.getOrDefault(st.getItem(), 1);
             double rarity = itemRarityValue(st);

@@ -161,8 +161,12 @@ public final class AgentController {
 
     // Active block/pillar/explicit-eat task state + FIFO explicit block action queue (never overwrites multi-block requests!)
     public record QueuedBlockAction(
-        BlockTaskType type, BlockPos pos, @Nullable String itemId, String reason, String requester
-    ) {}
+        BlockTaskType type, BlockPos pos, @Nullable String itemId, String reason, String requester, boolean force
+    ) {
+        public QueuedBlockAction(BlockTaskType type, BlockPos pos, @Nullable String itemId, String reason, String requester) {
+            this(type, pos, itemId, reason, requester, false);
+        }
+    }
 
     /**
      * Pure-State Container Drain Exhaustion Guard (zero magic timers!):
@@ -610,7 +614,11 @@ public final class AgentController {
     }
 
     public int setBreakBlock(BlockPos pos, String reason, String requester) {
-        return blockTasks.setBreakBlock(pos, reason, requester);
+        return blockTasks.setBreakBlock(pos, reason, requester, false);
+    }
+
+    public int setBreakBlock(BlockPos pos, String reason, String requester, boolean force) {
+        return blockTasks.setBreakBlock(pos, reason, requester, force);
     }
 
     public int setPlaceBlock(BlockPos pos, @Nullable String itemId, String reason) {
@@ -1105,11 +1113,11 @@ public final class AgentController {
             }
         }
 
-        // E. Explicit Goto & Fair Blind Area Search (continuous UtilityCurves)
+        // E. Explicit Goto & Fair Blind Area Search (T1 Explicit Directives: strictly > T2a/T2b, yield to survivalBarrier!)
         if (bb.gotoPos != null) {
             double gotoDist = bot.position().distanceTo(Vec3.atBottomCenterOf(bb.gotoPos));
             double uGoto = applyBehaviorHysteresis(ActiveBehavior.GOTO,
-                0.52 + 0.10 * UtilityCurves.saturate(gotoDist, 16.0));
+                computeGotoUtility(gotoDist, survivalBarrier));
             if (uGoto > bestUtility) {
                 bestUtility = uGoto;
                 chosen = ActiveBehavior.GOTO;
@@ -1120,7 +1128,8 @@ public final class AgentController {
                 ? bot.position().distanceTo(Vec3.atBottomCenterOf(bb.searchCenter))
                 : 0.0;
             double searchScope = UtilityCurves.clamp01(1.0 - distFromCenter / Math.max(8.0, bb.searchRadius * 2.0));
-            double uSearch = applyBehaviorHysteresis(ActiveBehavior.SEARCH_AREA, 0.49 + 0.07 * searchScope);
+            double uSearch = applyBehaviorHysteresis(ActiveBehavior.SEARCH_AREA,
+                computeSearchAreaUtility(searchScope, survivalBarrier));
             if (uSearch > bestUtility) {
                 bestUtility = uSearch;
                 chosen = ActiveBehavior.SEARCH_AREA;
@@ -1171,7 +1180,7 @@ public final class AgentController {
             }
 
             if (followEngaged) {
-                double rawFollow = UtilityCurves.clamp01(0.46 + Math.min(0.22, Math.max(0.0, followDist - followTolerance) * 0.02));
+                double rawFollow = computeExplicitFollowUtility(Math.max(0.0, followDist - followTolerance), survivalBarrier);
                 double uFollow = applyBehaviorHysteresis(ActiveBehavior.FOLLOW, rawFollow);
                 if (uFollow > bestUtility) {
                     bestUtility = uFollow;
@@ -1743,10 +1752,27 @@ public final class AgentController {
         return UtilityCurves.clamp01(raw * Math.min(1.2, Math.max(0.0, wCombat)));
     }
 
+    /** Stratified T1 Explicit Directives: GOTO [0.66, 0.74] calm, modulated by survivalBarrier. */
+    static double computeGotoUtility(double gotoDist, double survivalBarrier) {
+        double base = 0.66 + 0.08 * UtilityCurves.saturate(Math.max(0.0, gotoDist), 16.0);
+        return UtilityCurves.clamp01(base * (1.0 - 0.75 * UtilityCurves.clamp01(survivalBarrier)));
+    }
+
+    /** Stratified T1 Explicit Directives: SEARCH_AREA [0.65, 0.69] calm, modulated by survivalBarrier. */
+    static double computeSearchAreaUtility(double searchScope, double survivalBarrier) {
+        double base = 0.65 + 0.04 * UtilityCurves.clamp01(searchScope);
+        return UtilityCurves.clamp01(base * (1.0 - 0.75 * UtilityCurves.clamp01(survivalBarrier)));
+    }
+
+    /** Stratified T1 Explicit Directives: explicit FOLLOW [0.65, 0.72] calm, modulated by survivalBarrier. */
+    static double computeExplicitFollowUtility(double excessDist, double survivalBarrier) {
+        double base = 0.65 + 0.07 * UtilityCurves.saturate(Math.max(0.0, excessDist), 12.0);
+        return UtilityCurves.clamp01(base * (1.0 - 0.75 * UtilityCurves.clamp01(survivalBarrier)));
+    }
+
     /**
-     * Continuous Asset-Value RAII Cleanup Utility:
-     * Prioritizes draining & recovering self-placed field furnaces (potentially holding smelted iron)
-     * above launching unrelated exploration/escape projects, while keeping crafting tables and terrain pillars balanced.
+     * Continuous Asset-Value RAII Cleanup Utility (T2a Active Maintenance):
+     * Lit field furnace (0.70) > unlit field furnace (0.64) > crafting table (0.55..0.59, strictly > T2b AUTONOMY!) > pillar (0.26..0.34).
      */
     static double computeCleanupUtility(boolean isWorkstation, boolean isFurnace, boolean isLitFurnace, double dist) {
         if (isFurnace) {
@@ -1754,14 +1780,19 @@ public final class AgentController {
             return UtilityCurves.clamp01(base - 0.12 * UtilityCurves.linear(dist, 8.0, 48.0));
         }
         if (isWorkstation) {
-            return UtilityCurves.clamp01(0.48 + 0.06 * UtilityCurves.linear(14.0 - dist, 0.0, 14.0));
+            return UtilityCurves.clamp01(0.55 + 0.04 * UtilityCurves.linear(14.0 - dist, 0.0, 14.0));
         }
         return UtilityCurves.clamp01(0.26 + 0.08 * UtilityCurves.linear(10.0 - dist, 0.0, 10.0));
     }
 
     static double applyHysteresisForTest(ActiveBehavior current, ActiveBehavior candidate, double rawUtility) {
         if (candidate != ActiveBehavior.IDLE && candidate == current) {
-            return UtilityCurves.clamp01(rawUtility + BEHAVIOR_HYSTERESIS_BONUS);
+            double boosted = UtilityCurves.clamp01(rawUtility + BEHAVIOR_HYSTERESIS_BONUS);
+            // Band-clamped T2b hysteresis: AUTONOMY momentum NEVER breaches T2a (0.545+) or T1 explicit directives!
+            if (candidate == ActiveBehavior.AUTONOMY) {
+                return Math.min(0.545, boosted);
+            }
+            return boosted;
         }
         return rawUtility;
     }

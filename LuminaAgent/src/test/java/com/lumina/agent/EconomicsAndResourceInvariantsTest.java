@@ -378,4 +378,50 @@ class EconomicsAndResourceInvariantsTest {
         assertTrue(gcm.cancel("custom_match_1"));
         assertFalse(gcm.hasActiveSparGoal());
     }
+
+    @Test
+    void wave3StratifiedUtilitySteepSlopeWorkstationAndCommuteStoreInvariants() {
+        // 1. Stratified Common-Currency Hierarchy: T0 Survival > T1 Explicit GOTO/FOLLOW/SEARCH > T2a Table/Cook > T2b AUTONOMY
+        double uAutonomyMaxWithHyst = AgentController.applyHysteresisForTest(
+            AgentController.ActiveBehavior.AUTONOMY, AgentController.ActiveBehavior.AUTONOMY, 0.50
+        );
+        double uGotoNear = AgentController.computeGotoUtility(3.0, 0.0);
+        double uGotoFar = AgentController.computeGotoUtility(40.0, 0.0);
+        double uSearch = AgentController.computeSearchAreaUtility(0.5, 0.0);
+        double uFollow = AgentController.computeExplicitFollowUtility(4.0, 0.0);
+        double uTableCleanup = AgentController.computeCleanupUtility(true, false, false, 6.0);
+        double uGotoInDanger = AgentController.computeGotoUtility(10.0, 0.90);
+
+        assertTrue(uAutonomyMaxWithHyst <= 0.545 + 1e-6,
+            "Band-clamped T2b AUTONOMY hysteresis must stay <= 0.545 (got " + uAutonomyMaxWithHyst + ")");
+        assertTrue(uTableCleanup > uAutonomyMaxWithHyst,
+            "T2a crafting-table cleanup (" + uTableCleanup + ") must outrank T2b AUTONOMY (" + uAutonomyMaxWithHyst + ")");
+        assertTrue(uGotoNear > uTableCleanup && uGotoFar >= uGotoNear,
+            "T1 explicit GOTO at ALL distances (" + uGotoNear + ".." + uGotoFar + ") must strictly outrank T2a/T2b");
+        assertTrue(uSearch > uTableCleanup && uFollow > uTableCleanup,
+            "T1 SEARCH_AREA and explicit FOLLOW must strictly outrank T2a/T2b");
+        assertTrue(uGotoInDanger < 0.28,
+            "Under lethal survivalBarrier, T1 GOTO (" + uGotoInDanger + ") must yield to survival");
+
+        // 2. Steep-Slope 3D WorkstationPlacementSolver scoring & short 20s site-abort retry cooldown
+        double sFloor = WorkstationPlacementSolver.scoreCandidate(1.0, 0, net.minecraft.core.Direction.DOWN, false, true);
+        double sWall = WorkstationPlacementSolver.scoreCandidate(1.0, 0, net.minecraft.core.Direction.NORTH, false, true);
+        double sSelfStepAside = WorkstationPlacementSolver.scoreCandidate(0.0, 0, net.minecraft.core.Direction.DOWN, true, true);
+        assertTrue(sFloor < sWall && sWall < sSelfStepAside,
+            "Workstation placement preference: adjacent floor < wall-mounted < origin step-aside");
+        assertEquals(20_000L, AutonomyEngine.computeProjectAbortCooldownMs("cannot_place_furnace"));
+        assertEquals(20_000L, AutonomyEngine.computeProjectAbortCooldownMs("crafting_table_no_valid_site:no_placeable_spot"));
+        assertEquals(240_000L, AutonomyEngine.computeProjectAbortCooldownMs("unrelated_abort"));
+
+        // 3. Commute-coupled & deficit-aware store_surplus_l3
+        double uStoreDeepRavine = FrontierValuationService.computeStoreSurplusUtility(0.72, 14.0, 9, 1.0, 0.90, true);
+        double uStoreNearHome = FrontierValuationService.computeStoreSurplusUtility(0.82, 1.2, 2, 0.0, 0.0, false);
+        double uStoreCriticallyLocked = FrontierValuationService.computeStoreSurplusUtility(0.96, 14.0, 1, 1.0, 0.90, true);
+        assertTrue(uStoreDeepRavine < 0.08,
+            "110m deep in ravine with iron-pick & raw-cod deficit and 9 free slots must NOT flee home to store (got " + uStoreDeepRavine + ")");
+        assertTrue(uStoreNearHome > 0.50,
+            "Near home with full bags and zero deficits must promptly store surplus (got " + uStoreNearHome + ")");
+        assertTrue(uStoreCriticallyLocked >= 0.48,
+            "Critically locked bag (<=1 empty slot) must retain return-to-store floor (got " + uStoreCriticallyLocked + ")");
+    }
 }

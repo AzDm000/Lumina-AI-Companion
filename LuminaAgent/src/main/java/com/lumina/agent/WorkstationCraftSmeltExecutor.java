@@ -85,15 +85,22 @@ final class WorkstationCraftSmeltExecutor {
             return new AutonomyEngine.WorkstationAcquireResult(AutonomyEngine.WorkstationAcquireState.NO_VALID_SITE, null, "no_table_in_inventory");
         }
 
-        BlockPos placeSpot = findAdjacentWorkstationSpot(level, bot);
-        if (placeSpot == null) {
+        WorkstationPlacementSolver.PlacementPlan plan = WorkstationPlacementSolver.findBestPlacement(
+            level, bot, Blocks.CRAFTING_TABLE.defaultBlockState()
+        );
+        if (plan == null) {
             return new AutonomyEngine.WorkstationAcquireResult(AutonomyEngine.WorkstationAcquireState.NO_VALID_SITE, null, "no_placeable_spot");
         }
-        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(placeSpot)) > MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH) {
+        BlockPos placeSpot = plan.placePos();
+        if (plan.needsStepAside()) {
+            if (!HomesteadPlacementUtil.ensureReachOrStepAside(bot, placeSpot, moveExec, fallMit, arbiter)) {
+                return new AutonomyEngine.WorkstationAcquireResult(AutonomyEngine.WorkstationAcquireState.PLACING, placeSpot, "step_aside_table");
+            }
+        }
+        if (bot.getEyePosition().distanceToSqr(plan.hitVec()) > MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH) {
             return new AutonomyEngine.WorkstationAcquireResult(AutonomyEngine.WorkstationAcquireState.NEED_APPROACH, placeSpot, "approach_place_spot");
         }
-        BlockPos support = placeSpot.below();
-        Vec3 hitVec = Vec3.atCenterOf(support).add(0.0, 0.5, 0.0);
+        Vec3 hitVec = plan.hitVec();
         GazeController gaze = bot.getController().getGaze();
         arbiter.submit(ChannelArbiter.Channel.LOOK, 58, 1, "place_table_look",
             () -> gaze.trackPoint(bot, hitVec, 1.0f, false));
@@ -145,40 +152,10 @@ final class WorkstationCraftSmeltExecutor {
 
     @Nullable
     static BlockPos findAdjacentWorkstationSpot(ServerLevel level, AgentPlayer bot) {
-        BlockPos origin = bot.blockPosition();
-        for (Direction d : Direction.Plane.HORIZONTAL) {
-            BlockPos p = origin.relative(d);
-            if (isValidWorkstationSpot(level, bot, p)) return p;
-        }
-        BlockPos best = null;
-        double bestDistSq = Double.POSITIVE_INFINITY;
-        for (int dy : new int[]{0, 1, -1}) {
-            for (int dx = -3; dx <= 3; dx++) {
-                for (int dz = -3; dz <= 3; dz++) {
-                    if (dx == 0 && dz == 0 && dy == 0) continue;
-                    int dSq = dx * dx + dz * dz;
-                    if (dSq > 9) continue;
-                    BlockPos p = origin.offset(dx, dy, dz);
-                    if (!isValidWorkstationSpot(level, bot, p)) continue;
-                    double score = dSq + Math.abs(dy) * 1.5;
-                    if (score < bestDistSq) {
-                        bestDistSq = score;
-                        best = p.immutable();
-                    }
-                }
-            }
-        }
-        return best;
-    }
-
-    private static boolean isValidWorkstationSpot(ServerLevel level, AgentPlayer bot, BlockPos p) {
-        return level.getBlockState(p).canBeReplaced()
-            && !Pathfinder.isWater(level, p)
-            && !Pathfinder.isHazard(level, p)
-            && level.isUnobstructed(Blocks.FURNACE.defaultBlockState(), p, CollisionContext.empty())
-            && level.getBlockState(p.below()).isFaceSturdy(level, p.below(), Direction.UP)
-            && !Pathfinder.isHazard(level, p.below())
-            && CompatBridge.canEditClaim(bot, p);
+        WorkstationPlacementSolver.PlacementPlan plan = WorkstationPlacementSolver.findBestPlacement(
+            level, bot, Blocks.FURNACE.defaultBlockState()
+        );
+        return plan != null ? plan.placePos() : null;
     }
 
     void tickFurnaceSmelting(
@@ -236,33 +213,40 @@ final class WorkstationCraftSmeltExecutor {
                 host.abortCurrentProject(bot, "no_furnace_in_inventory", true);
                 return;
             }
-            BlockPos spot = findAdjacentWorkstationSpot(level, bot);
-            if (spot == null) {
-                if (++furnaceNoSiteTicks > 40) {
+            WorkstationPlacementSolver.PlacementPlan plan = WorkstationPlacementSolver.findBestPlacement(
+                level, bot, Blocks.FURNACE.defaultBlockState()
+            );
+            if (plan == null) {
+                if (++furnaceNoSiteTicks > 140) {
                     furnaceNoSiteTicks = 0;
                     host.abortCurrentProject(bot, "cannot_place_furnace", true);
                     return;
                 }
-                BlockPos dryStep = findNearestDryFlatTile(level, bot.blockPosition(), 6);
-                if (dryStep != null) {
+                BlockPos relocateSpot = WorkstationPlacementSolver.findRelocationSite(level, bot, 8);
+                if (relocateSpot != null) {
                     host.navigateTowardGoalWithProgress(
-                        bot, moveExec, NavigationGoal.StandPoint.near(dryStep, 1.2),
+                        bot, moveExec, NavigationGoal.StandPoint.near(relocateSpot, 1.2),
                         false, true, false, 0.85, true, fallMit, arbiter
                     );
                 }
                 return;
             }
             furnaceNoSiteTicks = 0;
+            BlockPos spot = plan.placePos();
+            if (plan.needsStepAside()) {
+                if (!HomesteadPlacementUtil.ensureReachOrStepAside(bot, spot, moveExec, fallMit, arbiter)) {
+                    return;
+                }
+            }
             double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
-            if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(spot)) > reachSq) {
+            if (bot.getEyePosition().distanceToSqr(plan.hitVec()) > reachSq) {
                 host.navigateTowardGoalWithProgress(
                     bot, moveExec, NavigationGoal.StandPoint.near(spot, 1.5),
                     false, true, true, 0.88, true, fallMit, arbiter
                 );
                 return;
             }
-            BlockPos support = spot.below();
-            Vec3 hitVec = Vec3.atCenterOf(support).add(0.0, 0.5, 0.0);
+            Vec3 hitVec = plan.hitVec();
             GazeController gaze = bot.getController().getGaze();
             arbiter.submit(ChannelArbiter.Channel.LOOK, 58, 1, "place_furnace_look",
                 () -> gaze.trackPoint(bot, hitVec, 1.0f, false));

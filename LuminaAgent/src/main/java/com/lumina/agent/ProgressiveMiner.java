@@ -104,6 +104,18 @@ final class ProgressiveMiner {
         ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool,
         int forcedHotbarSlot, @Nullable Runnable onBreakCommitted
     ) {
+        return tickProgressiveMineBlock(
+            moveExec, bot, level, gaze, targetPos, arbiter, owner, autonomous,
+            autoSelectBestTool, forcedHotbarSlot, false, onBreakCommitted
+        );
+    }
+
+    boolean tickProgressiveMineBlock(
+        MovementExecutor moveExec,
+        AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
+        ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool,
+        int forcedHotbarSlot, boolean allowDestructiveOreBreak, @Nullable Runnable onBreakCommitted
+    ) {
         BlockState state = level.getBlockState(targetPos);
         if (state.isAir()) {
             if (activeMiningPos != null && activeMiningPos.equals(targetPos)) {
@@ -141,7 +153,7 @@ final class ProgressiveMiner {
         MovementPhysics.MiningOption toolOpt = autoSelectBestTool
             ? MovementPhysics.evaluateBestMiningTool(bot, level, targetPos, state)
             : null;
-        if (autonomous && toolOpt != null && !MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, toolOpt)) {
+        if (!allowDestructiveOreBreak && toolOpt != null && !MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, toolOpt)) {
             cancel(level);
             moveExec.blacklistWaypoint(targetPos, level.getGameTime() + 600L);
             return false;
@@ -165,7 +177,7 @@ final class ProgressiveMiner {
                         return;
                     }
                     MovementPhysics.MiningOption l1Fallback = MovementPhysics.evaluateBestHotbarMiningTool(bot, level, targetPos, state);
-                    if (autonomous && !MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, l1Fallback)) {
+                    if (!allowDestructiveOreBreak && !MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, l1Fallback)) {
                         cancel(level);
                         return;
                     }

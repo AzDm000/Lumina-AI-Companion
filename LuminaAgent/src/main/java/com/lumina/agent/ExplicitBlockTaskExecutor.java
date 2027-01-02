@@ -40,6 +40,7 @@ final class ExplicitBlockTaskExecutor {
     @Nullable private String blockTaskItem;
     private String blockTaskReason = "";
     private String blockTaskRequester = "";
+    private boolean blockTaskForce = false;
     private int blockTaskNoProgressTicks = 0;
     private double blockTaskBestDistSq = Double.POSITIVE_INFINITY;
     private long lastLocalTrapCheckMs = 0L;
@@ -68,10 +69,15 @@ final class ExplicitBlockTaskExecutor {
     }
 
     int setBreakBlock(BlockPos pos, String reason, String requester) {
+        return setBreakBlock(pos, reason, requester, false);
+    }
+
+    int setBreakBlock(BlockPos pos, String reason, String requester, boolean force) {
         return enqueueBlockAction(new AgentController.QueuedBlockAction(
             AgentController.BlockTaskType.BREAK_BLOCK, pos.immutable(), null,
             reason != null ? reason : "break_block",
-            requester != null ? requester : ""
+            requester != null ? requester : "",
+            force
         ));
     }
 
@@ -121,6 +127,7 @@ final class ExplicitBlockTaskExecutor {
         this.blockTaskItem = action.itemId();
         this.blockTaskReason = action.reason();
         this.blockTaskRequester = action.requester();
+        this.blockTaskForce = action.force();
         this.blockTaskNoProgressTicks = 0;
         this.blockTaskBestDistSq = Double.POSITIVE_INFINITY;
         ctrl.getMovementExecutor().clear();
@@ -315,6 +322,21 @@ final class ExplicitBlockTaskExecutor {
             advanceOrCompleteBlockTask(false);
             return;
         }
+        // Unconditional Non-Destructive Ore Guard: even explicit Brain/player break_block MUST NOT shatter
+        // diamond/gold/emerald/redstone/iron ores with an under-tiered pickaxe unless force=true!
+        if (!blockTaskForce) {
+            MovementPhysics.MiningOption toolOpt = MovementPhysics.evaluateBestMiningTool(bot, level, blockTaskPos, state);
+            if (!MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, toolOpt)) {
+                String blkId = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+                BlockPos guarded = blockTaskPos;
+                moveExec.cancelProgressiveMining(level);
+                BridgeServer.emitActionEvent(bot, "block_break_failed",
+                    "tool_tier_insufficient: 当前镐子等级不足以安全采集 " + blkId + " (" + guarded.toShortString()
+                        + ")，已阻止毁矿；请先合成更高等级镐子或传 force=true");
+                advanceOrCompleteBlockTask(false);
+                return;
+            }
+        }
         if (!MovementExecutor.canMineFromEye(level, bot, blockTaskPos, MovementPhysics.INTERACT_REACH)) {
             BlockPos stand = hm.findAccessibleStandPosFor(level, blockTaskPos, bot.blockPosition());
             ctrl.navigateToward(NavigationGoal.InteractTarget.of(blockTaskPos, stand), true, ctrl.getBlackboard().allowHelperBlocks);
@@ -326,7 +348,9 @@ final class ExplicitBlockTaskExecutor {
             checkExplicitBlockTaskStall(level, blockTaskPos, "block_break_failed", true);
             return;
         }
-        moveExec.tickProgressiveMineBlock(bot, level, ctrl.getGaze(), blockTaskPos, arbiter, blockTaskReason, false);
+        moveExec.tickProgressiveMineBlock(
+            bot, level, ctrl.getGaze(), blockTaskPos, arbiter, blockTaskReason, false, true, -1, blockTaskForce, null
+        );
         boolean activelyMining = AgentController.isExplicitBreakActivelyProgressing(
             false, moveExec.hasRecentMiningAdvance(blockTaskPos, level.getGameTime())
         );

@@ -1009,7 +1009,10 @@ public final class HomesteadManager {
         boolean sameDim = DATA.activeSite != null
             && bot.serverLevel().dimension().location().toString().equals(DATA.activeSite.dimension);
         double distToHome = sameDim ? Math.sqrt(bot.blockPosition().distSqr(chestPos)) : 500.0;
-        double storeThreshold = computeDistanceCoupledStoreThreshold(distToHome);
+        // Couple storage threshold to real subterranean commute friction (not flat Euclidean distance!)
+        double commuteFriction = sameDim ? TechTreePlanner.estimateL3CommuteCost(bot, this) : 18.0;
+        double effectiveCommuteDist = Math.max(distToHome, commuteFriction * 35.0);
+        double storeThreshold = computeDistanceCoupledStoreThreshold(effectiveCommuteDist);
         if (fullness < storeThreshold) return false;
         Set<Integer> keepSlots = computeEssentialCarrySlots(bot);
         Inventory inv = bot.getInventory();

@@ -241,9 +241,13 @@ final class FrontierValuationService {
                     AutonomyEngine.ProjectKind.UPGRADE_HOMESTEAD, title, null, 1, uUpgrade, 0.0, 0.3);
             }
             if (hm.hasValuableSurplusWorthStoring(bot) && !needStorageExp) {
-                double uStore = 0.38 + invFullness * 0.38;
-                addCandidate(candidates, satiationMap, projectCooldownUntilMs, now, "store_surplus_l3",
-                    AutonomyEngine.ProjectKind.STORE_SURPLUS_L3, "回基地把富余物资归拢进私人仓库", null, 1, uStore, 0.0, 0.2);
+                double storeCommute = TechTreePlanner.estimateL3CommuteCost(bot, hm);
+                double uStore = computeLiveStoreSurplusUtility(level, bot, hm, invFullness, bestPickTier, totalIronAvail, storeCommute, now);
+                if (uStore >= 0.16) {
+                    addCandidate(candidates, satiationMap, projectCooldownUntilMs, now, "store_surplus_l3",
+                        AutonomyEngine.ProjectKind.STORE_SURPLUS_L3, "回基地把富余物资归拢进私人仓库", null, 1,
+                        uStore, 0.0, Math.min(6.0, 0.2 + storeCommute * 0.25));
+                }
             }
         }
 
@@ -303,9 +307,16 @@ final class FrontierValuationService {
                     case INVENTORY_SPACE -> {
                         if (hm.hasHomestead() && hm.hasValuableSurplusWorthStoring(bot) && !hm.needsStorageExpansion()
                             && candidates.stream().noneMatch(c -> "store_surplus_l3".equals(c.id()))) {
-                            addCandidate(candidates, satiationMap, projectCooldownUntilMs, now, "store_surplus_l3",
-                                AutonomyEngine.ProjectKind.STORE_SURPLUS_L3, "下矿前先回基地腾空背包", null, 1,
-                                Math.min(0.86, 0.45 + prepBoost), 0.0, 0.2);
+                            double storeCommute = TechTreePlanner.estimateL3CommuteCost(bot, hm);
+                            double uStoreBase = computeLiveStoreSurplusUtility(
+                                level, bot, hm, invFullness, bestPickTier, totalIronAvail, storeCommute, now
+                            );
+                            double uStorePrep = Math.min(0.84, uStoreBase + prepBoost * computeCommuteDiscountFactor(storeCommute));
+                            if (uStorePrep >= 0.18) {
+                                addCandidate(candidates, satiationMap, projectCooldownUntilMs, now, "store_surplus_l3",
+                                    AutonomyEngine.ProjectKind.STORE_SURPLUS_L3, "下矿前先回基地腾空背包", null, 1,
+                                    uStorePrep, 0.0, Math.min(6.0, 0.2 + storeCommute * 0.25));
+                            }
                         }
                     }
                     default -> {}
@@ -453,6 +464,48 @@ final class FrontierValuationService {
 
     static double computeCommuteDiscountFactor(double commuteFriction) {
         return Math.exp(-Math.max(0.0, commuteFriction) / 6.0);
+    }
+
+    /**
+     * Commute-Coupled & Local-Deficit-Aware L3 Storage Utility:
+     * Prevents hiking 110m out of a deep mineral ravine to dump inventory when local iron-pick crafting,
+     * raw-food cooking, or active cavern veins have unmet value and slots remain free, while still
+     * guaranteeing a return trip once inventory is critically locked (<=1 empty slot) or near home!
+     */
+    static double computeStoreSurplusUtility(
+        double invFullness,
+        double commuteFriction,
+        int emptySlots,
+        double toolDeficit,
+        double cookDeficit,
+        boolean inActiveVein
+    ) {
+        double full = UtilityCurves.clamp01(invFullness);
+        double bagLock = UtilityCurves.logistic(4.0 - Math.max(0, emptySlots), 1.0, 1.1);
+        double commuteDiscount = computeCommuteDiscountFactor(commuteFriction);
+        double wTrip = Math.max(bagLock * 0.85, commuteDiscount * (0.45 + 0.55 * full));
+        double sLocal = (1.0 - 0.55 * UtilityCurves.clamp01(toolDeficit))
+            * (1.0 - 0.45 * UtilityCurves.clamp01(cookDeficit))
+            * (inActiveVein ? 0.65 : 1.0);
+        double raw = (0.36 + 0.40 * full) * wTrip * sLocal;
+        double criticalLockFloor = emptySlots <= 1 ? 0.48 : 0.0;
+        return UtilityCurves.clamp01(Math.max(criticalLockFloor, raw));
+    }
+
+    private static double computeLiveStoreSurplusUtility(
+        ServerLevel level, AgentPlayer bot, HomesteadManager hm,
+        double invFullness, double bestPickTier, int totalIronAvail, double commuteFriction, long now
+    ) {
+        int emptySlots = ItemValuationService.countEmptyMainSlots(bot.getInventory());
+        double toolDeficit = (bestPickTier < 3.0 && totalIronAvail >= 3) ? 1.0 : (bestPickTier < 3.0 ? 0.55 : 0.0);
+        FoodProvisioner.FoodReserveProfile fp = FoodProvisioner.analyzeInventory(level, bot);
+        double cookDeficit = (fp.rawCookableCount() >= 2 && fp.cookedNutritionTotal() < 24)
+            ? UtilityCurves.linear(24.0 - fp.cookedNutritionTotal(), 0.0, 24.0)
+            : 0.0;
+        SubjectiveWorldView wv = bot.getController().getWorldView();
+        boolean sub = wv.isSubterranean(level, bot.blockPosition());
+        boolean inActiveVein = sub && wv.getTopologyGraph().computeObservedCaveScalePrior(bot.blockPosition(), true, now) >= 0.35;
+        return computeStoreSurplusUtility(invFullness, commuteFriction, emptySlots, toolDeficit, cookDeficit, inActiveVein);
     }
 
     static int countSmeltableIronCarried(Inventory inv) {

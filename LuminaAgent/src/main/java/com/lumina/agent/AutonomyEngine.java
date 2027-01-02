@@ -492,27 +492,27 @@ public final class AutonomyEngine {
         hm.tickDecay();
         hm.checkVisualBaseIntegrity(bot);
 
-        // Relocation & persisted container migrations survive combat/restarts with calm commitment priority
+        // Relocation & persisted container migrations stay inside T2b [0.36..0.50] so T1 GOTO/BLOCK & T2a cooking dominate cleanly
         if (hm.isRelocating()) {
-            return UtilityCurves.clamp01(0.48 + 0.06 * UtilityCurves.clamp01(hm.getSiteInsecurity()));
+            return UtilityCurves.clamp01(0.46 + 0.04 * UtilityCurves.clamp01(hm.getSiteInsecurity()));
         }
         if (hm.hasPendingContainerMigration()) {
-            return 0.48;
+            return 0.47;
         }
 
         // Wake up cleanly if sleeping during daytime or threat
         if (bot.isSleeping()) {
-            return 0.48;
+            return 0.47;
         }
 
         // Level 4 Honest Entrapment Wait: hold safe ground quietly until rescued instead of spinning projects!
         if (isEscapeExhaustedNow()) {
-            return 0.43;
+            return 0.42;
         }
 
         // Active subterranean escape keeps calm priority momentum (geologicalDigGoal is strictly bound to activeProject!)
         if (escapeToSurfaceActive && !hasExplicitCompanionFollow) {
-            return 0.47;
+            return 0.48;
         }
 
         // Do not run off on solo cave expeditions while actively bound to a human follow command!
@@ -523,9 +523,9 @@ public final class AutonomyEngine {
 
         calmIdleTicks++;
 
-        // Active project keeps smooth momentum — skip wasted evaluateFrontier scans while already committed!
+        // Active project keeps smooth T2b momentum inside [0.40, 0.50] (hysteresis ceiling <= 0.545!)
         if (activeProject != null) {
-            return Math.max(0.42, Math.min(0.54, activeProject.utility() + 0.05));
+            return Math.max(0.40, Math.min(0.50, activeProject.utility() * 0.55 + 0.22));
         }
 
         // Resumable paused tree session, RAII replant finalizer, or active self-harvest drop sweep completes promptly!
@@ -562,7 +562,7 @@ public final class AutonomyEngine {
         }
 
         startProject(bot, top, "endogenous_top_frontier");
-        return Math.max(0.40, Math.min(0.49, top.utility() + 0.04));
+        return Math.max(0.36, Math.min(0.48, top.utility() * 0.55 + 0.18));
     }
 
     public void tickActiveAutonomy(
@@ -727,15 +727,15 @@ public final class AutonomyEngine {
                     return true;
                 }
                 if (acquired.state() != WorkstationAcquireState.READY || acquired.pos() == null) {
-                    if (workstationExecutor.incrementAndGetCraftingTableNoSiteTicks() > 40) {
+                    if (workstationExecutor.incrementAndGetCraftingTableNoSiteTicks() > 140) {
                         workstationExecutor.resetCraftingTableNoSiteTicks();
                         abortCurrentProject(bot, "crafting_table_no_valid_site:" + acquired.detail(), true);
                         return false;
                     }
-                    BlockPos dryStep = WorkstationCraftSmeltExecutor.findNearestDryFlatTile(level, bot.blockPosition(), 6);
-                    if (dryStep != null) {
+                    BlockPos relocateSpot = WorkstationPlacementSolver.findRelocationSite(level, bot, 8);
+                    if (relocateSpot != null) {
                         navigateTowardGoalWithProgress(
-                            bot, moveExec, NavigationGoal.StandPoint.near(dryStep, 1.2),
+                            bot, moveExec, NavigationGoal.StandPoint.near(relocateSpot, 1.2),
                             false, true, false, 0.85, true, fallMit, arbiter
                         );
                     }
@@ -2343,12 +2343,31 @@ public final class AutonomyEngine {
         calmIdleTicks = 30;
     }
 
+    @Nullable private String lastProjectAbortSummary = null;
+    private long lastProjectAbortMs = 0L;
+
+    @Nullable
+    public String getRecentProjectAbort(long nowMs) {
+        if (lastProjectAbortSummary == null || nowMs - lastProjectAbortMs > 60_000L) return null;
+        return lastProjectAbortSummary;
+    }
+
+    static long computeProjectAbortCooldownMs(String reason) {
+        if (reason != null && (reason.contains("cannot_place_furnace") || reason.contains("crafting_table_no_valid_site"))) {
+            return 20_000L; // Short 20s retry cooldown on steep-slope site failures instead of 240s lockout!
+        }
+        return 4 * 60_000L;
+    }
+
     void abortCurrentProject(AgentPlayer bot, String reason, boolean applyCooldown) {
         if (activeProject == null) return;
         String id = activeProject.id();
+        long nowMs = System.currentTimeMillis();
         if (applyCooldown) {
-            projectCooldownUntilMs.put(id, System.currentTimeMillis() + 4 * 60_000L);
+            projectCooldownUntilMs.put(id, nowMs + computeProjectAbortCooldownMs(reason));
         }
+        lastProjectAbortSummary = id + " (" + reason + ")";
+        lastProjectAbortMs = nowMs;
         AgentTelemetryProbe.record("AUTONOMY", "PROJECT_ABORT", 500L, "id=" + id + " reason=" + reason);
         if (bot.fishing != null) {
             bot.fishing.discard();

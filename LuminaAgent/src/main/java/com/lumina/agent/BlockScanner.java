@@ -112,12 +112,18 @@ public final class BlockScanner {
         for (int i = 0; i < limit; i++) {
             BlockPos p = matches.get(i);
             BlockState believed = wv.getBelievedState(level, p);
+            MovementPhysics.MiningOption mineOpt = MovementPhysics.evaluateBestMiningTool(bot, level, p, believed);
+            boolean canHarvest = MovementPhysics.canSafelyBreakWithoutDestroyingOre(believed, mineOpt);
             JsonObject o = new JsonObject();
             o.addProperty("block", BuiltInRegistries.BLOCK.getKey(believed.getBlock()).getPath());
             o.addProperty("x", p.getX());
             o.addProperty("y", p.getY());
             o.addProperty("z", p.getZ());
             o.addProperty("dist", Math.round(Math.sqrt(p.distSqr(center)) * 10.0) / 10.0);
+            o.addProperty("canHarvest", canHarvest);
+            if (!canHarvest) {
+                o.addProperty("needsBetterTool", true);
+            }
             arr.add(o);
         }
 

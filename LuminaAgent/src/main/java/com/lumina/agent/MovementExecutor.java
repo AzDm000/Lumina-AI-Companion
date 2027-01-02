@@ -690,8 +690,19 @@ public final class MovementExecutor {
         ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool,
         int forcedHotbarSlot, @Nullable Runnable onBreakCommitted
     ) {
+        return tickProgressiveMineBlock(
+            bot, level, gaze, targetPos, arbiter, owner, autonomous, autoSelectBestTool, forcedHotbarSlot, false, onBreakCommitted
+        );
+    }
+
+    public boolean tickProgressiveMineBlock(
+        AgentPlayer bot, ServerLevel level, GazeController gaze, BlockPos targetPos,
+        ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool,
+        int forcedHotbarSlot, boolean allowDestructiveOreBreak, @Nullable Runnable onBreakCommitted
+    ) {
         return miner.tickProgressiveMineBlock(
-            this, bot, level, gaze, targetPos, arbiter, owner, autonomous, autoSelectBestTool, forcedHotbarSlot, onBreakCommitted
+            this, bot, level, gaze, targetPos, arbiter, owner, autonomous,
+            autoSelectBestTool, forcedHotbarSlot, allowDestructiveOreBreak, onBreakCommitted
         );
     }
 

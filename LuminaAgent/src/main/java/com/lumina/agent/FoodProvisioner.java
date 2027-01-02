@@ -136,28 +136,28 @@ public final class FoodProvisioner {
         long now = System.currentTimeMillis();
         double uBest = 0.0;
 
-        // 1. Tending an active campfire or owned furnace session
+        // 1. Tending an active campfire or owned furnace session (T2a Active Maintenance: strictly > T2b AUTONOMY!)
         if (hasOngoingCookingSession(level, bot, now)) {
             double hungerUrgency = UtilityCurves.linear(20.0 - bot.getFoodData().getFoodLevel(), 0.0, 16.0);
-            uBest = Math.max(uBest, 0.39 + 0.08 * hungerUrgency);
+            uBest = Math.max(uBest, 0.56 + 0.06 * hungerUrgency);
         }
-        // 2. Cooking raw meat/fish/potato when cooked reserve isn't overflowing
+        // 2. Cooking raw meat/fish/potato when cooked reserve isn't overflowing (T2a: [0.545, 0.62])
         if (profile.rawCookableCount() > 0 && profile.cookedNutritionTotal() < 72
             && canCookNearbyOrSetupCampfire(level, bot, profile)) {
             double reserveDeficit = UtilityCurves.linear(72.0 - profile.cookedNutritionTotal(), 0.0, 72.0);
             double batchWeight = UtilityCurves.saturate(profile.rawCookableCount(), 4.0);
-            uBest = Math.max(uBest, 0.35 + 0.12 * reserveDeficit * batchWeight);
+            uBest = Math.max(uBest, 0.545 + 0.075 * reserveDeficit * batchWeight);
         }
-        // 3. Urgent hunger/low HP with zero ready cooked food
+        // 3. Urgent hunger/low HP with zero ready cooked food (T2a high: [0.58, 0.70])
         if (profile.cookedNutritionTotal() == 0 && (bot.getFoodData().getFoodLevel() <= 14 || bot.getHealth() < 15.0f)) {
             double hungerCurve = UtilityCurves.logistic(14.0 - bot.getFoodData().getFoodLevel(), 2.0, 0.45);
             double hpCurve = UtilityCurves.linear(15.0 - bot.getHealth(), 0.0, 11.0);
-            uBest = Math.max(uBest, 0.40 + 0.14 * hungerCurve + 0.08 * hpCurve);
+            uBest = Math.max(uBest, 0.58 + 0.08 * hungerCurve + 0.04 * hpCurve);
         }
         // 4. Proactive idle hunting/stockpiling when total food reserve < 40 nutrition (~5 steaks)
         if (profile.effectiveTotalReserveNutrition() < 40) {
             double gap = UtilityCurves.linear(40.0 - profile.effectiveTotalReserveNutrition(), 0.0, 40.0);
-            uBest = Math.max(uBest, 0.28 + 0.14 * gap);
+            uBest = Math.max(uBest, 0.30 + 0.14 * gap);
         }
         return UtilityCurves.clamp01(uBest);
     }
@@ -395,22 +395,37 @@ public final class FoodProvisioner {
             }
         }
 
-        // Tier 2b: Field Furnace Setup from carried Furnace/Smoker when holding raw meat/fish and safe fuel (closes cave raw-cod deadlock!)
+        // Tier 2b: Field Furnace Setup via unified 3D steep-slope WorkstationPlacementSolver + r=8 relocation fallback!
         if (furnacePos == null && profile.rawCookableCount() >= 2 && profile.cookedNutritionTotal() < 48
             && hasSafeFurnaceFuel(bot.getInventory())) {
             int carriedFurnSlot = HomesteadManager.findItemInInventory(
                 bot.getInventory(), s -> s.is(Items.FURNACE) || s.is(Items.SMOKER)
             );
             if (carriedFurnSlot >= 0) {
-                BlockPos placeSpot = AutonomyEngine.findAdjacentWorkstationSpot(level, bot);
-                if (placeSpot != null) {
+                WorkstationPlacementSolver.PlacementPlan plan = WorkstationPlacementSolver.findBestPlacement(
+                    level, bot, net.minecraft.world.level.block.Blocks.FURNACE.defaultBlockState()
+                );
+                if (plan == null) {
+                    BlockPos relocateSpot = WorkstationPlacementSolver.findRelocationSite(level, bot, 8);
+                    if (relocateSpot != null) {
+                        movementExecutor.tickNavigate(bot, NavigationGoal.StandPoint.near(relocateSpot, 1.2),
+                            false, true, false, 0.85, true, fallMitigation, arbiter);
+                        return true;
+                    }
+                } else {
+                    BlockPos placeSpot = plan.placePos();
+                    if (plan.needsStepAside()) {
+                        if (!HomesteadPlacementUtil.ensureReachOrStepAside(bot, placeSpot, movementExecutor, fallMitigation, arbiter)) {
+                            return true;
+                        }
+                    }
                     double reachSq = MovementPhysics.INTERACT_REACH * MovementPhysics.INTERACT_REACH;
-                    if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(placeSpot)) > reachSq) {
+                    if (bot.getEyePosition().distanceToSqr(plan.hitVec()) > reachSq) {
                         movementExecutor.tickNavigate(bot, NavigationGoal.StandPoint.near(placeSpot, 1.5),
                             false, true, true, 0.88, true, fallMitigation, arbiter);
                         return true;
                     }
-                    Vec3 hitVec = Vec3.atCenterOf(placeSpot.below()).add(0.0, 0.5, 0.0);
+                    Vec3 hitVec = plan.hitVec();
                     arbiter.submit(ChannelArbiter.Channel.LOOK, 62, 1, "place_cook_furnace_look",
                         () -> gaze.trackPoint(bot, hitVec, 1.0f, false));
                     arbiter.submit(ChannelArbiter.Channel.MAINHAND, 64, 2, "place_cook_furnace", true, () -> {

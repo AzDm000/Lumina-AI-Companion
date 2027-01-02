@@ -379,10 +379,10 @@ public final class WorldBeliefStore {
         BlockPos best = null;
         double bestScore = Double.POSITIVE_INFINITY;
         // Max acceptable J(w) before crafting a brand-new temporary workstation becomes cheaper than commuting back
-        double maxAcceptableCost = (kind == WorkstationKind.CRAFTING_TABLE) ? 24.0 : 48.0;
+        double maxAcceptableCost = (kind == WorkstationKind.CRAFTING_TABLE) ? 34.0 : 48.0;
 
         // 1. Episodic Recall of self-placed field workstations (zero X-Ray: bot physically placed them!)
-        double episodicRadius = Math.max(radius, kind == WorkstationKind.CRAFTING_TABLE ? 28.0 : 38.0);
+        double episodicRadius = Math.max(radius, kind == WorkstationKind.CRAFTING_TABLE ? 40.0 : 44.0);
         for (EphemeralBlockTracker.FootprintEntry fe : EphemeralBlockTracker.listTrackedWorkstations(level, origin, episodicRadius)) {
             BlockPos p = fe.pos();
             BlockState live = level.getBlockState(p);

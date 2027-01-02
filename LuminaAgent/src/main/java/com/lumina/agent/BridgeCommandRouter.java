@@ -163,7 +163,8 @@ final class BridgeCommandRouter {
             case "break_block" -> {
                 BlockPos pos = new BlockPos(BridgeJson.getInt(msg, "x", 0), BridgeJson.getInt(msg, "y", 0), BridgeJson.getInt(msg, "z", 0));
                 String requester = BridgeJson.getStr(msg, "requester", "");
-                int qSize = bot.getController().setBreakBlock(pos, BridgeJson.getStr(msg, "reason", "brain_break"), requester);
+                boolean force = BridgeJson.getBool(msg, "force", false);
+                int qSize = bot.getController().setBreakBlock(pos, BridgeJson.getStr(msg, "reason", "brain_break"), requester, force);
                 BridgeServer.bumpStateSeq();
                 BridgeServer.sendCmdResult(session, msg, true, "breaking_" + pos.toShortString() + " (queue=" + qSize + ")");
             }
