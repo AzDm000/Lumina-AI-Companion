@@ -64,12 +64,7 @@ public final class MovementExecutor {
     private int pillarTicks = 0;
     private int pillarAimWaitTicks = 0;
 
-    @Nullable private BlockPos activeMiningPos = null;
-    private int activeMiningEntityId = -1;
-    private float miningProgress = 0.0f;
-    private int lastCrackStage = -1;
-    @Nullable private BlockPos lastMiningAdvancePos = null;
-    private long lastMiningAdvanceTick = Long.MIN_VALUE;
+    private final ProgressiveMiner miner = new ProgressiveMiner();
 
     private final Map<BlockPos, Long> failedWaypoints = new ConcurrentHashMap<>();
 
@@ -83,9 +78,7 @@ public final class MovementExecutor {
     private int macroDetourSign = 1;
 
     public void clear() {
-        cancelProgressiveMining(null);
-        lastMiningAdvancePos = null;
-        lastMiningAdvanceTick = Long.MIN_VALUE;
+        miner.resetAll(null);
         clearPathOnly();
         macroTrackedDest = null;
         macroBestDistToDest = Double.MAX_VALUE;
@@ -122,14 +115,7 @@ public final class MovementExecutor {
     }
 
     public void cancelProgressiveMining(@Nullable ServerLevel level) {
-        if (activeMiningPos != null && level != null) {
-            int entityId = activeMiningEntityId >= 0 ? activeMiningEntityId : 1938471;
-            level.destroyBlockProgress(entityId, activeMiningPos, -1);
-        }
-        activeMiningPos = null;
-        activeMiningEntityId = -1;
-        miningProgress = 0.0f;
-        lastCrackStage = -1;
+        miner.cancel(level);
     }
 
     @Nullable
@@ -138,12 +124,12 @@ public final class MovementExecutor {
     }
 
     public boolean isMiningBlock() {
-        return activeMiningPos != null;
+        return miner.isMiningBlock();
     }
 
     @Nullable
     public BlockPos getActiveMiningPos() {
-        return activeMiningPos;
+        return miner.getActiveMiningPos();
     }
 
     /**
@@ -152,32 +138,23 @@ public final class MovementExecutor {
      * occluded/unbreakable/gaze-stalled no-op calls).
      */
     public boolean hasRecentMiningAdvance(@Nullable BlockPos targetPos, long currentGameTime) {
-        return isMiningAdvanceRecent(lastMiningAdvancePos, lastMiningAdvanceTick, targetPos, currentGameTime);
+        return miner.hasRecentMiningAdvance(targetPos, currentGameTime);
     }
 
     static boolean isMiningAdvanceRecent(
         @Nullable BlockPos lastAdvancePos, long lastAdvanceTick,
         @Nullable BlockPos targetPos, long currentGameTime
     ) {
-        return targetPos != null
-            && targetPos.equals(lastAdvancePos)
-            && lastAdvanceTick >= 0L
-            && currentGameTime >= lastAdvanceTick
-            && (currentGameTime - lastAdvanceTick) <= 2L;
+        return ProgressiveMiner.isMiningAdvanceRecent(lastAdvancePos, lastAdvanceTick, targetPos, currentGameTime);
     }
 
     public float getRemainingMineSeconds(AgentPlayer bot) {
-        if (activeMiningPos == null) return 0.0f;
-        BlockState st = bot.serverLevel().getBlockState(activeMiningPos);
-        if (st.isAir()) return 0.0f;
-        float perTick = Math.max(0.005f, st.getDestroyProgress(bot, bot.serverLevel(), activeMiningPos));
-        float remTicks = Math.max(0.0f, (1.0f - miningProgress) / perTick);
-        return remTicks / 20.0f;
+        return miner.getRemainingMineSeconds(bot);
     }
 
     public boolean isActionLocked(AgentPlayer bot, FallMitigation fallMitigation) {
         if (fallMitigation.isBusy()) return true;
-        if (parkourPhase != ParkourPhase.NONE || pillaringMidair || activeMiningPos != null) return true;
+        if (parkourPhase != ParkourPhase.NONE || pillaringMidair || miner.isMiningBlock()) return true;
         if (!bot.onGround() && pathIndex < path.size()) {
             Pathfinder.StepType t = path.get(pathIndex).type();
             return t == Pathfinder.StepType.SPRINT_JUMP
@@ -392,7 +369,7 @@ public final class MovementExecutor {
                     macroDetourTicks = 0;
                 }
             }
-        } else if (curDestDist > 16.0 && activeMiningPos == null && ++macroStagnantTicks >= 140) {
+        } else if (curDestDist > 16.0 && !miner.isMiningBlock() && ++macroStagnantTicks >= 140) {
             BlockPos detour = wv.isSubterranean(level, bot.blockPosition())
                 ? selectSubterraneanPortalWaypoint(level, bot, allowMine)
                 : pickMacroDetourWaypoint(level, bot, dest, macroDetourSign);
@@ -463,7 +440,7 @@ public final class MovementExecutor {
                 // across its full search horizon, we are provably trapped in a non-convex pocket -> immediately
                 // escalate to Layer-2 Topological Portal Routing (skipping nearby <=10m InteractTargets like ceiling ores!).
                 boolean nearbyInteractGoal = (navGoal instanceof NavigationGoal.InteractTarget) && curDestDist <= 10.0;
-                if (macroDetourGoal == null && activeMiningPos == null && !nearbyInteractGoal) {
+                if (macroDetourGoal == null && !miner.isMiningBlock() && !nearbyInteractGoal) {
                     double pathEndDist = nextPath.isEmpty()
                         ? curDestDist
                         : Vec3.atBottomCenterOf(nextPath.get(nextPath.size() - 1).pos()).distanceTo(Vec3.atBottomCenterOf(dest));
@@ -546,7 +523,7 @@ public final class MovementExecutor {
                 && navGoal.isSatisfiedByBot(level, bot);
         }
 
-        if (hasRecentMiningAdvance(activeMiningPos, level.getGameTime())
+        if (hasRecentMiningAdvance(miner.getActiveMiningPos(), level.getGameTime())
             || bot.position().distanceToSqr(lastProgressPos) > 0.035) {
             lastProgressPos = bot.position();
             stepStuckTicks = 0;
@@ -616,20 +593,14 @@ public final class MovementExecutor {
         net.minecraft.world.level.BlockGetter level, Vec3 eye, BlockPos targetPos, double maxReach,
         @Nullable net.minecraft.world.entity.Entity ctxEntity
     ) {
-        if (level == null || eye == null || targetPos == null) return false;
-        if (BlockPos.containing(eye).equals(targetPos)) return true;
-        var ctx = ctxEntity != null
-            ? net.minecraft.world.phys.shapes.CollisionContext.of(ctxEntity)
-            : net.minecraft.world.phys.shapes.CollisionContext.empty();
-        return WorkstationSession.raycastBlockHitFromEye(level, eye, targetPos, maxReach, null, ctx) != null;
+        return ProgressiveMiner.hasMiningLineOfSight(level, eye, targetPos, maxReach, ctxEntity);
     }
 
     /** Single canonical outer mining/interaction reachability gate shared by all controllers and sessions. */
     public static boolean canMineFromEye(
         net.minecraft.world.level.BlockGetter level, AgentPlayer bot, BlockPos targetPos, double maxReach
     ) {
-        if (level == null || bot == null || targetPos == null) return false;
-        return hasMiningLineOfSight(level, bot.getEyePosition(), targetPos, maxReach, bot);
+        return ProgressiveMiner.canMineFromEye(level, bot, targetPos, maxReach);
     }
 
     public boolean tickProgressiveMineBlock(
@@ -637,165 +608,9 @@ public final class MovementExecutor {
         ChannelArbiter arbiter, String owner, boolean autonomous, boolean autoSelectBestTool,
         int forcedHotbarSlot, @Nullable Runnable onBreakCommitted
     ) {
-        BlockState state = level.getBlockState(targetPos);
-        if (state.isAir()) {
-            if (activeMiningPos != null && activeMiningPos.equals(targetPos)) {
-                level.destroyBlockProgress(bot.getId(), targetPos, -1);
-                activeMiningPos = null;
-                miningProgress = 0.0f;
-                lastCrackStage = -1;
-            }
-            return true;
-        }
-        if (autonomous && SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, targetPos, state)) {
-            cancelProgressiveMining(level);
-            blacklistWaypoint(targetPos, level.getGameTime() + 600L);
-            return false;
-        }
-        // Physical Zero-Through-Wall Mining Invariant: NEVER destroy a block occluded behind another solid block!
-        BlockHitResult losHit = BlockPos.containing(bot.getEyePosition()).equals(targetPos)
-            ? null
-            : WorkstationSession.raycastBlockHit(level, bot, targetPos, MovementPhysics.BLOCK_INTERACT_REACH);
-        if (!BlockPos.containing(bot.getEyePosition()).equals(targetPos) && losHit == null) {
-            cancelProgressiveMining(level);
-            blacklistWaypoint(targetPos, level.getGameTime() + 120L);
-            return false;
-        }
-
-        if (activeMiningPos == null || !activeMiningPos.equals(targetPos)) {
-            if (activeMiningPos != null) {
-                level.destroyBlockProgress(bot.getId(), activeMiningPos, -1);
-            }
-            activeMiningPos = targetPos.immutable();
-            activeMiningEntityId = bot.getId();
-            miningProgress = 0.0f;
-            lastCrackStage = -1;
-        }
-
-        MovementPhysics.MiningOption toolOpt = autoSelectBestTool
-            ? MovementPhysics.evaluateBestMiningTool(bot, level, targetPos, state)
-            : null;
-        if (autonomous && toolOpt != null && !MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, toolOpt)) {
-            cancelProgressiveMining(level);
-            blacklistWaypoint(targetPos, level.getGameTime() + 600L);
-            return false;
-        }
-        Vec3 hitCenter = losHit != null ? losHit.getLocation() : Vec3.atCenterOf(targetPos);
-
-        dispatch(arbiter, ChannelArbiter.Channel.LOOK, 78, 1, owner,
-            () -> gaze.trackPoint(bot, hitCenter, 1.05f, false));
-        dispatch(arbiter, ChannelArbiter.Channel.MAINHAND, 78, 1, owner, false, () -> {
-            if (!GazeController.isLookAligned(bot, hitCenter, 26.0f)) {
-                return; // Wait for smooth spring gaze to turn onto the block before swinging pickaxe
-            }
-            if (forcedHotbarSlot >= 0 && forcedHotbarSlot < 9) {
-                bot.getInventory().selected = forcedHotbarSlot;
-            } else if (toolOpt != null && toolOpt.bestToolSlot() >= 0) {
-                int slot = toolOpt.bestToolSlot();
-                if (slot >= 9) {
-                    // Abolish 0-tick WORLD L2 swap: request real safe-window E-key fetch via LoadoutPrepPlanner!
-                    LoadoutPrepPlanner prep = bot.getController().getLoadoutPrep();
-                    prep.requestSlotFetch(slot);
-                    if (prep.isGuiOpen()) {
-                        return; // Wait cleanly while E-key GUI batch promotes the tool into hotbar 0..8!
-                    }
-                    // If unsafe combat edge blocks E-key GUI, gracefully fall back to best L1 hotbar tool (0..8)
-                    MovementPhysics.MiningOption l1Fallback = MovementPhysics.evaluateBestHotbarMiningTool(bot, level, targetPos, state);
-                    if (autonomous && !MovementPhysics.canSafelyBreakWithoutDestroyingOre(state, l1Fallback)) {
-                        cancelProgressiveMining(level);
-                        return;
-                    }
-                    slot = l1Fallback.bestToolSlot();
-                }
-                if (slot >= 0 && slot < 9) {
-                    bot.getInventory().selected = slot;
-                }
-            }
-            float delta = state.getDestroyProgress(bot, level, targetPos);
-            if (delta <= 0.0f) {
-                cancelProgressiveMining(level);
-                return;
-            }
-            bot.swing(InteractionHand.MAIN_HAND, true);
-            miningProgress += delta;
-            lastMiningAdvancePos = targetPos.immutable();
-            lastMiningAdvanceTick = level.getGameTime();
-            int stage = Math.min(9, (int) (miningProgress * 10.0f));
-            if (stage != lastCrackStage) {
-                level.destroyBlockProgress(bot.getId(), targetPos, stage);
-                lastCrackStage = stage;
-            }
-            if (miningProgress >= 1.0f) {
-                level.destroyBlockProgress(bot.getId(), targetPos, -1);
-                Block brokenBlock = state.getBlock();
-                SensitiveAuditManager.inspectBeforeBreak(level, targetPos, state, level.getBlockEntity(targetPos), owner);
-                boolean broke = bot.gameMode.destroyBlock(targetPos);
-                activeMiningPos = null;
-                activeMiningEntityId = -1;
-                miningProgress = 0.0f;
-                lastCrackStage = -1;
-
-                if (broke) {
-                    EphemeralBlockTracker.markRemoved(level, targetPos);
-                    bot.getController().getWorldView().onObservedBlockMutated(level, targetPos, true);
-                    if (autonomous && bot.getController().getWorldView().checkMiningIntrusion(level, targetPos)) {
-                        tryImmediateIntrusionPatch(bot, level, targetPos, brokenBlock);
-                    }
-                    if (onBreakCommitted != null) {
-                        onBreakCommitted.run();
-                    }
-                }
-            }
-        });
-        return false;
-    }
-
-    private void tryImmediateIntrusionPatch(AgentPlayer bot, ServerLevel level, BlockPos breachedPos, Block originalBlock) {
-        clear();
-        blacklistWaypoint(breachedPos, level.getGameTime() + 3600L);
-        // CRITICAL: Notify AutonomyEngine immediately so it blocks this heading and NEVER re-digs it!
-        bot.getController().getAutonomyEngine().onMiningIntrusionDetected(bot, breachedPos);
-
-        int patchSlot = -1;
-        var inv = bot.getInventory();
-        for (int i = 0; i < 9; i++) {
-            ItemStack st = inv.getItem(i);
-            if (!st.isEmpty() && st.getItem() instanceof BlockItem bi && bi.getBlock() == originalBlock) {
-                patchSlot = i;
-                break;
-            }
-        }
-        if (patchSlot < 0) {
-            patchSlot = MovementPhysics.selectBestBridgeBlockSlot(level, bot, breachedPos, 0.0);
-        }
-        patchSlot = TechTreePlanner.resolveOrExpandScaffoldSlot(level, bot, patchSlot, false);
-        if (patchSlot >= 9) {
-            patchSlot = HomesteadManager.promoteToHotbar(inv, patchSlot);
-        }
-        boolean patched = false;
-        if (patchSlot >= 0 && patchSlot < 9 && CompatBridge.canPlaceInClaim(bot, breachedPos)) {
-            for (Direction dir : Direction.values()) {
-                BlockPos anchor = breachedPos.relative(dir);
-                if (!level.getBlockState(anchor).getCollisionShape(level, anchor).isEmpty()) {
-                    Vec3 hitVec = Vec3.atCenterOf(anchor).add(Vec3.atLowerCornerOf(dir.getOpposite().getUnitVec3i()).scale(0.5));
-                    if (!GazeController.isLookAligned(bot, hitVec, 40.0f)) {
-                        break;
-                    }
-                    inv.selected = patchSlot;
-                    BlockHitResult hit = new BlockHitResult(hitVec, dir.getOpposite(), anchor, false);
-                    var res = bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
-                    bot.swing(InteractionHand.MAIN_HAND, true);
-                    patched = res.consumesAction();
-                    break;
-                }
-            }
-        }
-        if (bot.getController().getWorldView().shouldEmitIntrusionAlert(breachedPos, System.currentTimeMillis())) {
-            String blockName = BuiltInRegistries.BLOCK.getKey(originalBlock).getPath();
-            BridgeServer.emitActionEvent(bot, "surprise_intrusion",
-                "挖掘 " + blockName + " (" + breachedPos.toShortString() + ") 时暴露出非己方室内空间，已停止向该方向挖掘"
-                    + (patched ? "并将原位补回" : "") + "。");
-        }
+        return miner.tickProgressiveMineBlock(
+            this, bot, level, gaze, targetPos, arbiter, owner, autonomous, autoSelectBestTool, forcedHotbarSlot, onBreakCommitted
+        );
     }
 
     private void tickMineThroughStep(
