@@ -8,6 +8,7 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.vehicle.AbstractBoat;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceBlock;
@@ -253,7 +254,9 @@ public final class Pathfinder {
         private int nodeLimit;
         private int expanded = 0;
         private double goalSurf;
-        private final Map<Long, double[]> columnCache = new HashMap<>(256);
+        private record CachedColumn(int minY, int maxY, double[] surfaces) {}
+
+        private final Map<Long, CachedColumn> columnCache = new HashMap<>(256);
         private final PriorityQueue<Node> open = new PriorityQueue<>();
         private final Map<NodeKey, Double> bestG = new HashMap<>(512);
         private final Set<NodeKey> closed = new HashSet<>(512);
@@ -306,13 +309,13 @@ public final class Pathfinder {
             double h = MovementPhysics.entityHeight();
 
             double startSurf = findBestSurfaceCached(level, activeCaps.worldView(), columnCache,
-                sx, sz, startY - 1.5, startY + 1.0, startY, w, h);
+                sx, sz, startY - 1.5, startY + 1.0, startY, w, h, activeCaps.botRef());
             if (Double.isNaN(startSurf)) startSurf = startY;
 
             double queriedGoalSurf = (navGoal instanceof NavigationGoal.InteractTarget)
                 ? Double.NaN
                 : findBestSurfaceCached(level, activeCaps.worldView(), columnCache,
-                    goal.getX(), goal.getZ(), goal.getY() - 2.0, goal.getY() + 2.0, goal.getY(), w, h);
+                    goal.getX(), goal.getZ(), goal.getY() - 2.0, goal.getY() + 2.0, goal.getY(), w, h, activeCaps.botRef());
             this.goalSurf = resolveGoalSurfaceY(navGoal, queriedGoalSurf);
 
             NodeKey startKey = new NodeKey(sx, sz, quantizeY(startSurf));
@@ -593,9 +596,8 @@ public final class Pathfinder {
         return (int) Math.round(y * 16.0);
     }
 
-    private static long colKey(int x, int z, int minY, int maxY) {
-        return (((long) x & 0x3FFFFFL) << 42) | (((long) z & 0x3FFFFFL) << 20)
-            | (((long) (minY + 1024) & 0x3FFL) << 10) | ((long) (maxY + 1024) & 0x3FFL);
+    private static long colXZKey(int x, int z) {
+        return (((long) x & 0xFFFFFFFFL) << 32) | ((long) z & 0xFFFFFFFFL);
     }
 
     /** Bounded synchronous search (kept for short local probes like passive-return distance checks). */
@@ -629,7 +631,7 @@ public final class Pathfinder {
     }
 
     private static boolean expandCardinal(
-        ServerLevel level, Map<Long, double[]> cache, Node cur, MovementPhysics.SurfaceContract curContract,
+        ServerLevel level, Map<Long, IncrementalSearch.CachedColumn> cache, Node cur, MovementPhysics.SurfaceContract curContract,
         AquaticPhysics.AquaticProfile aquaticProfile,
         int nx, int nz, int dx, int dz,
         BlockPos goal, double goalSurf, Capabilities caps, Set<BlockPos> avoided,
@@ -1071,7 +1073,7 @@ public final class Pathfinder {
     }
 
     private static void expandDiagonal(
-        ServerLevel level, Map<Long, double[]> cache, Node cur, MovementPhysics.SurfaceContract curContract,
+        ServerLevel level, Map<Long, IncrementalSearch.CachedColumn> cache, Node cur, MovementPhysics.SurfaceContract curContract,
         AquaticPhysics.AquaticProfile aquaticProfile,
         int nx, int nz, int dx, int dz,
         BlockPos goal, double goalSurf, Capabilities caps, Set<BlockPos> avoided,
@@ -1083,7 +1085,7 @@ public final class Pathfinder {
         int cz = cur.key.z();
         BlockPos curBlock = BlockPos.containing(cx + 0.5, cur.surfaceY + 0.05, cz + 0.5);
         boolean curInWater = isWater(level, wv, curBlock);
-        double ny = findBestSurfaceCached(level, wv, cache, nx, nz, cur.surfaceY - 1.5, cur.surfaceY + MAX_AUTO_STEP, cur.surfaceY, w, h);
+        double ny = findBestSurfaceCached(level, wv, cache, nx, nz, cur.surfaceY - 1.5, cur.surfaceY + MAX_AUTO_STEP, cur.surfaceY, w, h, caps.botRef());
         if (Double.isNaN(ny)) return;
         double dy = ny - cur.surfaceY;
         if (dy > MAX_AUTO_STEP || dy < -1.5) return;
@@ -1111,7 +1113,7 @@ public final class Pathfinder {
             BlockPos shPos = BlockPos.containing(sh[0] + 0.5, checkY + 0.05, sh[1] + 0.5);
             if (isHazard(level, shPos) || isHazard(level, shPos.below())) return;
             if (!hasEntityClearance(level, wv, sh[0] + 0.5, checkY, sh[1] + 0.5, w, h, caps.botRef())) return;
-            double shSurf = findBestSurfaceCached(level, wv, cache, sh[0], sh[1], checkY - 3.0, checkY + 0.5, checkY, w, h);
+            double shSurf = findBestSurfaceCached(level, wv, cache, sh[0], sh[1], checkY - 3.0, checkY + 0.5, checkY, w, h, caps.botRef());
             if (Double.isNaN(shSurf)) return;
         }
 
@@ -1308,7 +1310,7 @@ public final class Pathfinder {
     }
 
     private static void expandParkour(
-        ServerLevel level, Map<Long, double[]> cache, Node cur,
+        ServerLevel level, Map<Long, IncrementalSearch.CachedColumn> cache, Node cur,
         int dx, int dz,
         BlockPos goal, double goalSurf, Capabilities caps, Set<BlockPos> avoided,
         double w, double h, double maxJumpUp, double jumpApex,
@@ -1339,7 +1341,7 @@ public final class Pathfinder {
             }
             if (!checkedRunup) {
                 double backSurf = findBestSurfaceCached(level, wv, cache, cx - dx, cz - dz,
-                    cur.surfaceY - 0.5, cur.surfaceY + 0.5, cur.surfaceY, w, h);
+                    cur.surfaceY - 0.5, cur.surfaceY + 0.5, cur.surfaceY, w, h, caps.botRef());
                 hasRunup = !Double.isNaN(backSurf) && Math.abs(backSurf - cur.surfaceY) <= 0.5;
                 checkedRunup = true;
             }
@@ -1467,12 +1469,21 @@ public final class Pathfinder {
 
     // ===== Clearance-Verified Column Surface Sampling =====
 
+    /** Unified per-(x,z) column surface cache (expands vertical span on demand with +-4 padding to eliminate rescan churn). */
     private static double[] sampleColumnCached(
-        ServerLevel level, @Nullable SubjectiveWorldView wv, Map<Long, double[]> cache,
+        ServerLevel level, @Nullable SubjectiveWorldView wv, Map<Long, IncrementalSearch.CachedColumn> cache,
         int x, int z, int minY, int maxY, @Nullable AgentPlayer bot
     ) {
-        long k = colKey(x, z, minY, maxY);
-        return cache.computeIfAbsent(k, ignored -> sampleColumnSurfaces(level, wv, x, z, minY, maxY, bot));
+        long k = colXZKey(x, z);
+        IncrementalSearch.CachedColumn existing = cache.get(k);
+        if (existing != null && minY >= existing.minY() && maxY <= existing.maxY()) {
+            return existing.surfaces();
+        }
+        int newMin = existing != null ? Math.min(existing.minY(), minY - 4) : (minY - 4);
+        int newMax = existing != null ? Math.max(existing.maxY(), maxY + 4) : (maxY + 4);
+        double[] sampled = sampleColumnSurfaces(level, wv, x, z, newMin, newMax, bot);
+        cache.put(k, new IncrementalSearch.CachedColumn(newMin, newMax, sampled));
+        return sampled;
     }
 
     /**
@@ -1480,15 +1491,15 @@ public final class Pathfinder {
      * so buried floors beneath stacked half-slabs are NEVER mistaken for walkable surfaces!
      */
     private static double findBestSurfaceCached(
-        ServerLevel level, @Nullable SubjectiveWorldView wv, Map<Long, double[]> cache,
-        int x, int z, double minY, double maxY, double refY, double w, double h
+        ServerLevel level, @Nullable SubjectiveWorldView wv, Map<Long, IncrementalSearch.CachedColumn> cache,
+        int x, int z, double minY, double maxY, double refY, double w, double h, @Nullable AgentPlayer bot
     ) {
-        double[] surfs = sampleColumnCached(level, wv, cache, x, z, (int) Math.floor(minY) - 1, (int) Math.ceil(maxY) + 1, null);
+        double[] surfs = sampleColumnCached(level, wv, cache, x, z, (int) Math.floor(minY) - 1, (int) Math.ceil(maxY) + 1, bot);
         double best = Double.NaN;
         double bestDiff = Double.POSITIVE_INFINITY;
         for (double s : surfs) {
             if (s < minY || s > maxY) continue;
-            if (!hasEntityClearance(level, wv, x + 0.5, s, z + 0.5, w, h, null)) continue;
+            if (!hasEntityClearance(level, wv, x + 0.5, s, z + 0.5, w, h, bot)) continue;
             double diff = Math.abs(s - refY);
             if (diff < bestDiff) {
                 bestDiff = diff;
@@ -1541,6 +1552,10 @@ public final class Pathfinder {
 
             VoxelShape shape = st.getCollisionShape(level, mp);
             if (shape.isEmpty()) continue;
+            if (Block.isShapeFullBlock(shape)) {
+                addUniqueSurface(out, y + 1.0);
+                continue;
+            }
             for (AABB box : shape.toAabbs()) {
                 double spanX = box.maxX - box.minX;
                 double spanZ = box.maxZ - box.minZ;
@@ -1626,6 +1641,15 @@ public final class Pathfinder {
                     if (isHandOpenableTrapdoor(state) && state.getValue(TrapDoorBlock.OPEN)) continue;
                     VoxelShape shape = state.getCollisionShape(level, mp);
                     if (shape.isEmpty()) continue;
+                    // Fast-path full cubes: avoids allocating ArrayList<AABB> + bb.move() on >90% of terrain blocks!
+                    if (Block.isShapeFullBlock(shape)) {
+                        if (entityBox.minX < x + 1.0 && entityBox.maxX > x
+                            && entityBox.minY < y + 1.0 && entityBox.maxY > y
+                            && entityBox.minZ < z + 1.0 && entityBox.maxZ > z) {
+                            return false;
+                        }
+                        continue;
+                    }
                     for (AABB bb : shape.toAabbs()) {
                         if (bb.move(x, y, z).intersects(entityBox)) return false;
                     }
@@ -1657,9 +1681,7 @@ public final class Pathfinder {
         if (Double.isNaN(surf)) return false;
         BlockPos support = BlockPos.containing(pos.getX() + 0.5, surf - 0.08, pos.getZ() + 0.5);
         MovementPhysics.SurfaceContract c = MovementPhysics.profileSupportSurface(level, support, level.getBlockState(support), null);
-        if (c.isTransient()) return false; // Never treat a collapsing Big Dripleaf as a stationary standable spot!
-        return hasEntityClearance(level, pos.getX() + 0.5, surf, pos.getZ() + 0.5,
-            MovementPhysics.entityWidth(), MovementPhysics.entityHeight());
+        return !c.isTransient(); // findBestSurfaceInColumn already verified hasEntityClearance!
     }
 
     public static boolean isTallBarrier(ServerLevel level, BlockPos pos) {

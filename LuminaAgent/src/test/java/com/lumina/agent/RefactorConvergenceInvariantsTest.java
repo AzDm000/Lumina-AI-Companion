@@ -1433,4 +1433,25 @@ class RefactorConvergenceInvariantsTest {
         assertEquals("mid_owner", ran[0],
             "Preempting high_short_lock(1t) must NOT inherit low_long_lock's 8-tick lock duration");
     }
+
+    @Test
+    void round3TpsBackoffAndFishingNegativeCacheInvariants() {
+        // 1. Exponential empty-repath backoff prevents 20Hz unreachable A* storm
+        assertEquals(20, MovementExecutor.computeEmptyRepathBackoffTicks(1));
+        assertEquals(40, MovementExecutor.computeEmptyRepathBackoffTicks(2));
+        assertEquals(80, MovementExecutor.computeEmptyRepathBackoffTicks(3));
+        assertEquals(80, MovementExecutor.computeEmptyRepathBackoffTicks(10));
+
+        // 2. FishingSession negative-cache TTL: null spot in cave MUST NOT rescan before 12s if bot stayed nearby!
+        BlockPos cavePos = new BlockPos(-29, -30, 240);
+        long t0 = 1_000_000L;
+        assertTrue(FishingSession.shouldRescanFishingSpot(0L, null, null, cavePos, t0),
+            "Initial unsearched state must scan once");
+        assertFalse(FishingSession.shouldRescanFishingSpot(t0, cavePos, null, cavePos.offset(2, 0, 1), t0 + 2_000L),
+            "Null fishing spot in cave must honor 12s negative cache instead of rescanning 57x57 every 2s!");
+        assertTrue(FishingSession.shouldRescanFishingSpot(t0, cavePos, null, cavePos.offset(20, 0, 0), t0 + 2_000L),
+            "Moving >16m away from last scan origin must refresh fishing spot scan");
+        assertTrue(FishingSession.shouldRescanFishingSpot(t0, cavePos, null, cavePos, t0 + 12_500L),
+            "Expired 12s TTL must refresh fishing spot scan");
+    }
 }

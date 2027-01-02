@@ -13,6 +13,7 @@ import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.context.DirectionalPlaceContext;
@@ -35,6 +36,9 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Engine-Polymorphic Minecraft 1.21.4 Physics, Surface Spatiotemporal Contracts & Material Economics.
@@ -315,9 +319,11 @@ public final class MovementPhysics {
 
         boolean inTightCrisis = bot.getController().isInTightMeleeCrisis();
         int maxSlot = inTightCrisis ? 9 : 36;
+        Set<Item> seenBlockItems = new HashSet<>();
         for (int slot = 0; slot < maxSlot; slot++) {
             ItemStack st = inv.getItem(slot);
             if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
+            if (!seenBlockItems.add(st.getItem())) continue;
             Block candidateBlock = bi.getBlock();
             if (SensitiveAuditManager.isFragileOrRedstoneFixture(candidateBlock.defaultBlockState())) continue;
 
@@ -395,9 +401,11 @@ public final class MovementPhysics {
         int maxSlot = inTightCrisis ? 9 : 36;
         int bestSlot = -1;
         double bestCost = Double.POSITIVE_INFINITY;
+        Set<Item> seenBlockItems = new HashSet<>();
         for (int slot = 0; slot < maxSlot; slot++) {
             ItemStack st = inv.getItem(slot);
             if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) continue;
+            if (!seenBlockItems.add(st.getItem())) continue;
             Block b = bi.getBlock();
             if (b instanceof FallingBlock) continue; // Sand/gravel falls into the abyss!
             BlockState def = b.defaultBlockState();
@@ -516,19 +524,35 @@ public final class MovementPhysics {
         boolean bestDrops = false;
         double bestEffectiveCost = Double.POSITIVE_INFINITY;
 
+        // Hoist potion effect lookups once per block evaluation instead of repeating up to 36 times.
+        MobEffectInstance haste = bot.getEffect(MobEffects.DIG_SPEED);
+        MobEffectInstance conduit = bot.getEffect(MobEffects.CONDUIT_POWER);
+        int hasteAmp = -1;
+        if (haste != null) hasteAmp = Math.max(hasteAmp, haste.getAmplifier());
+        if (conduit != null) hasteAmp = Math.max(hasteAmp, conduit.getAmplifier());
+        MobEffectInstance fatigue = bot.getEffect(MobEffects.DIG_SLOWDOWN);
+        int fatigueAmp = fatigue != null ? fatigue.getAmplifier() : -1;
+        boolean requiresTool = state.requiresCorrectToolForDrops();
+
         // Pure read-only destroy-progress calculation: NEVER mutates inv.selected or slot 0!
-        boolean evaluatedEmptyHand = false;
+        // Deduplicate baseline hand/non-tool slots so O(36) drops to ~3-5 real tool evaluations.
+        boolean evaluatedHotbarBaseline = false;
         for (int i = 0; i < maxSlot; i++) {
             ItemStack tool = inv.getItem(i);
-            if (tool.isEmpty()) {
-                if (evaluatedEmptyHand) continue;
-                evaluatedEmptyHand = true;
+            float speed = tool.isEmpty() ? 1.0f : tool.getDestroySpeed(state);
+            boolean correctTool = !tool.isEmpty() && tool.isCorrectToolForDrops(state);
+            boolean isBaselineHand = tool.isEmpty()
+                || (speed <= 1.0f && !correctTool && (!fragileNeedsSilk || !hasSilkTouch(tool)));
+            if (isBaselineHand) {
+                if (evaluatedHotbarBaseline && i != savedSlot) continue;
+                if (i < 9) evaluatedHotbarBaseline = true;
             }
-            float prog = computeDestroyProgressReadOnly(bot, level, pos, state, hardness, tool);
+            int eff = (speed > 1.0f && !tool.isEmpty()) ? getEnchantmentLevel(tool, Enchantments.EFFICIENCY) : 0;
+            boolean tierOk = !requiresTool || correctTool;
+            float prog = computeDryGroundedDestroyProgress(hardness, speed, eff, hasteAmp, fatigueAmp, tierOk);
             if (prog <= 1e-5f) continue;
 
             int ticks = Math.max(1, (int) Math.ceil(1.0f / prog));
-            boolean tierOk = !state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state);
             boolean drops = tierOk && (!fragileNeedsSilk || hasSilkTouch(tool));
 
             LogicalRoleCatalog.ToolWearProfile wearProfile = LogicalRoleCatalog.ToolWearProfile.fromStack(tool);
@@ -536,7 +560,7 @@ public final class MovementPhysics {
                 ticks, wearProfile, fortuneValuable, silkBeneficial, i >= 9
             );
             // Strongly prefer tools that actually yield drops when drops are required
-            if (!drops && state.requiresCorrectToolForDrops()) {
+            if (!drops && requiresTool) {
                 effCost += 250.0;
             }
             if (effCost < bestEffectiveCost) {

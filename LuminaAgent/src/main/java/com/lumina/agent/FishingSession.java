@@ -58,12 +58,24 @@ public final class FishingSession implements ExecutionSession {
         return completed;
     }
 
+    @Nullable private BlockPos lastScanOrigin = null;
+
+    /** Pure-logic negative-cache-aware TTL check: prevents 57x57 cave rescans every 2s when cachedSpot == null! */
+    static boolean shouldRescanFishingSpot(
+        long cachedAtMs, @Nullable BlockPos lastScanOrigin, @Nullable FishingSpotPair cachedSpot, BlockPos botPos, long nowMs
+    ) {
+        if (cachedAtMs == 0L || nowMs - cachedAtMs > 12_000L) return true;
+        if (lastScanOrigin != null && lastScanOrigin.distSqr(botPos) > 16.0 * 16.0) return true;
+        return cachedSpot != null && cachedSpot.shore().distSqr(botPos) > 42.0 * 42.0;
+    }
+
     @Nullable
     public FishingSpotPair getOrRefreshCachedSpot(ServerLevel level, AgentPlayer bot, long nowMs) {
-        if (nowMs - cachedAtMs > 12_000L || cachedSpot == null
-            || cachedSpot.shore().distSqr(bot.blockPosition()) > 42.0 * 42.0) {
+        BlockPos bp = bot.blockPosition();
+        if (shouldRescanFishingSpot(cachedAtMs, lastScanOrigin, cachedSpot, bp, nowMs)) {
             cachedSpot = findBestOpenWaterFishingPair(level, bot, 28);
             cachedAtMs = nowMs;
+            lastScanOrigin = bp.immutable();
         }
         return cachedSpot;
     }
@@ -181,6 +193,8 @@ public final class FishingSession implements ExecutionSession {
                 if (!bobberInWater && ++consecutiveDryMisses >= 2) {
                     shorePos = null;
                     waterPos = null;
+                    cachedSpot = null;
+                    cachedAtMs = 0L;
                     consecutiveDryMisses = 0;
                     host.abortProject(bot, "fishing_spot_obstructed", true);
                 }

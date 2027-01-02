@@ -112,6 +112,10 @@ public final class SubjectiveWorldView {
     // Coarse 4x4x4 cached anthropic potential -> packed (score * 1000) | timestamp
     private final Map<Long, Double> anthropicCache = new ConcurrentHashMap<>();
     private static final Map<Block, Double> CRAFTEDNESS_CACHE = new ConcurrentHashMap<>();
+    private static final float[] DDA_YAW_COLS = {-54.0f, -32.0f, -11.0f, 11.0f, 32.0f, 54.0f};
+    private static final float[] DDA_PITCH_ROWS = {-30.0f, -10.0f, 10.0f, 30.0f};
+    private double lastSweepX = Double.NaN, lastSweepY = Double.NaN, lastSweepZ = Double.NaN;
+    private float lastSweepYaw = Float.NaN, lastSweepPitch = Float.NaN;
     private long lastAnthropicPruneMs = 0L;
     private final Map<Long, SuspicionZone> suspicionZones = new ConcurrentHashMap<>();
     // Ecological harvest-depletion repulsion field (prevents clear-cutting local sectors!)
@@ -364,12 +368,20 @@ public final class SubjectiveWorldView {
             voxelGrid.setState(mp.getX(), mp.getY(), mp.getZ(), toGridState(classifyBlockForVoxelGrid(level, mp, level.getBlockState(mp))));
         }
 
-        // 32 amortized 3D DDA rays/tick (zero BlockPos allocation via shared MutableBlockPos)
+        // 32 amortized 3D DDA rays/tick when moving/rotating; throttled to 8 dome rays + 5Hz full sweep when stationary!
         int tickSeq = ddaTickPhase++;
         int phase = tickSeq & 3;
         float baseYaw = bot.getYRot();
         float basePitch = MthClamp(bot.getXRot(), -85.0f, 85.0f);
         Vec3 eye = bot.getEyePosition();
+        boolean stationary = Math.abs(eye.x - lastSweepX) < 0.05 && Math.abs(eye.y - lastSweepY) < 0.05
+            && Math.abs(eye.z - lastSweepZ) < 0.05
+            && Math.abs(baseYaw - lastSweepYaw) < 1.5f && Math.abs(basePitch - lastSweepPitch) < 1.5f;
+        lastSweepX = eye.x;
+        lastSweepY = eye.y;
+        lastSweepZ = eye.z;
+        lastSweepYaw = baseYaw;
+        lastSweepPitch = basePitch;
 
         LocalVoxelGrid.VoxelClassifier classifier = (wx, wy, wz) -> {
             mp.set(wx, wy, wz);
@@ -380,16 +392,16 @@ public final class SubjectiveWorldView {
         // 24 foveal/mid-FOV rays (6 yaw columns x 4 pitch rows, jittered across 4 phases -> 96 rays per 0.2s)
         double underwaterVisRange = (bot.hasEffect(net.minecraft.world.effect.MobEffects.NIGHT_VISION)
             || bot.hasEffect(net.minecraft.world.effect.MobEffects.CONDUIT_POWER)) ? 14.0 : 10.0;
-        float yawJitter = (phase - 1.5f) * 4.5f;
-        float pitchJitter = ((phase & 1) == 0 ? -3.5f : 3.5f);
-        float[] yawCols = {-54.0f, -32.0f, -11.0f, 11.0f, 32.0f, 54.0f};
-        float[] pitchRows = {-30.0f, -10.0f, 10.0f, 30.0f};
-        for (float yo : yawCols) {
-            for (float po : pitchRows) {
-                float p = MthClamp(basePitch + po + pitchJitter, -87.0f, 87.0f);
-                float y = baseYaw + yo + yawJitter;
-                Vec3 dir = Vec3.directionFromRotation(p, y);
-                voxelGrid.castRayDDA(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 15.8, underwaterVisRange, classifier);
+        if (!stationary || phase == 0) {
+            float yawJitter = (phase - 1.5f) * 4.5f;
+            float pitchJitter = ((phase & 1) == 0 ? -3.5f : 3.5f);
+            for (float yo : DDA_YAW_COLS) {
+                for (float po : DDA_PITCH_ROWS) {
+                    float p = MthClamp(basePitch + po + pitchJitter, -87.0f, 87.0f);
+                    float y = baseYaw + yo + yawJitter;
+                    Vec3 dir = Vec3.directionFromRotation(p, y);
+                    voxelGrid.castRayDDA(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 15.8, underwaterVisRange, classifier);
+                }
             }
         }
 

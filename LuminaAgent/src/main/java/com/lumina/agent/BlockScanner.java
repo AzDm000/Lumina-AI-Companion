@@ -240,7 +240,7 @@ public final class BlockScanner {
     public static BlockPos findNearestPortal(ServerLevel level, @Nullable AgentPlayer bot, BlockPos center, int radius) {
         BlockPos best = null;
         double bestDistSq = Double.MAX_VALUE;
-        int r = Math.max(4, Math.min(radius, 32));
+        int r = Math.max(4, Math.min(radius, 24));
         SubjectiveWorldView wv = bot != null ? bot.getController().getWorldView() : null;
         if (level == null || bot == null || wv == null) {
             return null;
@@ -257,7 +257,7 @@ public final class BlockScanner {
                 int wz = cz + dz;
                 if (!level.hasChunk(wx >> 4, wz >> 4)) continue;
                 int colSkyY = level.getHeight(Heightmap.Types.WORLD_SURFACE, wx, wz);
-                for (int dy = -8; dy <= 8; dy++) {
+                for (int dy = -6; dy <= 6; dy++) {
                     int wy = cy + dy;
                     if (!wv.isKnownOrOpenSky(wx, wy, wz, colSkyY)) continue;
 
@@ -286,13 +286,15 @@ public final class BlockScanner {
         return isExposedSurfaceMutable(level, wv, pos, new BlockPos.MutableBlockPos());
     }
 
+    private static final Direction[] DIRS = Direction.values();
+
     private static boolean isExposedSurfaceMutable(
         ServerLevel level, SubjectiveWorldView wv, BlockPos pos, BlockPos.MutableBlockPos nb
     ) {
         int x = pos.getX();
         int y = pos.getY();
         int z = pos.getZ();
-        for (Direction d : Direction.values()) {
+        for (Direction d : DIRS) {
             nb.set(x + d.getStepX(), y + d.getStepY(), z + d.getStepZ());
             BlockState adj = wv.getBelievedState(level, nb);
             if (adj.isAir() || adj.is(Blocks.WATER) || !adj.canOcclude()) {

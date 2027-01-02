@@ -1447,7 +1447,7 @@ public final class AgentController {
         long totalUs = (System.nanoTime() - t0Ns) / 1000L;
         AgentTelemetryProbe.recordTickTiming(
             totalUs, senseUs, sweepUs, decideUs, commitUs,
-            chosen.name(), !movementExecutor.getCurrentPath().isEmpty()
+            chosen.name(), !movementExecutor.getCurrentPath().isEmpty() || movementExecutor.hasInflightSearch()
         );
     }
 

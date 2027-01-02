@@ -50,6 +50,8 @@ public final class MovementExecutor {
     @Nullable private BlockPos activeGoal = null;
     @Nullable private Pathfinder.IncrementalSearch inflightSearch = null;
     private int repathCooldown = 0;
+    private int consecutiveEmptyRepaths = 0;
+    @Nullable private Vec3 lastEmptyRepathPos = null;
     private int stepStuckTicks = 0;
     private Vec3 lastProgressPos = Vec3.ZERO;
 
@@ -99,6 +101,8 @@ public final class MovementExecutor {
         pathIndex = 0;
         activeGoal = null;
         inflightSearch = null;
+        consecutiveEmptyRepaths = 0;
+        lastEmptyRepathPos = null;
         parkourPhase = ParkourPhase.NONE;
         pillaringMidair = false;
         pillarTicks = 0;
@@ -211,12 +215,23 @@ public final class MovementExecutor {
         return until != null && until > nowGameTick;
     }
 
+    /** True when an incremental A* search is currently running across ticks (honest SLOW_TICK telemetry). */
+    public boolean hasInflightSearch() {
+        return inflightSearch != null;
+    }
+
+    /** Exponential backoff ticks for repeated unreachable/empty A* searches: 20 -> 40 -> 80 ticks. */
+    static int computeEmptyRepathBackoffTicks(int consecutiveEmptySearches) {
+        int exp = Math.max(0, Math.min(2, consecutiveEmptySearches - 1));
+        return Math.min(80, 20 << exp);
+    }
+
     public Vec3 sampleLookaheadDir(AgentPlayer bot, BlockPos goal, boolean allowMutation, double returnProb) {
         ServerLevel level = bot.serverLevel();
         pruneFailedWaypoints(level.getGameTime());
 
         boolean goalShifted = activeGoal == null || activeGoal.distSqr(goal) > 9.0;
-        if ((path.isEmpty() || goalShifted || repathCooldown <= 0) && inflightSearch == null) {
+        if ((goalShifted || repathCooldown <= 0) && inflightSearch == null) {
             Pathfinder.Capabilities caps = Pathfinder.Capabilities.fromBot(bot, allowMutation, false, true, returnProb);
             inflightSearch = new Pathfinder.IncrementalSearch(
                 level, bot.getX(), bot.getY(), bot.getZ(), goal, 1.5, caps, failedWaypoints.keySet()
@@ -231,6 +246,12 @@ public final class MovementExecutor {
             path = inflightSearch.getResult();
             pathIndex = 0;
             inflightSearch = null;
+            if (path.isEmpty()) {
+                consecutiveEmptyRepaths++;
+                repathCooldown = computeEmptyRepathBackoffTicks(consecutiveEmptyRepaths);
+            } else {
+                consecutiveEmptyRepaths = 0;
+            }
         }
 
         if (path.isEmpty()) {
@@ -396,8 +417,14 @@ public final class MovementExecutor {
         boolean driftedOffPath = !pathEmpty
             && bot.position().distanceToSqr(Vec3.atBottomCenterOf(path.get(pathIndex).pos())) > 6.25;
 
-        // Event-driven healthy-path retention: NEVER discard a healthy path on a fixed 1.6s timer!
-        boolean needRepath = pathEmpty || goalChanged || ((approachingPartialEnd || driftedOffPath) && repathCooldown <= 0);
+        if (goalChanged || (lastEmptyRepathPos != null && bot.position().distanceToSqr(lastEmptyRepathPos) > 2.25)) {
+            consecutiveEmptyRepaths = 0;
+            lastEmptyRepathPos = null;
+            repathCooldown = 0;
+        }
+
+        // Event-driven healthy-path retention + exponential backoff on repeated unreachable searches (kills 20Hz A* storm!)
+        boolean needRepath = goalChanged || ((pathEmpty || approachingPartialEnd || driftedOffPath) && repathCooldown <= 0);
         if (needRepath && !isActionLocked(bot, fallMitigation)) {
             if (inflightSearch == null || !inflightSearch.getNavigationGoal().equals(effectiveGoal)) {
                 Pathfinder.Capabilities caps = Pathfinder.Capabilities.fromBot(bot, allowPlace, allowMine, allowParkour, returnProb);
@@ -416,7 +443,15 @@ public final class MovementExecutor {
                 boolean reachedGoal = inflightSearch.didReachGoal();
                 List<Pathfinder.PathStep> nextPath = inflightSearch.getResult();
                 inflightSearch = null;
-                repathCooldown = 20;
+                if (nextPath.isEmpty()) {
+                    consecutiveEmptyRepaths++;
+                    lastEmptyRepathPos = bot.position();
+                    repathCooldown = computeEmptyRepathBackoffTicks(consecutiveEmptyRepaths);
+                } else {
+                    consecutiveEmptyRepaths = 0;
+                    lastEmptyRepathPos = null;
+                    repathCooldown = 20;
+                }
                 stepStuckTicks = 0;
                 lastProgressPos = bot.position();
                 parkourPhase = ParkourPhase.NONE;
@@ -1135,12 +1170,11 @@ public final class MovementExecutor {
     }
 
     /** Samples local vanilla water drift velocity at the bot's feet/submerged column (zero X-Ray). */
-    private static Vec3 sampleBotFluidDrift(ServerLevel level, AgentPlayer bot) {
-        int ds = AquaticPhysics.AquaticProfile.fromBot(bot).depthStrider();
+    private static Vec3 sampleBotFluidDrift(ServerLevel level, AgentPlayer bot, int depthStrider) {
         BlockPos bp = bot.blockPosition();
-        Vec3 drift = AquaticPhysics.sampleObservedFluidDrift(level, null, bp, ds);
+        Vec3 drift = AquaticPhysics.sampleObservedFluidDrift(level, null, bp, depthStrider);
         if (drift.lengthSqr() < 1e-8) {
-            drift = AquaticPhysics.sampleObservedFluidDrift(level, null, bp.below(), ds);
+            drift = AquaticPhysics.sampleObservedFluidDrift(level, null, bp.below(), depthStrider);
         }
         return drift;
     }
@@ -1155,13 +1189,14 @@ public final class MovementExecutor {
     ) {
         ServerLevel level = bot.serverLevel();
         Vec3 delta = targetCenter.subtract(bot.position());
-        Vec3 drift = sampleBotFluidDrift(level, bot);
+        AquaticPhysics.AquaticProfile aquaProfile = AquaticPhysics.AquaticProfile.fromBot(bot);
+        Vec3 drift = sampleBotFluidDrift(level, bot, aquaProfile.depthStrider());
         double waterHeight = bot.getFluidHeight(FluidTags.WATER);
         boolean autoUpstreamSprint = AquaticPhysics.shouldAutoSprintUpstream(
             waterHeight, delta, drift, bot.getFoodData().getFoodLevel()
         );
         boolean effectiveSprint = sprint || autoUpstreamSprint;
-        double swimSpeed = AquaticPhysics.AquaticProfile.fromBot(bot).horizontalSwimBlocksPerTick(effectiveSprint);
+        double swimSpeed = aquaProfile.horizontalSwimBlocksPerTick(effectiveSprint);
         Vec3 crabDir = AquaticPhysics.computeZermeloHeading(delta, drift, swimSpeed);
 
         Vec3 lookPoint = drift.lengthSqr() > 1e-6 && crabDir.horizontalDistanceSqr() > 0.01
@@ -1194,7 +1229,8 @@ public final class MovementExecutor {
         Vec3 delta = targetCenter.subtract(bot.position());
         double dy = delta.y;
         double hDistSq = sq(delta.x) + sq(delta.z);
-        Vec3 drift = sampleBotFluidDrift(level, bot);
+        AquaticPhysics.AquaticProfile aquaProfile = AquaticPhysics.AquaticProfile.fromBot(bot);
+        Vec3 drift = sampleBotFluidDrift(level, bot, aquaProfile.depthStrider());
         boolean wantDive = dy < -0.18;
         boolean wantAscend = dy > 0.18;
         boolean steepDive = wantDive && hDistSq < 0.9;
@@ -1202,7 +1238,7 @@ public final class MovementExecutor {
             bot.getFluidHeight(FluidTags.WATER), delta, drift, bot.getFoodData().getFoodLevel()
         );
         boolean allowSprintSwim = !steepDive && hDistSq > 0.25 && (sprint || wantDive || autoUpstreamSprint);
-        double swimSpeed = AquaticPhysics.AquaticProfile.fromBot(bot).horizontalSwimBlocksPerTick(allowSprintSwim);
+        double swimSpeed = aquaProfile.horizontalSwimBlocksPerTick(allowSprintSwim);
         Vec3 crabDir = hDistSq > 0.04 ? AquaticPhysics.computeZermeloHeading(delta, drift, swimSpeed) : delta;
 
         double lookYOffset = dy < -0.25 ? 0.15 : (dy > 0.25 ? 0.85 : 0.55);
@@ -1353,11 +1389,12 @@ public final class MovementExecutor {
         ServerLevel level = bot.serverLevel();
         Vec3 delta = targetCenter.subtract(bot.position());
         double hDistSq = sq(delta.x) + sq(delta.z);
-        Vec3 drift = sampleBotFluidDrift(level, bot);
+        AquaticPhysics.AquaticProfile aquaProfile = AquaticPhysics.AquaticProfile.fromBot(bot);
+        Vec3 drift = sampleBotFluidDrift(level, bot, aquaProfile.depthStrider());
         double waterHeight = bot.getFluidHeight(FluidTags.WATER);
         boolean upstreamSprint = hDistSq > 0.49 && !bot.horizontalCollision
             && AquaticPhysics.shouldAutoSprintUpstream(waterHeight, delta, drift, bot.getFoodData().getFoodLevel());
-        double swimSpeed = AquaticPhysics.AquaticProfile.fromBot(bot).horizontalSwimBlocksPerTick(upstreamSprint);
+        double swimSpeed = aquaProfile.horizontalSwimBlocksPerTick(upstreamSprint);
         Vec3 crabDir = AquaticPhysics.computeZermeloHeading(delta, drift, swimSpeed);
 
         Vec3 lookPoint = drift.lengthSqr() > 1e-6 && crabDir.horizontalDistanceSqr() > 0.01
