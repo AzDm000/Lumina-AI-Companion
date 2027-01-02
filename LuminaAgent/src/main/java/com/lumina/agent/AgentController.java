@@ -193,29 +193,11 @@ public final class AgentController {
         }
     }
 
-    private final Deque<QueuedBlockAction> blockTaskQueue = new ArrayDeque<>(16);
-    private final DrainExhaustionGuard drainExhaustionGuard = new DrainExhaustionGuard();
-    private int completedQueuedActionsInBatch = 0;
-    private BlockTaskType blockTask = BlockTaskType.NONE;
-    @Nullable private BlockPos blockTaskPos;
-    @Nullable private String blockTaskItem;
-    private String blockTaskReason = "";
-    private String blockTaskRequester = "";
-    private int blockTaskNoProgressTicks = 0;
-    private double blockTaskBestDistSq = Double.POSITIVE_INFINITY;
-    private long lastLocalTrapCheckMs = 0L;
-    @Nullable private BlockPos cleanupTrackedPos = null;
-    private double cleanupBestDistSq = Double.POSITIVE_INFINITY;
-    private int cleanupStallTicks = 0;
-    private int pillarRemaining = 0;
-    private int pillarAirTicks = 0;
-    private int pillarStallTicks = 0;
-    private int pillarLastY = Integer.MIN_VALUE;
+    private final ExplicitBlockTaskExecutor blockTasks;
+    private final EphemeralCleanupAndBoatController cleanupAndBoat;
+    private final SurvivalReflexController survivalReflex;
+    private final IdleAmbientCoordinator idleAmbient;
     private int explicitEatRemaining = 0;
-
-    // Boat crossing lifecycle (deploy -> row -> dismount & reclaim own boat)
-    @Nullable private UUID lastOwnedBoatUuid = null;
-    private long reclaimBoatUntilMs = 0L;
 
     // Follow & pickup hysteresis
     @Nullable private UUID committedPickupUuid = null;
@@ -228,53 +210,13 @@ public final class AgentController {
     private int playerRecedingTicks = 0;
     private long lastEvasionNotifyMs = 0L;
 
-    // Idle wandering, Overworld home gravity, bucket refill & forage
-    @Nullable private BlockPos overworldFallbackAnchor = null;
-    private int awayFromHomeTicks = 0;
-    private double awayFromHomeFrac = 0.0;
     private final HomesteadManager homesteadManager;
-    @Nullable private BlockPos wanderPos = null;
-    @Nullable private UUID wanderFriendUuid = null;
-    private int wanderCooldown = 80;
-    private int wanderTimeout = 0;
-    private int sectorWanderCooldown = 500;
-    private int idleLookCooldown = 0;
-    private float idleTargetYaw = 0.0f;
-    private float idleTargetPitch = 0.0f;
-    @Nullable private BlockPos currentSearchWaypoint = null;
-    private int searchWaypointTimeout = 0;
-
-    @Nullable private BlockPos bucketRefillWaterPos = null;
-    private int bucketRefillTimeout = 0;
-    private int bucketRefillCooldown = 0;
-    @Nullable private BlockPos fireWaterPickupPos = null;
-    private int fireWaterPickupDelay = 0;
-    private int fireWaterPickupRetries = 0;
-    @Nullable private BlockPos drainSessionPos = null;
-    private int drainSessionStartFp = 0;
-
-    private int forageScanCooldown = 0;
-    @Nullable private BlockPos forageRoamPos = null;
-    private int forageRoamTimeout = 0;
     private final Map<BlockPos, Long> failedForagePositions = new ConcurrentHashMap<>();
-    private boolean needReturnHomeAfterForage = false;
-    @Nullable private BlockPos returnHomePos = null;
-    private int returnHomeTimeout = 0;
     private long lastHungryNotifyMs = 0L;
 
-    // Passive displacement & damage notification
+    // Damage notification & pickup throttle
     private final Map<UUID, Long> lastDamageNotifyMs = new ConcurrentHashMap<>();
     private int pickupCooldown = 0;
-    private Vec3 lastIdleAnchorPos = Vec3.ZERO;
-    private boolean hasIdleAnchor = false;
-    private int recentActiveTicks = 0;
-    private long lastPassiveMoveEmitMs = 0L;
-    @Nullable private Vec3 pendingPassiveOrigin = null;
-    private long pendingPassiveAtMs = 0L;
-    private double pendingPassiveDist = 0.0;
-    private String pendingPassiveCause = "";
-    private static final long PASSIVE_DAMAGE_WINDOW_MS = 4_000L;
-    private static final long PASSIVE_EMIT_COOLDOWN_MS = 20_000L;
 
     public AgentController(AgentPlayer bot) {
         this.bot = bot;
@@ -283,9 +225,14 @@ public final class AgentController {
         this.tacticalBlackboard.bindHomestead(this.homesteadManager);
         this.autonomyEngine.bindHomestead(this.homesteadManager);
         this.combat = new CombatBehavior(this, bot);
+        this.blockTasks = new ExplicitBlockTaskExecutor(this, bot);
+        this.cleanupAndBoat = new EphemeralCleanupAndBoatController(this, bot);
+        this.survivalReflex = new SurvivalReflexController(this, bot);
+        this.idleAmbient = new IdleAmbientCoordinator(this, bot);
     }
 
     public HomesteadManager getHomesteadManager() { return homesteadManager; }
+    FallMitigation getFallMitigation() { return fallMitigation; }
 
     public SubjectiveWorldView getWorldView() { return worldView; }
     public GazeController getGaze() { return gaze; }
@@ -309,7 +256,7 @@ public final class AgentController {
             ? "AUTONOMY(" + autonomyEngine.describeActiveProject() + ")"
             : activeBehavior.name();
     }
-    public int getAwayFromHomeTicks() { return awayFromHomeTicks; }
+    public int getAwayFromHomeTicks() { return idleAmbient.getAwayFromHomeTicks(); }
 
     public void onExplicitFoodConsumed() {
         if (explicitEatRemaining > 0) {
@@ -357,11 +304,7 @@ public final class AgentController {
     }
 
     public void resetIdleAnchor() {
-        hasIdleAnchor = false;
-        recentActiveTicks = 35;
-        if (HomeGravityField.OVERWORLD_DIM.equals(currentDimKey()) && overworldFallbackAnchor == null) {
-            overworldFallbackAnchor = bot.blockPosition();
-        }
+        idleAmbient.resetIdleAnchor();
     }
 
     /**
@@ -369,10 +312,7 @@ public final class AgentController {
      * Prevents passive-displacement watchdog from mistaking server teleports for hostile pushing!
      */
     public void onAuthoritativeServerTeleport() {
-        hasIdleAnchor = false;
-        pendingPassiveOrigin = null;
-        lastIdleAnchorPos = bot.position();
-        recentActiveTicks = 60;
+        idleAmbient.onAuthoritativeServerTeleport();
         movementExecutor.clear();
         AgentTelemetryProbe.record("BELIEF", "SERVER_TELEPORT_ACK", 500L,
             "pos=" + bot.blockPosition().toShortString());
@@ -603,13 +543,13 @@ public final class AgentController {
         companion.interruptTravelCast();
         autonomyEngine.onHardStop(bot);
         foodProvisioner.reset();
-        drainExhaustionGuard.clear();
+        blockTasks.clearDrainExhaustion();
         pendingUseItemAction = null;
         arbiter.reset();
         lastDamageNotifyMs.clear();
-        currentSearchWaypoint = null;
+        idleAmbient.clearSearchWaypoint();
         goalContracts.clearAll();
-        clearBlockTask();
+        blockTasks.clearBlockTask();
         explicitEatRemaining = 0;
         activeBehavior = ActiveBehavior.IDLE;
         movementExecutor.clear();
@@ -670,73 +610,23 @@ public final class AgentController {
     }
 
     public int setBreakBlock(BlockPos pos, String reason, String requester) {
-        return enqueueBlockAction(new QueuedBlockAction(
-            BlockTaskType.BREAK_BLOCK, pos.immutable(), null,
-            reason != null ? reason : "break_block",
-            requester != null ? requester : ""
-        ));
+        return blockTasks.setBreakBlock(pos, reason, requester);
     }
 
     public int setPlaceBlock(BlockPos pos, @Nullable String itemId, String reason) {
-        return enqueueBlockAction(new QueuedBlockAction(
-            BlockTaskType.PLACE_BLOCK, pos.immutable(), itemId,
-            reason != null ? reason : "place_block",
-            bb.interactPlayerName != null ? bb.interactPlayerName : ""
-        ));
+        return blockTasks.setPlaceBlock(pos, itemId, reason);
     }
 
     public int setInteractBlock(BlockPos pos, String reason) {
-        return enqueueBlockAction(new QueuedBlockAction(
-            BlockTaskType.INTERACT_BLOCK, pos.immutable(), null,
-            reason != null ? reason : "interact_block",
-            bb.interactPlayerName != null ? bb.interactPlayerName : ""
-        ));
-    }
-
-    private int enqueueBlockAction(QueuedBlockAction action) {
-        // Explicit block action supersedes any stale goto waypoint so they never fight each other
-        bb.gotoPos = null;
-        if (blockTask == action.type() && action.pos().equals(blockTaskPos)) {
-            return getPendingBlockTaskCount();
-        }
-        for (QueuedBlockAction q : blockTaskQueue) {
-            if (q.type() == action.type() && q.pos().equals(action.pos())) {
-                return getPendingBlockTaskCount();
-            }
-        }
-        if (blockTask == BlockTaskType.NONE) {
-            completedQueuedActionsInBatch = 0;
-            activateBlockAction(action);
-        } else {
-            while (blockTaskQueue.size() >= 16) {
-                blockTaskQueue.pollFirst();
-            }
-            blockTaskQueue.addLast(action);
-        }
-        return getPendingBlockTaskCount();
-    }
-
-    private void activateBlockAction(QueuedBlockAction action) {
-        this.blockTask = action.type();
-        this.blockTaskPos = action.pos();
-        this.blockTaskItem = action.itemId();
-        this.blockTaskReason = action.reason();
-        this.blockTaskRequester = action.requester();
-        this.blockTaskNoProgressTicks = 0;
-        this.blockTaskBestDistSq = Double.POSITIVE_INFINITY;
-        resetPath();
+        return blockTasks.setInteractBlock(pos, reason);
     }
 
     public int getPendingBlockTaskCount() {
-        int active = (blockTask != BlockTaskType.NONE) ? 1 : 0;
-        return active + blockTaskQueue.size();
+        return blockTasks.getPendingBlockTaskCount();
     }
 
     public String describeActiveBlockTask() {
-        if (blockTask == BlockTaskType.NONE) return "none";
-        if (blockTaskPos == null) return blockTask.name();
-        return blockTask.name() + "@" + blockTaskPos.toShortString()
-            + (blockTaskQueue.isEmpty() ? "" : " (+" + blockTaskQueue.size() + " queued)");
+        return blockTasks.describeActiveBlockTask();
     }
 
     /**
@@ -755,15 +645,7 @@ public final class AgentController {
     }
 
     public void setPillarUp(int height, @Nullable String itemId, String reason) {
-        if (bot.isPassenger()) bot.stopRiding();
-        this.blockTask = BlockTaskType.PILLAR_UP;
-        this.pillarRemaining = Math.max(1, Math.min(height, 16));
-        this.blockTaskItem = itemId;
-        this.blockTaskReason = reason != null ? reason : "pillar_up";
-        this.pillarAirTicks = 0;
-        this.pillarStallTicks = 0;
-        this.pillarLastY = bot.blockPosition().getY();
-        clearInputs();
+        blockTasks.setPillarUp(height, itemId, reason);
     }
 
     public boolean rideEntity(Entity vehicle) {
@@ -785,17 +667,7 @@ public final class AgentController {
         workstationSession.cancelIfOpen(bot);
         companion.interruptTravelCast();
 
-        if (pendingPassiveOrigin != null && (now - pendingPassiveAtMs) <= PASSIVE_DAMAGE_WINDOW_MS
-            && (now - lastPassiveMoveEmitMs) > PASSIVE_EMIT_COOLDOWN_MS) {
-            lastPassiveMoveEmitMs = now;
-            String cause = pendingPassiveCause;
-            double dist = pendingPassiveDist;
-            pendingPassiveOrigin = null;
-            BridgeServer.emitActionEvent(bot, "passive_move",
-                String.format("被动位移 %.1f 格（原因:%s）后受到伤害（%s, %.1f 点），现位于 (%d,%d,%d)",
-                    dist, cause, damageType, amount,
-                    bot.blockPosition().getX(), bot.blockPosition().getY(), bot.blockPosition().getZ()));
-        }
+        idleAmbient.onDamagedPassiveCheck(damageType, amount, now);
 
         if (tacticalBlackboard.consumeUnseenHarassmentAlert(now)) {
             BridgeServer.emitActionEvent(bot, "unseen_harassment",
@@ -828,13 +700,11 @@ public final class AgentController {
         arbiter.beginTick();
         flushSpeechBufferIfSafe();
         companion.updateMoodWanderlust(bot);
-        tickHomeGravity();
+        idleAmbient.tickHomeGravity(activeBehavior, recentCombatTicks);
         pruneOldThreats();
 
         long now = System.currentTimeMillis();
-        if (pendingPassiveOrigin != null && (now - pendingPassiveAtMs) > PASSIVE_DAMAGE_WINDOW_MS) {
-            pendingPassiveOrigin = null;
-        }
+        idleAmbient.expirePendingPassiveOrigin(now);
 
         // 1. Sensory Gateway & Subjective World View FOV Sweep
         long tSenseStart = System.nanoTime();
@@ -885,8 +755,7 @@ public final class AgentController {
 
         combat.tickTimers();
         foodProvisioner.tickCooldowns();
-        if (bucketRefillCooldown > 0) bucketRefillCooldown--;
-        if (forageScanCooldown > 0) forageScanCooldown--;
+        idleAmbient.decrementCooldowns();
         if (recentCombatTicks > 0) recentCombatTicks--;
 
         if (bb.primaryIntent == AgentBlackboard.PrimaryIntent.INTERACT_WITH_PLAYER
@@ -900,9 +769,9 @@ public final class AgentController {
 
         // 3. Submit Emergency Survival Reflexes into ChannelArbiter (NEVER early-returns before commit()!)
         fallMitigation.tick(bot, arbiter, gaze);
-        tickFireEscapeWaterPickup(arbiter);
+        cleanupAndBoat.tickFireEscapeWaterPickup(arbiter);
         tickPendingUseItemAction(arbiter);
-        submitSurvivalReflexIntents();
+        survivalReflex.submitSurvivalReflexIntents(cleanupAndBoat, arbiter);
         companion.tickTravelCast(bot, arbiter);
         tickCalloutVisualSweep(arbiter);
         if (pendingRequestedLookPoint != null && pendingRequestedLookTicks > 0) {
@@ -914,9 +783,7 @@ public final class AgentController {
         }
 
         // Next-Best-View (NBV) Active Perception Gaze Driver:
-        // In caves/shafts/enclosed spaces with high Optical Frontier gain, calmly sweep GazeController toward
-        // the highest information-gain direction (low priority 42 -> never interrupts combat, mining, or parkour!).
-        submitNbvActiveGazeIntent();
+        survivalReflex.submitNbvActiveGazeIntent(recentCombatTicks, arbiter);
 
         // Reset single exclusive ScreenMode per-tick lease before any planner or behavior runs
         workstationSession.beginTick();
@@ -959,7 +826,7 @@ public final class AgentController {
                 Vec3 destVec = Vec3.atCenterOf(waterDest);
                 arbiter.submit(ChannelArbiter.Channel.LOOK, 74, 0, "boat_look",
                     () -> gaze.trackPoint(bot, destVec, 0.70f, false));
-                arbiter.submit(ChannelArbiter.Channel.MOVE, 75, 1, "boat_drive", () -> tickBoatDrive(boat, waterDest));
+                arbiter.submit(ChannelArbiter.Channel.MOVE, 75, 1, "boat_drive", () -> cleanupAndBoat.tickBoatDrive(boat, waterDest));
                 workstationSession.reconcileEndOfTick(bot, loadoutPrep);
                 arbiter.commit();
                 return;
@@ -967,9 +834,9 @@ public final class AgentController {
         }
 
         // Boat reclaim after shoreline dismount (only when safe and inventory has space)
-        tickBoatReclaim();
+        cleanupAndBoat.tickBoatReclaim(arbiter);
 
-        if (bot.isPassenger() && bb.gotoPos == null && bb.explicitAttackUuid == null && blockTask == BlockTaskType.NONE) {
+        if (bot.isPassenger() && bb.gotoPos == null && bb.explicitAttackUuid == null && blockTasks.getBlockTaskType() == BlockTaskType.NONE) {
             activeBehavior = ActiveBehavior.IDLE;
             Vec3 gazeTarget = companion.computeSaliencyGazePoint(bot, tacticalBlackboard, companionPartner);
             if (gazeTarget != null) {
@@ -1167,20 +1034,22 @@ public final class AgentController {
         }
 
         // C. Explicit Block / Mining / Pillar Task with Proper Player-Command Priority + Hyperbolic Finish Boost
-        if (blockTask != BlockTaskType.NONE) {
+        BlockTaskType curBlockTask = blockTasks.getBlockTaskType();
+        if (curBlockTask != BlockTaskType.NONE) {
             double uTask;
-            if (blockTask == BlockTaskType.PILLAR_UP) {
+            if (curBlockTask == BlockTaskType.PILLAR_UP) {
                 uTask = 0.92;
             } else {
                 double remSec = movementExecutor.isMiningBlock() ? movementExecutor.getRemainingMineSeconds(bot) : 1.5;
+                String req = blockTasks.getBlockTaskRequester();
                 double socialMult = tacticalBlackboard.getSocialUtilityMultiplier(
-                    !blockTaskRequester.isBlank() ? blockTaskRequester : bb.interactPlayerName
+                    !req.isBlank() ? req : bb.interactPlayerName
                 );
                 uTask = computeExplicitBlockTaskUtility(remSec, socialMult, survivalBarrier, bb.wTask);
             }
             if (uTask > bestUtility) {
                 bestUtility = uTask;
-                chosen = switch (blockTask) {
+                chosen = switch (curBlockTask) {
                     case PILLAR_UP -> ActiveBehavior.PILLAR_UP;
                     case BREAK_BLOCK -> ActiveBehavior.BREAK_BLOCK;
                     case PLACE_BLOCK -> ActiveBehavior.PLACE_BLOCK;
@@ -1381,15 +1250,7 @@ public final class AgentController {
             movementExecutor.cancelProgressiveMining(bot.serverLevel());
         }
 
-        if (chosen != ActiveBehavior.IDLE) {
-            hasIdleAnchor = false;
-            recentActiveTicks = 35;
-            wanderPos = null;
-            wanderFriendUuid = null;
-        } else if (recentActiveTicks > 0) {
-            recentActiveTicks--;
-            hasIdleAnchor = false;
-        }
+        idleAmbient.onBehaviorChosen(chosen);
 
         // =========================================================================================
         // 5. Phase 1 Intent Submission -> Phase 2 Deterministic ChannelArbiter Commit
@@ -1400,10 +1261,11 @@ public final class AgentController {
 
         // Notice: if BREAK_BLOCK outbid COMBAT on MAINHAND+LOOK for the final 0.5s of mining a friend's ore,
         // we STILL let MOVE evade away from the approaching mob around the ore block!
+        BlockPos curTaskPos = blockTasks.getBlockTaskPos();
         if (chosen == ActiveBehavior.BREAK_BLOCK && bestCombatTarget != null && bot.distanceTo(bestCombatTarget) < 5.5) {
             Vec3 awayFromMob = bot.position().subtract(bestCombatTarget.position());
-            if (awayFromMob.horizontalDistanceSqr() > 0.01 && blockTaskPos != null
-                && bot.getEyePosition().distanceTo(Vec3.atCenterOf(blockTaskPos)) <= 3.9) {
+            if (awayFromMob.horizontalDistanceSqr() > 0.01 && curTaskPos != null
+                && bot.getEyePosition().distanceTo(Vec3.atCenterOf(curTaskPos)) <= 3.9) {
                 arbiter.submit(ChannelArbiter.Channel.MOVE, 68, 0, "mine_kite_around_ore",
                     () -> moveAlongWorldVector(awayFromMob.normalize(), false, false));
             }
@@ -1419,18 +1281,18 @@ public final class AgentController {
         switch (chosen) {
             case COMBAT -> { if (bestCombatTarget != null) combat.submitCombat(arbiter, bestCombatTarget, activelyEating, preferEatSeparation); }
             case SEEK_LOS -> { if (seekBelief != null) combat.submitSeekLos(arbiter, seekBelief); }
-            case PILLAR_UP -> tickPillarUp(arbiter);
-            case BREAK_BLOCK -> tickBreakBlock(arbiter);
-            case PLACE_BLOCK -> tickPlaceBlock(arbiter);
-            case INTERACT_BLOCK -> tickInteractBlock(arbiter);
-            case CLEANUP_FOOTPRINT -> { if (cleanupRef != null) tickCleanupFootprint(cleanupRef, arbiter); }
-            case SEARCH_AREA -> tickSearchArea(arbiter);
+            case PILLAR_UP -> blockTasks.tickPillarUp(arbiter);
+            case BREAK_BLOCK -> blockTasks.tickBreakBlock(arbiter);
+            case PLACE_BLOCK -> blockTasks.tickPlaceBlock(arbiter);
+            case INTERACT_BLOCK -> blockTasks.tickInteractBlock(arbiter);
+            case CLEANUP_FOOTPRINT -> { if (cleanupRef != null) cleanupAndBoat.tickCleanupFootprint(cleanupRef, blockTasks, arbiter); }
+            case SEARCH_AREA -> idleAmbient.tickSearchArea(arbiter);
             case GOTO -> tickGoto(arbiter);
             case FOLLOW -> tickFollow(followRef, arbiter);
             case PICKUP_ITEM -> tickPickupItem(pickupRef, arbiter);
             case FORAGE_FOOD -> tickForageFood(arbiter, foodReserveRef);
             case AUTONOMY -> autonomyEngine.tickActiveAutonomy(bot, movementExecutor, fallMitigation, gaze, arbiter);
-            case IDLE -> tickIdle(followRef, arbiter);
+            case IDLE -> idleAmbient.tickIdle(followRef, survivalReflex.hasAnyFoodInInventory(), arbiter);
             default -> {}
         }
 
@@ -1462,438 +1324,10 @@ public final class AgentController {
         return null;
     }
 
-    private void tickCleanupFootprint(EphemeralBlockTracker.FootprintEntry target, ChannelArbiter arbiter) {
-        ServerLevel level = bot.serverLevel();
-        BlockPos pos = target.pos();
-        if (!pos.equals(cleanupTrackedPos)) {
-            cleanupTrackedPos = pos.immutable();
-            cleanupBestDistSq = Double.POSITIVE_INFINITY;
-            cleanupStallTicks = 0;
-        }
-        if (!level.hasChunkAt(pos)) {
-            navigateToward(pos, false, false);
-            return;
-        }
-
-        double curDistSq = bot.position().distanceToSqr(Vec3.atCenterOf(pos));
-        if (curDistSq + 0.05 < cleanupBestDistSq) {
-            cleanupBestDistSq = curDistSq;
-            cleanupStallTicks = 0;
-        } else if (movementExecutor.hasRecentMiningAdvance(pos, level.getGameTime())) {
-            cleanupStallTicks = 0;
-        } else if (++cleanupStallTicks > 120) {
-            EphemeralBlockTracker.deferEntry(level, pos, 60_000L);
-            movementExecutor.clear();
-            cleanupTrackedPos = null;
-            cleanupBestDistSq = Double.POSITIVE_INFINITY;
-            cleanupStallTicks = 0;
-            return;
-        }
-
-        if (target.isFluidSource) {
-            if (!FallMitigation.isFluidSourcePresent(level, pos)) {
-                EphemeralBlockTracker.markRemoved(level, pos);
-                return;
-            }
-            if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(pos)) > MovementPhysics.INTERACT_REACH) {
-                navigateToward(pos, false, false);
-                return;
-            }
-            int emptySlot = InventoryManager.findEmptyBucketInHotbar(bot.getInventory());
-            if (emptySlot < 0) {
-                // Request E-key L2->L1 fetch if an empty bucket is in backpack; NEVER silently erase tracked fluid!
-                int l2Bucket = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.BUCKET));
-                if (l2Bucket >= 9) {
-                    loadoutPrep.requestSlotFetch(l2Bucket);
-                }
-                return;
-            }
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 70, 1, "cleanup_fluid_look",
-                () -> gaze.trackPoint(bot, Vec3.atCenterOf(pos), 1.0f, false));
-            arbiter.submit(ChannelArbiter.Channel.MAINHAND, 70, 1, "cleanup_fluid", true, () -> {
-                if (FallMitigation.tryScoopFluidSource(bot, level, pos, emptySlot)) {
-                    EphemeralBlockTracker.markRemoved(level, pos);
-                    cleanupTrackedPos = null;
-                    cleanupStallTicks = 0;
-                }
-            });
-            return;
-        }
-
-        // Unified Zero-Through-Wall Mining Gate: fluid sources have empty OUTLINE shape (handled above),
-        // while solid footprints require exact unobstructed OUTLINE raycast before stopping navigation!
-        if (!MovementExecutor.canMineFromEye(level, bot, pos, MovementPhysics.INTERACT_REACH)) {
-            navigateToward(NavigationGoal.InteractTarget.of(pos, null), false, false);
-            return;
-        }
-        movementExecutor.clearPathOnly();
-
-        // Unified Polymorphic Drain-Before-Break Destructor (shared by RAII cleanup & explicit break_block!)
-        if (drainContainerViaSessionIfOccupied(level, pos, arbiter, "raii_drain_ephemeral")) {
-            cleanupStallTicks = 0;
-            return;
-        }
-
-        final BlockPos cleanPos = pos.immutable();
-        movementExecutor.tickProgressiveMineBlock(bot, level, gaze, cleanPos, arbiter, "cleanup_ephemeral", false, true, -1, () -> {
-            EphemeralBlockTracker.markRemoved(level, cleanPos);
-            autonomyEngine.recordSelfHarvestSpot(cleanPos);
-            if (cleanPos.equals(cleanupTrackedPos)) {
-                cleanupTrackedPos = null;
-                cleanupBestDistSq = Double.POSITIVE_INFINITY;
-                cleanupStallTicks = 0;
-            }
-        });
-    }
-
-    /**
-     * Unified Polymorphic Vanilla Container/Furnace Drainer (Zero X-Ray / Zero Item Spill):
-     * Shared identically by RAII ephemeral teardown AND player/Brain {@code break_block} commands.
-     * Returns {@code true} while still approaching/opening/emptying remaining items; {@code false} once empty.
-     */
-    private static int computeInventoryFingerprint(net.minecraft.world.entity.player.Inventory inv) {
-        int h = 1;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
-            h = 31 * h + (st.isEmpty() ? 0 : (st.getItem().hashCode() * 37 + st.getCount() * 13 + st.getDamageValue()));
-        }
-        return h;
-    }
-
-    /**
-     * Unified Polymorphic Vanilla Container/Furnace Drainer (Zero X-Ray / Zero Item Spill / Zero Magic Timers):
-     * Shared identically by RAII ephemeral teardown AND player/Brain {@code break_block} commands.
-     *
-     * <p>Leverages {@code CONTAINER_MENU}'s inherited {@code PlayerInventoryOps} while the screen is open:
-     * 1. Evicts clutter if full and pulls all container/furnace slots into inventory;
-     * 2. Piggybacks L2->L1 hotbar swap of the optimal mining tool (e.g. Pickaxe for Furnace) inside the SAME open screen;
-     * 3. Uses pure-state {@link DrainExhaustionGuard} (keyed by inventory fingerprint) so combat interruptions
-     *    NEVER skip draining, while genuinely full non-evictable backpacks never infinite-loop!</p>
-     */
-    private boolean drainContainerViaSessionIfOccupied(
-        ServerLevel level, BlockPos pos, ChannelArbiter arbiter, String owner
-    ) {
-        int invFp = computeInventoryFingerprint(bot.getInventory());
-        if (drainExhaustionGuard.isExhausted(pos, invFp)) {
-            return false;
-        }
-        BlockEntity be = level.getBlockEntity(pos);
-        if (!(be instanceof Container cont)) return false;
-        int slots = (be instanceof AbstractFurnaceBlockEntity) ? 3 : cont.getContainerSize();
-        boolean hasItems = false;
-        for (int s = 0; s < slots; s++) {
-            if (!cont.getItem(s).isEmpty()) {
-                hasItems = true;
-                break;
-            }
-        }
-        if (!hasItems) return false;
-
-        if (!pos.equals(drainSessionPos)) {
-            drainSessionPos = pos.immutable();
-            drainSessionStartFp = invFp;
-        }
-        WorkstationSession.Status wsStatus = workstationSession.tickPacedMenuInteraction(
-            level, bot, pos, gaze, arbiter, owner, 27,
-            () -> {
-                BlockEntity curBe = level.getBlockEntity(pos);
-                if (!(curBe instanceof Container c)) return false;
-                int nSlots = (curBe instanceof AbstractFurnaceBlockEntity) ? 3 : c.getContainerSize();
-                boolean movedOne = false;
-                for (int s = 0; s < nSlots; s++) {
-                    ItemStack st = c.getItem(s);
-                    if (st.isEmpty()) continue;
-                    int beforeCount = st.getCount();
-                    HomesteadManager.ensureL2CapacityFor(bot, st);
-                    ItemStack copy = st.copy();
-                    if (bot.getInventory().add(copy)) {
-                        c.setItem(s, ItemStack.EMPTY);
-                        movedOne = true;
-                        break;
-                    } else if (copy.getCount() < beforeCount) {
-                        c.setItem(s, copy);
-                        movedOne = true;
-                        break;
-                    }
-                }
-                if (movedOne) {
-                    c.setChanged();
-                }
-                if (!movedOne) return false;
-                // Check whether another non-empty slot remains to shift on the next 3-tick KLM step
-                for (int s = 0; s < nSlots; s++) {
-                    if (!c.getItem(s).isEmpty()) return true;
-                }
-                return false;
-            },
-            () -> {
-                // Inherited PlayerInventoryOps inside still-open CONTAINER_MENU:
-                // Piggyback L2 -> L1 swap of optimal mining tool (e.g. Pickaxe for Furnace) before closing!
-                BlockState targetState = level.getBlockState(pos);
-                MovementPhysics.MiningOption toolOpt = MovementPhysics.evaluateBestMiningTool(bot, level, pos, targetState);
-                if (toolOpt.bestToolSlot() >= 9) {
-                    HomesteadManager.promoteToHotbar(bot.getInventory(), toolOpt.bestToolSlot());
-                }
-            }
-        );
-        if (wsStatus == WorkstationSession.Status.NEED_APPROACH) {
-            navigateToward(pos, false, false);
-            return true;
-        }
-        if (wsStatus == WorkstationSession.Status.IN_PROGRESS) {
-            return true;
-        }
-        if (wsStatus == WorkstationSession.Status.COMPLETED) {
-            int postFp = computeInventoryFingerprint(bot.getInventory());
-            boolean movedAny = postFp != drainSessionStartFp;
-            boolean stillHasItems = false;
-            BlockEntity postBe = level.getBlockEntity(pos);
-            if (postBe instanceof Container postCont) {
-                int postSlots = (postBe instanceof AbstractFurnaceBlockEntity) ? 3 : postCont.getContainerSize();
-                for (int s = 0; s < postSlots; s++) {
-                    if (!postCont.getItem(s).isEmpty()) {
-                        stillHasItems = true;
-                        break;
-                    }
-                }
-            }
-            drainExhaustionGuard.recordCompletedPass(pos, movedAny, stillHasItems, postFp);
-            drainSessionPos = null;
-            return stillHasItems && movedAny;
-        }
-        // Status.FAILED (e.g. combat hurtTime interruption or pushed away): NEVER mark exhausted!
-        drainSessionPos = null;
-        // Yield cleanly so combat/recovery runs and next resume re-opens & drains cleanly!
-        return true;
-    }
-
-    private void tickBreakBlock(ChannelArbiter arbiter) {
-        if (blockTaskPos == null) {
-            advanceOrCompleteBlockTask(false);
-            return;
-        }
-        ServerLevel level = bot.serverLevel();
-        if (!level.hasChunkAt(blockTaskPos)) {
-            navigateToward(blockTaskPos, true);
-            return;
-        }
-        BlockState state = level.getBlockState(blockTaskPos);
-        if (state.isAir()) {
-            BlockPos done = blockTaskPos;
-            movementExecutor.cancelProgressiveMining(level);
-            homesteadManager.onSelfBrokeBlock(done);
-            autonomyEngine.recordSelfHarvestSpot(done);
-            completedQueuedActionsInBatch++;
-            BridgeServer.emitActionEvent(bot, "block_broken", "Finished breaking block at " + done.toShortString());
-            advanceOrCompleteBlockTask(true);
-            return;
-        }
-        if (!CompatBridge.canBreakInClaim(bot, blockTaskPos)) {
-            BlockPos denied = blockTaskPos;
-            BridgeServer.emitActionEvent(bot, "block_break_failed", "Denied by Flan land claim at " + denied.toShortString());
-            advanceOrCompleteBlockTask(false);
-            return;
-        }
-        // Unified Zero-Through-Wall Mining Gate: outer check uses exact same OUTLINE raycast as tickProgressiveMineBlock!
-        if (!MovementExecutor.canMineFromEye(level, bot, blockTaskPos, MovementPhysics.INTERACT_REACH)) {
-            BlockPos stand = homesteadManager.findAccessibleStandPosFor(level, blockTaskPos, bot.blockPosition());
-            navigateToward(NavigationGoal.InteractTarget.of(blockTaskPos, stand), true, bb.allowHelperBlocks);
-            checkExplicitBlockTaskStall(level, blockTaskPos, "block_break_failed", false);
-            return;
-        }
-        movementExecutor.clearPathOnly();
-        // Polymorphic Drain-Before-Break: empty any furnace/container contents via WorkstationSession before mining!
-        if (drainContainerViaSessionIfOccupied(level, blockTaskPos, arbiter, "break_drain_container")) {
-            checkExplicitBlockTaskStall(level, blockTaskPos, "block_break_failed", true);
-            return;
-        }
-        movementExecutor.tickProgressiveMineBlock(bot, level, gaze, blockTaskPos, arbiter, blockTaskReason, false);
-        boolean activelyMining = isExplicitBreakActivelyProgressing(
-            false, movementExecutor.hasRecentMiningAdvance(blockTaskPos, level.getGameTime())
-        );
-        checkExplicitBlockTaskStall(level, blockTaskPos, "block_break_failed", activelyMining);
-    }
-
     static boolean isExplicitBreakActivelyProgressing(boolean drainingContainer, boolean hasRecentMiningAdvance) {
         return drainingContainer || hasRecentMiningAdvance;
     }
 
-    private void tickPlaceBlock(ChannelArbiter arbiter) {
-        if (blockTaskPos == null) {
-            advanceOrCompleteBlockTask(false);
-            return;
-        }
-        ServerLevel level = bot.serverLevel();
-        if (!CompatBridge.canPlaceInClaim(bot, blockTaskPos)) {
-            BlockPos denied = blockTaskPos;
-            BridgeServer.emitActionEvent(bot, "block_place_failed", "Denied by Flan land claim at " + denied.toShortString());
-            advanceOrCompleteBlockTask(false);
-            return;
-        }
-        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(blockTaskPos)) > MovementPhysics.INTERACT_REACH) {
-            BlockPos stand = homesteadManager.findAccessibleStandPosFor(level, blockTaskPos, bot.blockPosition());
-            NavigationGoal placeGoal = stand != null
-                ? NavigationGoal.StandPoint.exact(stand)
-                : NavigationGoal.StandPoint.near(blockTaskPos, 2.5);
-            navigateToward(placeGoal, true, bb.allowHelperBlocks);
-            checkExplicitBlockTaskStall(level, blockTaskPos, "block_place_failed", false);
-            return;
-        }
-        arbiter.submit(ChannelArbiter.Channel.LOOK, 72, 1, "place_look",
-            () -> gaze.trackPoint(bot, Vec3.atCenterOf(blockTaskPos), 1.1f, false));
-        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 72, 1, "place_act", true, () -> {
-            boolean ok = tryPlaceBlockAt(blockTaskPos, blockTaskItem);
-            BlockPos done = blockTaskPos;
-            if (ok) completedQueuedActionsInBatch++;
-            BridgeServer.emitActionEvent(bot, ok ? "block_placed" : "block_place_failed",
-                (ok ? "Placed block at " : "Failed to place block at ") + done.toShortString());
-            advanceOrCompleteBlockTask(ok);
-        });
-    }
-
-    private void tickInteractBlock(ChannelArbiter arbiter) {
-        if (blockTaskPos == null) {
-            advanceOrCompleteBlockTask(false);
-            return;
-        }
-        ServerLevel level = bot.serverLevel();
-        if (!level.hasChunkAt(blockTaskPos)) {
-            navigateToward(blockTaskPos, true);
-            checkExplicitBlockTaskStall(level, blockTaskPos, "block_interact_failed", false);
-            return;
-        }
-        // Universal Look-and-Sync Invariant: interacting with ANY Container/Furnace uses real WorkstationSession
-        // (lid open -> visual inspection -> L3 belief sync if owned -> close -> report observed contents to Brain!).
-        BlockEntity be = level.getBlockEntity(blockTaskPos);
-        if (be instanceof Container) {
-            final BlockPos targetPos = blockTaskPos.immutable();
-            final String[] observedSummary = {"空"};
-            WorkstationSession.Status st = workstationSession.tickMenuInteraction(
-                level, bot, targetPos, gaze, arbiter, "interact_inspect_container",
-                WorkstationSession.computeDwellTicks(2),
-                () -> {
-                    BlockEntity curBe = level.getBlockEntity(targetPos);
-                    if (!(curBe instanceof Container c)) return false;
-                    if (homesteadManager.isOwnedContainerPos(targetPos)) {
-                        homesteadManager.openAndAuditOwnedStorage(bot, targetPos);
-                    } else if (curBe instanceof AbstractFurnaceBlockEntity fbe) {
-                        homesteadManager.syncOpenedFurnaceBelief(targetPos, fbe);
-                    }
-                    observedSummary[0] = HomesteadManager.formatContainerSummary(c, 12);
-                    return true;
-                }
-            );
-            if (st == WorkstationSession.Status.NEED_APPROACH) {
-                BlockPos stand = homesteadManager.findAccessibleStandPosFor(level, targetPos, bot.blockPosition());
-                navigateToward(NavigationGoal.InteractTarget.of(targetPos, stand), true, bb.allowHelperBlocks);
-                checkExplicitBlockTaskStall(level, targetPos, "block_interact_failed", false);
-                return;
-            }
-            if (st == WorkstationSession.Status.IN_PROGRESS) {
-                blockTaskNoProgressTicks = 0;
-                return;
-            }
-            String blockId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(targetPos).getBlock()).getPath();
-            if (st == WorkstationSession.Status.COMPLETED) {
-                completedQueuedActionsInBatch++;
-                BridgeServer.emitActionEvent(bot, "block_interacted",
-                    "Opened " + blockId + " at " + targetPos.toShortString() + " -> contents: [" + observedSummary[0] + "]");
-                advanceOrCompleteBlockTask(true);
-            } else {
-                BridgeServer.emitActionEvent(bot, "block_interact_failed",
-                    "Could not open " + blockId + " at " + targetPos.toShortString());
-                advanceOrCompleteBlockTask(false);
-            }
-            return;
-        }
-
-        WorkstationSession.Status st = workstationSession.tickDirectUseBlock(
-            level, bot, blockTaskPos, gaze, arbiter, "interact_block", MovementPhysics.INTERACT_REACH, () -> {
-                BlockPos done = blockTaskPos;
-                completedQueuedActionsInBatch++;
-                BridgeServer.emitActionEvent(bot, "block_interacted",
-                    "Interacted with block at " + done.toShortString());
-                advanceOrCompleteBlockTask(true);
-            }
-        );
-        if (st == WorkstationSession.Status.NEED_APPROACH) {
-            BlockPos stand = homesteadManager.findAccessibleStandPosFor(level, blockTaskPos, bot.blockPosition());
-            navigateToward(NavigationGoal.InteractTarget.of(blockTaskPos, stand), true, bb.allowHelperBlocks);
-            checkExplicitBlockTaskStall(level, blockTaskPos, "block_interact_failed", false);
-        } else if (st == WorkstationSession.Status.IN_PROGRESS) {
-            blockTaskNoProgressTicks = 0;
-        }
-    }
-
-    /**
-     * Physical no-progress circuit breaker for explicit block tasks (INTERACT/BREAK/PLACE):
-     * Prevents infinite deadlocks when a target is occluded or sealed behind an unreachable barrier,
-     * diagnosing the exact occluding block and checking whether the bot is trapped in a sealed enclosure!
-     */
-    private boolean checkExplicitBlockTaskStall(
-        ServerLevel level, BlockPos targetPos, String failEventName, boolean activelyProgressing
-    ) {
-        if (activelyProgressing) {
-            blockTaskNoProgressTicks = 0;
-            return false;
-        }
-        double distSq = bot.position().distanceToSqr(Vec3.atCenterOf(targetPos));
-        boolean movedMeaningfully = bot.getDeltaMovement().horizontalDistanceSqr() > 0.0025;
-        if (distSq + 0.05 < blockTaskBestDistSq) {
-            blockTaskBestDistSq = distSq;
-            blockTaskNoProgressTicks = 0;
-            return false;
-        }
-        if (movedMeaningfully && blockTaskNoProgressTicks < 60) {
-            return false;
-        }
-        blockTaskNoProgressTicks++;
-        if (blockTaskNoProgressTicks < 140) {
-            return false;
-        }
-
-        // Diagnose exact physical occlusion, unbreakable block, or enclosure trap before failing cleanly and advancing queue!
-        String detail = "Target at " + targetPos.toShortString() + " is occluded or unreachable after approach timeout";
-        BlockState targetSt = level.getBlockState(targetPos);
-        if (MovementExecutor.canMineFromEye(level, bot, targetPos, MovementPhysics.BLOCK_INTERACT_REACH)
-            && !targetSt.isAir()
-            && (targetSt.getDestroySpeed(level, targetPos) < 0.0f
-                || targetSt.getDestroyProgress(bot, level, targetPos) <= 0.0f)) {
-            String targetId = BuiltInRegistries.BLOCK.getKey(targetSt.getBlock()).getPath();
-            detail = "Target " + targetId + " at " + targetPos.toShortString() + " is unbreakable or cannot be mined";
-        } else {
-            BlockHitResult occ = WorkstationSession.firstOccludingHitFromEye(level, bot.getEyePosition(), targetPos, 5.2);
-            if (occ != null) {
-                String occId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(occ.getBlockPos()).getBlock()).getPath();
-                detail += " (occluded by " + occId + " at " + occ.getBlockPos().toShortString() + ")";
-            }
-        }
-
-        long nowMs = System.currentTimeMillis();
-        if (nowMs - lastLocalTrapCheckMs >= 15_000L) {
-            lastLocalTrapCheckMs = nowMs;
-            BlockPos bp = bot.blockPosition();
-            HomesteadTopology.BreakCostEvaluator eval = HomesteadTopology.liveEvaluator(level, bot, homesteadManager, true);
-            HomesteadTopology.BreachPlan esc = HomesteadTopology.solveEscapeFromBox(
-                level, bp, bp.getX() - 3, bp.getX() + 3, bp.getY() - 1, bp.getY() + 2, bp.getZ() - 3, bp.getZ() + 3,
-                eval, LogicalRoleCatalog.findBestTerrainBlockSlot(bot.getInventory()) >= 0
-            );
-            if (esc.outcome() == HomesteadTopology.BreachOutcome.SEALED_UNBREAKABLE
-                || esc.outcome() == HomesteadTopology.BreachOutcome.TOOL_INSUFFICIENT) {
-                String barrier = esc.dominantBarrierBlockId().isEmpty() ? "solid_barrier" : esc.dominantBarrierBlockId();
-                BridgeServer.emitActionEvent(bot, "trapped_in_enclosure",
-                    "Trapped inside sealed enclosure at " + bp.toShortString()
-                        + " (outcome=" + esc.outcome().name().toLowerCase()
-                        + ", barrier=" + barrier + ", minBreakTicks=" + esc.totalBreakTicks() + ")");
-            }
-        }
-
-        BridgeServer.emitActionEvent(bot, failEventName, detail);
-        advanceOrCompleteBlockTask(false);
-        return true;
-    }
-
-    /** Behaviors that legitimately drive progressive block mining across consecutive ticks. */
     static boolean retainsProgressiveMining(ActiveBehavior b) {
         return b == ActiveBehavior.BREAK_BLOCK
             || b == ActiveBehavior.CLEANUP_FOOTPRINT
@@ -1903,372 +1337,23 @@ public final class AgentController {
             || b == ActiveBehavior.PILLAR_UP;
     }
 
-    /** True iff overhead ceiling block can be broken reasonably with current tools (never punch stone barehanded!). */
     static boolean canBreakCeilingForPillar(BlockState ceilSt, MovementPhysics.MiningOption mine) {
         if (ceilSt == null || mine == null || mine.mineTicks() > 90) return false;
         if (ceilSt.requiresCorrectToolForDrops() && !mine.willDrop()) return false;
         return true;
     }
 
-    /**
-     * Unified Pure-Input Pillar-Up delegated to MovementExecutor.tickUnifiedPillarStep
-     * (single source of truth shared across Pathfinder, combat vertical escape, and explicit /agent pillar).
-     */
-    private void tickPillarUp(ChannelArbiter arbiter) {
-        if (pillarRemaining <= 0) {
-            clearBlockTask();
-            BridgeServer.emitActionEvent(bot, "pillar_done", "Finished pillaring up");
-            return;
-        }
-
-        ServerLevel level = bot.serverLevel();
-        BlockPos curCell = bot.blockPosition();
-        if (curCell.getY() > pillarLastY) {
-            pillarLastY = curCell.getY();
-            pillarStallTicks = 0;
-        } else if (++pillarStallTicks > 160) {
-            clearBlockTask();
-            BridgeServer.emitActionEvent(bot, "pillar_failed",
-                "Pillaring stalled with no altitude gain at " + curCell.toShortString());
-            return;
-        }
-
-        MovementPhysics.PillarPlacementOption opt = MovementPhysics.selectBestPillarOption(
-            level, bot, curCell, bot.getY(), 0.92
-        );
-        if (opt == null && !movementExecutor.isInCriticalMicroFrame(bot, fallMitigation)) {
-            // Unified ceiling-break pillar capability: break the lowest solid natural ceiling block obstructing
-            // pillar clearance ONLY when we actually have a viable tool (never punch stone/ore barehanded!).
-            BlockPos ceilingPos = curCell.above();
-            BlockState ceilSt = level.getBlockState(ceilingPos);
-            if (ceilSt.getCollisionShape(level, ceilingPos).isEmpty()) {
-                BlockPos upperCeiling = curCell.above(2);
-                BlockState upperSt = level.getBlockState(upperCeiling);
-                if (!upperSt.getCollisionShape(level, upperCeiling).isEmpty()
-                    && upperCeiling.getY() < Math.floor(bot.getY()) + 1.05 + MovementPhysics.entityHeight()) {
-                    ceilingPos = upperCeiling;
-                    ceilSt = upperSt;
-                }
-            }
-            if (!ceilSt.isAir()
-                && !ceilSt.getCollisionShape(level, ceilingPos).isEmpty()
-                && !Pathfinder.isHazard(level, ceilingPos)
-                && !(ceilSt.getBlock() instanceof net.minecraft.world.level.block.FallingBlock)
-                && ceilSt.getDestroySpeed(level, ceilingPos) >= 0.0f
-                && !ceilSt.is(net.minecraft.world.level.block.Blocks.OBSIDIAN)
-                && CompatBridge.canEditClaim(bot, ceilingPos)
-                && !SensitiveAuditManager.isProtectedFromAutonomousBreak(level, bot, ceilingPos, ceilSt)
-                && worldView.sampleAnthropicPotential(level, ceilingPos) < 0.42
-                && LogicalRoleCatalog.findBestTerrainBlockSlot(bot.getInventory()) >= 0) {
-                MovementPhysics.MiningOption mine = MovementPhysics.evaluateBestMiningTool(bot, level, ceilingPos, ceilSt);
-                if (canBreakCeilingForPillar(ceilSt, mine)) {
-                    movementExecutor.tickProgressiveMineBlock(bot, level, gaze, ceilingPos, arbiter, "pillar_break_ceiling", true);
-                    return;
-                }
-                String blockId = BuiltInRegistries.BLOCK.getKey(ceilSt.getBlock()).getPath();
-                clearBlockTask();
-                BridgeServer.emitActionEvent(bot, "pillar_failed",
-                    "Overhead block " + blockId + " requires a proper mining tool not currently in inventory (mineTicks=" + mine.mineTicks() + ")");
-                return;
-            }
-            clearBlockTask();
-            BridgeServer.emitActionEvent(bot, "pillar_failed",
-                "Current surface or blocks do not physically support jump-pillaring here");
-            return;
-        }
-
-        BlockPos placePos = opt != null ? opt.placePos() : curCell;
-        double targetSurfY = opt != null ? opt.newSurfaceY() : (curCell.getY() + 1.0);
-        int slot = opt != null ? opt.inventorySlot() : -1;
-        MovementExecutor.PillarStepOutcome outcome = movementExecutor.tickUnifiedPillarStep(
-            bot, level, gaze, placePos, targetSurfY, slot, arbiter, blockTaskReason, 93, () -> {
-                pillarRemaining--;
-                pillarStallTicks = 0;
-            }
-        );
-        if (outcome == MovementExecutor.PillarStepOutcome.FAILED) {
-            clearBlockTask();
-            BridgeServer.emitActionEvent(bot, "pillar_failed", "Interrupted or blocked overhead while pillaring");
-        }
-    }
-
-    /**
-     * Pure-Input Survival Reflex Intents (submits into ChannelArbiter; ZERO setDeltaMovement velocity cheats!).
-     */
-    /** True iff bot should pour water at feet to self-extinguish fire (always on dry land at ANY HP, or critical HP in lava). */
     static boolean shouldSelfExtinguishFire(boolean onFire, boolean inLava, boolean hasFireResistance, float health) {
-        if (!onFire || hasFireResistance) return false;
-        return !inLava || health < 14.0f;
-    }
-
-    private void submitSurvivalReflexIntents() {
-        if (bot.isPassenger()) return;
-        ServerLevel level = bot.serverLevel();
-        boolean survival = bot.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
-
-        // Keep afloat naturally via vanilla jump key when in water/lava — EXCEPT while intentionally diving
-        // toward an underwater goal (prevents 1..3 tick repath gaps from popping her back to the surface!).
-        // Emergency oxygen reflex (Priority 1 below, MOVE=97) ALWAYS overrides diving when air gets low.
-        if (bot.isInLava() || (bot.isInWater() && !movementExecutor.isActivelyDiving(bot))) {
-            arbiter.submit(ChannelArbiter.Channel.MOVE, 25, 0, "swim_float", () -> bot.setJumping(true));
-        }
-
-        // Priority 1: Dynamic AquaticProfile Oxygen Reflex -> surface toward nearest observed breath source
-        if (bot.isEyeInFluid(FluidTags.WATER)) {
-            AquaticPhysics.AquaticProfile aquaProfile = AquaticPhysics.AquaticProfile.fromBot(bot);
-            double depthToBreath = AquaticPhysics.estimateObservedDepthToBreath(
-                worldView.getVoxelGrid(), level, worldView, bot.blockPosition()
-            );
-            if (aquaProfile.needsEmergencySurface(depthToBreath)) {
-                BlockPos breathTarget = worldView.getVoxelGrid().findNearestBreathSource(bot.blockPosition(), 14);
-                if (breathTarget == null && !Pathfinder.isPassable(level, bot.blockPosition().above())) {
-                    breathTarget = findNearestSafeShore(level, bot.blockPosition(), 8);
-                }
-                final BlockPos targetPos = breathTarget;
-                if (targetPos != null) {
-                    Vec3 breathAim = Vec3.atCenterOf(targetPos);
-                    arbiter.submit(ChannelArbiter.Channel.LOOK, 96, 2, "drown_escape_look",
-                        () -> gaze.trackPoint(bot, breathAim, 1.35f, false));
-                }
-                arbiter.submit(ChannelArbiter.Channel.MOVE, 97, 2, "drown_escape", () -> {
-                    bot.setShiftKeyDown(false);
-                    bot.setJumping(true);
-                    if (targetPos != null) {
-                        MovementExecutor.projectWorldMoveToInputs(
-                            bot, Vec3.atCenterOf(targetPos).subtract(bot.position()), true, false
-                        );
-                    }
-                });
-            }
-        }
-
-        // Priority 2: Lava / Fire Escape -> swim to shore first; once on dry land (at ANY HP!) or critical HP in lava,
-        // immediately douse self-fire using WATER_BUCKET from L1 hotbar OR L2 backpack and scoop water right back up!
-        boolean hasFireRes = bot.hasEffect(net.minecraft.world.effect.MobEffects.FIRE_RESISTANCE);
-        if (survival && (bot.isInLava() || bot.isOnFire())) {
-            if (!level.dimensionType().ultraWarm() && fireWaterPickupPos == null
-                && shouldSelfExtinguishFire(bot.isOnFire(), bot.isInLava(), hasFireRes, bot.getHealth())) {
-                int waterSlot = InventoryManager.findWaterBucketInHotbar(bot.getInventory());
-                if (waterSlot < 0) {
-                    int l2Water = HomesteadManager.findItemInInventory(bot.getInventory(), s -> s.is(Items.WATER_BUCKET));
-                    if (l2Water >= 9) {
-                        waterSlot = HomesteadManager.promoteToHotbar(bot.getInventory(), l2Water);
-                    }
-                }
-                BlockPos feetPos = bot.blockPosition();
-                BlockPos belowPos = feetPos.below();
-                if (waterSlot >= 0 && !level.getBlockState(belowPos).isAir() && CompatBridge.canUseBucketInClaim(bot, feetPos)) {
-                    final int useSlot = waterSlot;
-                    arbiter.submit(ChannelArbiter.Channel.LOOK, 98, 2, "fire_douse_look",
-                        () -> gaze.trackAngles(bot, bot.getYRot(), 88.0f, 1.55f, false, 1.5f));
-                    arbiter.submit(ChannelArbiter.Channel.MAINHAND, 98, 2, "fire_douse", true, () -> {
-                        bot.getInventory().selected = useSlot;
-                        BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(belowPos).add(0, 0.5, 0), Direction.UP, belowPos, false);
-                        bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit);
-                        bot.swing(InteractionHand.MAIN_HAND, true);
-                        BlockState afterWater = level.getBlockState(feetPos);
-                        if (FallMitigation.isFluidSourcePresent(level, feetPos)) {
-                            EphemeralBlockTracker.recordPlacedBlock(level, feetPos, afterWater, "fire_douse");
-                        }
-                        fireWaterPickupPos = feetPos.immutable();
-                        fireWaterPickupDelay = 8;
-                        fireWaterPickupRetries = 0;
-                    });
-                }
-            }
-            if (bot.isInLava()) {
-                BlockPos shore = findNearestSafeShore(level, bot.blockPosition(), 6);
-                arbiter.submit(ChannelArbiter.Channel.MOVE, 98, 2, "lava_escape", () -> {
-                    bot.setJumping(true);
-                    if (shore != null) {
-                        MovementExecutor.projectWorldMoveToInputs(bot, Vec3.atBottomCenterOf(shore).subtract(bot.position()), true, false);
-                    }
-                });
-            }
-        }
-
-        // Priority 3: Reactive Falling-Block Dodge & Suffocation Escape (physical reflex replacing ceiling X-Ray!)
-        if (survival) {
-            // 3a. Dodge visible falling sand/gravel descending directly overhead
-            var fallingBox = bot.getBoundingBox().inflate(0.85, 0.0, 0.85).expandTowards(0.0, 5.0, 0.0);
-            var fallingList = level.getEntitiesOfClass(
-                net.minecraft.world.entity.item.FallingBlockEntity.class,
-                fallingBox,
-                e -> e.isAlive() && e.getY() > bot.getY() + 0.35 && e.getDeltaMovement().y < -0.02
-            );
-            if (!fallingList.isEmpty()) {
-                movementExecutor.cancelProgressiveMining(level);
-                BlockPos dodgePos = findSafeLateralDodgeTile(level, bot.blockPosition());
-                if (dodgePos != null) {
-                    Vec3 dodgeCenter = Vec3.atBottomCenterOf(dodgePos);
-                    arbiter.submit(ChannelArbiter.Channel.MOVE, 96, 3, "falling_block_dodge",
-                        () -> MovementExecutor.projectWorldMoveToInputs(bot, dodgeCenter.subtract(bot.position()), true, false));
-                }
-            }
-
-            // 3b. Suffocation self-rescue if buried inside sand/gravel/solid block
-            if (bot.isInWall()) {
-                BlockPos eyeBlock = BlockPos.containing(bot.getEyePosition());
-                BlockState eyeState = level.getBlockState(eyeBlock);
-                BlockPos breakPos = (!eyeState.isAir() && eyeState.getDestroySpeed(level, eyeBlock) >= 0.0f)
-                    ? eyeBlock
-                    : bot.blockPosition();
-                BlockState breakState = level.getBlockState(breakPos);
-                if (!breakState.isAir() && breakState.getDestroySpeed(level, breakPos) >= 0.0f
-                    && CompatBridge.canEditClaim(bot, breakPos)) {
-                    movementExecutor.tickProgressiveMineBlock(
-                        bot, level, gaze, breakPos, arbiter, "suffocation_rescue", false, true
-                    );
-                }
-            }
-        }
-    }
-
-    private int nbvScanHoldTicks = 0;
-    private int nbvScanCooldownTicks = 0;
-    private float nbvTargetYaw = 0.0f;
-    private float nbvTargetPitch = 0.0f;
-
-    private void submitNbvActiveGazeIntent() {
-        if (bot.isPassenger() || recentCombatTicks > 0) {
-            nbvScanHoldTicks = 0;
-            return;
-        }
-        if (nbvScanCooldownTicks > 0) {
-            nbvScanCooldownTicks--;
-            return;
-        }
-        if (nbvScanHoldTicks > 0) {
-            nbvScanHoldTicks--;
-            final float ty = nbvTargetYaw;
-            final float tp = nbvTargetPitch;
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 42, 0, "nbv_active_scan",
-                () -> gaze.trackAngles(bot, ty, tp, 0.72f, false, 8.0f));
-            if (nbvScanHoldTicks == 0) {
-                nbvScanCooldownTicks = 12;
-            }
-            return;
-        }
-        LocalVoxelGrid.NbvResult nbv = worldView.getLastNbv();
-        boolean enclosedOrCave = worldView.isSubterranean(bot.serverLevel(), bot.blockPosition())
-            || (nbv.opticalFrontierCount() >= 8 && nbv.opennessRatio() < 0.55);
-        if (!enclosedOrCave || nbv.bestGain() < 3.5) return;
-
-        // Only turn if the highest-gain frontier lies noticeably outside the current foveal direction
-        float yawDiff = Math.abs(Mth.wrapDegrees(nbv.bestYawDeg() - bot.getYRot()));
-        float pitchDiff = Math.abs(nbv.bestPitchDeg() - bot.getXRot());
-        if (yawDiff < 24.0f && pitchDiff < 18.0f) return;
-
-        nbvTargetYaw = nbv.bestYawDeg();
-        nbvTargetPitch = nbv.bestPitchDeg();
-        nbvScanHoldTicks = 8;
-        final float ty = nbvTargetYaw;
-        final float tp = nbvTargetPitch;
-        arbiter.submit(ChannelArbiter.Channel.LOOK, 42, 0, "nbv_active_scan",
-            () -> gaze.trackAngles(bot, ty, tp, 0.72f, false, 8.0f));
-    }
-
-    @Nullable
-    private static BlockPos findSafeLateralDodgeTile(ServerLevel level, BlockPos origin) {
-        for (Direction d : Direction.Plane.HORIZONTAL) {
-            BlockPos cand = origin.relative(d);
-            if (Pathfinder.isPassable(level, cand)
-                && !Pathfinder.isHazard(level, cand)
-                && !level.getBlockState(cand.below()).getCollisionShape(level, cand.below()).isEmpty()) {
-                return cand.immutable();
-            }
-        }
-        return null;
-    }
-
-    private void tickFireEscapeWaterPickup(ChannelArbiter arbiter) {
-        if (fireWaterPickupPos == null || --fireWaterPickupDelay > 0) return;
-        ServerLevel level = bot.serverLevel();
-        BlockPos pos = fireWaterPickupPos;
-
-        if (!FallMitigation.isFluidSourcePresent(level, pos)) {
-            EphemeralBlockTracker.markRemoved(level, pos);
-            fireWaterPickupPos = null;
-            fireWaterPickupRetries = 0;
-            return;
-        }
-        double reach = MovementPhysics.BLOCK_INTERACT_REACH;
-        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos)) > reach * reach || ++fireWaterPickupRetries > 20) {
-            // Abandon immediate pickup loop but leave EphemeralBlockTracker intact for Leave-No-Trace!
-            fireWaterPickupPos = null;
-            fireWaterPickupRetries = 0;
-            return;
-        }
-        int emptySlot = InventoryManager.findEmptyBucketInHotbar(bot.getInventory());
-        if (emptySlot < 0) return;
-
-        arbiter.submit(ChannelArbiter.Channel.LOOK, 91, 1, "fire_pickup_look",
-            () -> gaze.trackPoint(bot, Vec3.atCenterOf(pos), 1.35f, false));
-        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 91, 1, "fire_pickup", true, () -> {
-            if (FallMitigation.tryScoopFluidSource(bot, level, pos, emptySlot)) {
-                EphemeralBlockTracker.markRemoved(level, pos);
-                fireWaterPickupPos = null;
-                fireWaterPickupRetries = 0;
-            }
-        });
-    }
-
-    /**
-     * Overworld-Sovereign Home Gravity Tracking:
-     * Visiting non-Overworld dimensions NEVER resets awayFromHomeTicks; instead accumulates 1.3x homesickness
-     * and triggers a peaceful return home once sightseeing satisfies her wanderlust!
-     */
-    private void tickHomeGravity() {
-        String dimKey = currentDimKey();
-        String primaryHomeDim = HomeGravityField.primaryHomeDim();
-        if (primaryHomeDim.equals(dimKey) && overworldFallbackAnchor == null) {
-            overworldFallbackAnchor = bot.blockPosition();
-        }
-        HomeGravityField.GravitySample sample = currentGravity();
-        if (sample.inAnyComfortZone()) {
-            awayFromHomeTicks = Math.max(0, awayFromHomeTicks - 4);
-            awayFromHomeFrac = 0.0;
-        } else {
-            // Exact 1.3x homesickness accumulation outside primary home dimension (matches HomeGravityField spec!)
-            awayFromHomeFrac += sample.inNonHomeDimension() ? 1.3 : 1.0;
-            int whole = (int) awayFromHomeFrac;
-            if (whole > 0) {
-                awayFromHomeFrac -= whole;
-                awayFromHomeTicks = Math.min(HomeGravityField.AWAY_CAP_TICKS, awayFromHomeTicks + whole);
-            }
-        }
-
-        // Autonomous return to Primary Home dimension when homesick after cross-dimension sightseeing & idle
-        if (sample.shouldReturnToOverworld() && activeBehavior == ActiveBehavior.IDLE
-            && bb.followTargetName == null && recentCombatTicks == 0) {
-            companion.requestDimensionTravel(bot, primaryHomeDim, recentCombatTicks, true);
-        }
+        return SurvivalReflexController.shouldSelfExtinguishFire(onFire, inLava, hasFireResistance, health);
     }
 
     public HomeGravityField.GravitySample getCurrentGravitySample() {
-        return currentGravity();
-    }
-
-    private HomeGravityField.GravitySample currentGravity() {
-        return HomeGravityField.evaluate(
-            currentDimKey(), bot.position(), overworldFallbackAnchor, awayFromHomeTicks, companion.getMoodWanderlust()
-        );
+        return idleAmbient.currentGravity();
     }
 
     private BlockPos currentHomeTarget() {
-        BlockPos homestead = homesteadManager.getHomesteadAnchor();
-        String primaryHomeDim = HomeGravityField.primaryHomeDim();
-        if (homestead != null && primaryHomeDim.equals(currentDimKey())) {
-            return homestead;
-        }
-        HomeGravityField.GravitySample sample = currentGravity();
-        if (sample.dominantHomeName() != null) {
-            AgentConfig.HomeNode node = HomeGravityField.find(primaryHomeDim, sample.dominantHomeName());
-            if (node != null) return new BlockPos(node.x, node.y, node.z);
-        }
-        return overworldFallbackAnchor != null ? overworldFallbackAnchor : bot.blockPosition();
+        return idleAmbient.currentHomeTarget();
     }
-
     private String currentDimKey() {
         return bot.serverLevel().dimension().location().toString();
     }
@@ -2328,277 +1413,6 @@ public final class AgentController {
         movementExecutor.tickNavigate(bot, bb.gotoPos, bb.gotoTolerance, true, allowMut, allowMine, 0.88, true, fallMitigation, arbiter);
     }
 
-    private void tickSearchArea(ChannelArbiter arbiter) {
-        ServerLevel level = bot.serverLevel();
-        BlockPos center = bb.searchCenter != null ? bb.searchCenter : currentHomeTarget();
-        double radius = Math.max(8.0, Math.min(bb.searchRadius, 40.0));
-
-        if (currentSearchWaypoint == null || --searchWaypointTimeout <= 0
-            || bot.position().distanceTo(Vec3.atBottomCenterOf(currentSearchWaypoint)) <= 2.2) {
-            currentSearchWaypoint = pickBlindSearchPoint(level, center, radius);
-            searchWaypointTimeout = 140;
-            resetPath();
-        }
-        if (currentSearchWaypoint != null) {
-            movementExecutor.tickNavigate(bot, currentSearchWaypoint, 1.8, false, false, false, 0.85, true, fallMitigation, arbiter);
-            // Information-entropy driven search gaze: inspect the highest-staleness unobserved sector (zero sinusoidal wag!)
-            float entropyYaw = pickHighestEntropyLookYaw(10.0);
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 48, 0, "search_entropy_scan",
-                () -> gaze.trackAngles(bot, entropyYaw, 2.0f, 0.65f, false, 10.0f));
-        }
-    }
-
-    /** Selects the horizontal viewing azimuth whose 8x8x8 sector in SubjectiveWorldView has the highest staleness/entropy. */
-    private float pickHighestEntropyLookYaw(double sampleDist) {
-        long now = System.currentTimeMillis();
-        float bestYaw = bot.getYRot();
-        double bestEntropy = -1.0;
-        for (int i = 0; i < 8; i++) {
-            float yaw = i * 45.0f;
-            double rad = Math.toRadians(yaw);
-            int sx = (int) Math.floor(bot.getX() - Math.sin(rad) * sampleDist);
-            int sy = (int) Math.floor(bot.getY() + 1.0);
-            int sz = (int) Math.floor(bot.getZ() + Math.cos(rad) * sampleDist);
-            double staleness = worldView.sectorStaleness(sx, sy, sz, now);
-            // Slight continuity penalty for huge 180-deg whips so gaze glides across fresh sectors naturally
-            double turnPenalty = Math.abs(Mth.wrapDegrees(yaw - bot.getYRot())) / 720.0;
-            double score = staleness - turnPenalty;
-            if (score > bestEntropy) {
-                bestEntropy = score;
-                bestYaw = yaw;
-            }
-        }
-        return bestYaw;
-    }
-
-    private void tickIdle(@Nullable Entity partner, ChannelArbiter arbiter) {
-        // 1. Idle empty water bucket refill
-        if (!bot.isPassenger() && !bot.serverLevel().dimensionType().ultraWarm()
-            && InventoryManager.findWaterBucketInHotbar(bot.getInventory()) < 0) {
-            if (tickIdleBucketRefill(arbiter)) return;
-        } else {
-            bucketRefillWaterPos = null;
-        }
-
-        // 2. Return home ONLY after distant foraging (inventory storage unloading is owned solely by AutonomyEngine's
-        //    distance-coupled store_surplus_l3 so tickIdle NEVER runs a contradicting P_inv>0.65 no-mine A* storm!)
-        if (needReturnHomeAfterForage && hasAnyFoodInInventory()) {
-            needReturnHomeAfterForage = false;
-            forageRoamPos = null;
-            BlockPos homeTarget = currentHomeTarget();
-            if (returnHomePos == null && bot.blockPosition().distSqr(homeTarget) > 100.0) {
-                returnHomePos = homeTarget;
-                returnHomeTimeout = 240;
-            }
-        }
-        if (returnHomePos != null && !bot.isPassenger()) {
-            if (bot.position().distanceTo(Vec3.atBottomCenterOf(returnHomePos)) <= 4.0 || --returnHomeTimeout <= 0) {
-                returnHomePos = null;
-            } else {
-                hasIdleAnchor = false;
-                boolean allowSubEscape = worldView.isSubterranean(bot.serverLevel(), bot.blockPosition());
-                movementExecutor.tickNavigate(bot, returnHomePos, 3.0, false, allowSubEscape, allowSubEscape, 0.90, true, fallMitigation, arbiter);
-                return;
-            }
-        }
-
-        // 3. Ambient Life Micro-Affordances (seek rain roof/canopy or night campfire) & Mood-Scaled Wandering
-        if (partner == null && !bot.isPassenger()) {
-            if (wanderFriendUuid != null) {
-                Entity friend = bot.serverLevel().getEntity(wanderFriendUuid);
-                if (friend instanceof LivingEntity le && TacticalBlackboard.canPerceiveEntityVisually(bot, le) > 0
-                    && bot.distanceTo(friend) > 3.4 && bot.distanceTo(friend) < 22.0 && --wanderTimeout > 0) {
-                    hasIdleAnchor = false;
-                    arbiter.submit(ChannelArbiter.Channel.LOOK, 35, 0, "idle_friend_look",
-                        () -> gaze.trackPoint(bot, friend.getEyePosition(), 0.55f, false));
-                    arbiter.submit(ChannelArbiter.Channel.MOVE, 22, 0, "idle_friend_walk",
-                        () -> moveAlongWorldVector(friend.position().subtract(bot.position()), false, false));
-                    return;
-                }
-                wanderFriendUuid = null;
-                wanderCooldown = 100 + bot.getRandom().nextInt(100);
-            } else if (wanderPos != null) {
-                if (bot.position().distanceTo(Vec3.atBottomCenterOf(wanderPos)) > 1.8 && --wanderTimeout > 0) {
-                    hasIdleAnchor = false;
-                    movementExecutor.tickNavigate(bot, wanderPos, 1.6, false, false, false, 0.85, false, fallMitigation, arbiter);
-                    return;
-                }
-                wanderPos = null;
-                wanderCooldown = 100 + bot.getRandom().nextInt(100);
-            } else if (--sectorWanderCooldown <= 0) {
-                sectorWanderCooldown = 500 + bot.getRandom().nextInt(400);
-                BlockPos comfort = companion.findAmbientComfortSpot(bot);
-                if (comfort != null) {
-                    wanderPos = comfort;
-                    wanderTimeout = 160;
-                } else {
-                    pickSectorWanderTarget();
-                }
-            } else if (--wanderCooldown <= 0) {
-                pickIdleWanderTarget();
-            }
-        }
-
-        // 4. Joint Attention Saliency Gaze (speaker / acoustic alert / worksite / relaxed scenery)
-        Vec3 saliency = companion.computeSaliencyGazePoint(bot, tacticalBlackboard, partner);
-        if (saliency != null) {
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 38, 0, "idle_saliency",
-                () -> gaze.trackPoint(bot, saliency, 0.60f, false));
-            idleTargetYaw = bot.getYRot();
-            idleTargetPitch = bot.getXRot();
-        } else {
-            if (--idleLookCooldown <= 0) {
-                idleLookCooldown = 70;
-                idleTargetYaw = pickHighestEntropyLookYaw(12.0);
-                idleTargetPitch = 0.0f;
-            }
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 20, 0, "idle_entropy_gaze",
-                () -> gaze.trackAngles(bot, idleTargetYaw, idleTargetPitch, 0.35f, false, 8.0f));
-        }
-
-        // 5. Passive displacement check
-        checkIdlePassiveDisplacement();
-    }
-
-    private void checkIdlePassiveDisplacement() {
-        if (recentActiveTicks > 0 || bot.hurtTime > 0) {
-            hasIdleAnchor = false;
-            return;
-        }
-        if (!hasIdleAnchor) {
-            lastIdleAnchorPos = bot.position();
-            hasIdleAnchor = true;
-            return;
-        }
-        double moved = bot.position().distanceTo(lastIdleAnchorPos);
-        long now = System.currentTimeMillis();
-        if (moved >= 2.2) {
-            String cause = bot.isPassenger() ? "乘坐载具移动" : (bot.isInWater() ? "水流推动" : "外力推动");
-            ServerLevel lvl = bot.serverLevel();
-            BlockPos curBp = bot.blockPosition();
-            BlockPos originBp = BlockPos.containing(lastIdleAnchorPos);
-            Pathfinder.Capabilities caps = Pathfinder.Capabilities.fromBot(bot, false, false);
-            List<Pathfinder.PathStep> returnPath = Pathfinder.findPath(lvl, curBp, originBp, 1.5, caps);
-            double dropY = lastIdleAnchorPos.y - bot.getY();
-            boolean inHazard = Pathfinder.isHazard(lvl, curBp) || Pathfinder.isHazard(lvl, curBp.below());
-            boolean highReturnCost = inHazard || dropY >= 2.5 || (moved >= 2.5 && returnPath.isEmpty())
-                || returnPath.size() >= Math.max(8, (int) Math.ceil(moved * 2.2));
-
-            if (highReturnCost && (now - lastPassiveMoveEmitMs) > PASSIVE_EMIT_COOLDOWN_MS) {
-                lastPassiveMoveEmitMs = now;
-                pendingPassiveOrigin = null;
-                String costReason = inHazard ? "落入危险方块"
-                    : (dropY >= 2.5 ? String.format("落差 %.1f 格", dropY)
-                    : (returnPath.isEmpty() ? "无法自行返回原位" : String.format("返回绕路需 %d 步", returnPath.size())));
-                lastIdleAnchorPos = bot.position();
-                BridgeServer.emitActionEvent(bot, "passive_move",
-                    String.format("待机时发生高代价被动位移 %.1f 格（原因:%s，后果:%s），现位于 (%d,%d,%d)",
-                        moved, cause, costReason, curBp.getX(), curBp.getY(), curBp.getZ()));
-            } else {
-                pendingPassiveOrigin = lastIdleAnchorPos;
-                pendingPassiveAtMs = now;
-                pendingPassiveDist = moved;
-                pendingPassiveCause = cause;
-                lastIdleAnchorPos = bot.position();
-            }
-        }
-    }
-
-    private void pickSectorWanderTarget() {
-        ServerLevel level = bot.serverLevel();
-        BlockPos origin = bot.blockPosition();
-        long now = System.currentTimeMillis();
-        HomeGravityField.GravitySample gravity = currentGravity();
-        double scale = Math.max(0.6, companion.getMoodWanderlust());
-
-        List<BlockPos> candidates = new ArrayList<>();
-        List<Double> weights = new ArrayList<>();
-        double totalWeight = 0.0;
-
-        for (int i = 0; i < 12; i++) {
-            double ang = (i * (Math.PI * 2.0 / 12.0)) + (bot.getRandom().nextDouble() - 0.5) * 0.45;
-            double dist = (9.0 + bot.getRandom().nextDouble() * 14.0) * scale;
-            int cx = (int) Math.round(origin.getX() + Math.cos(ang) * dist);
-            int cz = (int) Math.round(origin.getZ() + Math.sin(ang) * dist);
-
-            double surfY = Pathfinder.findBestSurfaceInColumn(level, cx, cz, origin.getY() - 5.0, origin.getY() + 6.0, origin.getY());
-            if (Double.isNaN(surfY)) continue;
-            BlockPos stand = new BlockPos(cx, (int) Math.floor(surfY + 0.01), cz);
-            if (Pathfinder.isHazard(level, stand) || Pathfinder.isHazard(level, stand.below())
-                || Pathfinder.isWater(level, stand) || !CompatBridge.canStayInClaim(bot, stand)) {
-                continue;
-            }
-
-            // Reuse SubjectiveWorldView sector staleness directly as novelty curiosity!
-            double novelty = 0.20 + 0.80 * worldView.sectorStaleness(cx, stand.getY(), cz, now);
-            double anthroInterest = worldView.sampleAnthropicPotential(level, stand) * 0.65;
-            double gravityFactor = HomeGravityField.sectorMultiplier(gravity, Math.cos(ang), Math.sin(ang));
-            double score = ((0.40 + anthroInterest) * novelty + bot.getRandom().nextDouble() * 0.35) * gravityFactor;
-
-            candidates.add(stand);
-            weights.add(score);
-            totalWeight += score;
-        }
-
-        if (candidates.isEmpty() || totalWeight <= 0.0) {
-            pickIdleWanderTarget();
-            return;
-        }
-
-        double roll = bot.getRandom().nextDouble() * totalWeight;
-        double acc = 0.0;
-        for (int i = 0; i < candidates.size(); i++) {
-            acc += weights.get(i);
-            if (roll <= acc) {
-                wanderPos = candidates.get(i);
-                break;
-            }
-        }
-        wanderTimeout = 160;
-        wanderCooldown = 100 + bot.getRandom().nextInt(100);
-    }
-
-    private void pickIdleWanderTarget() {
-        ServerLevel level = bot.serverLevel();
-        HomeGravityField.GravitySample gravity = currentGravity();
-
-        double friendChance = 0.50 / (1.0 + 2.5 * gravity.pullStrength() * gravity.timeMultiplier());
-        if (bot.getRandom().nextDouble() < friendChance) {
-            List<LivingEntity> friends = level.getEntitiesOfClass(
-                LivingEntity.class, bot.getBoundingBox().inflate(20.0, 4.0, 20.0),
-                e -> e != bot && !(e instanceof Enemy) && !e.isInWater()
-                    && TacticalBlackboard.canPerceiveEntityVisually(bot, e) > 0
-            );
-            for (LivingEntity f : friends) {
-                if (bot.distanceTo(f) > 3.8) {
-                    wanderFriendUuid = f.getUUID();
-                    wanderPos = null;
-                    wanderTimeout = 110;
-                    return;
-                }
-            }
-        }
-
-        int stepRange = (int) Math.round((6 + bot.getRandom().nextInt(10)) * Math.max(0.7, companion.getMoodWanderlust()));
-        for (int attempt = 0; attempt < 10; attempt++) {
-            int dx = bot.getRandom().nextInt(stepRange * 2 + 1) - stepRange;
-            int dz = bot.getRandom().nextInt(stepRange * 2 + 1) - stepRange;
-            if (dx * dx + dz * dz < 16) continue;
-            BlockPos cand = bot.blockPosition().offset(dx, 0, dz);
-            for (int dy = 2; dy >= -2; dy--) {
-                BlockPos test = cand.offset(0, dy, 0);
-                if (Pathfinder.isStandable(level, test, false) && !Pathfinder.isHazard(level, test)
-                    && !Pathfinder.isWater(level, test) && CompatBridge.canStayInClaim(bot, test)) {
-                    wanderPos = test;
-                    wanderFriendUuid = null;
-                    wanderTimeout = 110;
-                    return;
-                }
-            }
-        }
-        wanderCooldown = 80;
-    }
-
     @Nullable
     private ItemEntity resolveCommittedPickupItem(double followDist, double followTolerance) {
         int emptySlots = WeaponArsenal.countEmptyMainSlots(bot.getInventory());
@@ -2644,7 +1458,7 @@ public final class AgentController {
             committedPickupUuid = null;
             return;
         }
-        hasIdleAnchor = false;
+        idleAmbient.clearIdleAnchor();
         if (bot.distanceTo(targetItem) <= 1.5) {
             targetItem.playerTouch(bot);
             if (!targetItem.isAlive()) committedPickupUuid = null;
@@ -2662,7 +1476,7 @@ public final class AgentController {
             bot, profile, movementExecutor, fallMitigation, gaze, arbiter, failedForagePositions, currentHomeTarget()
         );
         if (acted) {
-            needReturnHomeAfterForage = true;
+            idleAmbient.markNeedReturnHomeAfterForage();
             return;
         }
 
@@ -2670,7 +1484,8 @@ public final class AgentController {
         // (!isBaby, !isSheared, !isLikelyFencedLivestock), berry foraging, and scout roaming.
         // If no food source was found while urgently hungry near a visible player, emit an objective event.
         long now = System.currentTimeMillis();
-        boolean genuinelyIdle = (recentCombatTicks == 0 && bb.gotoPos == null && bb.followTargetName == null && blockTask == BlockTaskType.NONE);
+        boolean genuinelyIdle = (recentCombatTicks == 0 && bb.gotoPos == null && bb.followTargetName == null
+            && blockTasks.getBlockTaskType() == BlockTaskType.NONE);
         if (genuinelyIdle && profile.cookedNutritionTotal() == 0 && bot.getFoodData().getFoodLevel() <= 10
             && now - lastHungryNotifyMs > 60_000L) {
             boolean playerNearby = !level.getEntitiesOfClass(
@@ -2683,127 +1498,6 @@ public final class AgentController {
                     String.format("饱食度仅剩 %d、HP %.1f，背包无食物且附近未发现可用食材",
                         bot.getFoodData().getFoodLevel(), bot.getHealth()));
             }
-        }
-    }
-
-    private boolean tickIdleBucketRefill(ChannelArbiter arbiter) {
-        var inv = bot.getInventory();
-        int emptyBucketSlot = InventoryManager.findEmptyBucketInHotbar(inv);
-        if (emptyBucketSlot < 0) {
-            bucketRefillWaterPos = null;
-            return false;
-        }
-        ServerLevel level = bot.serverLevel();
-        if (bucketRefillWaterPos == null) {
-            if (bucketRefillCooldown > 0) return false;
-            bucketRefillWaterPos = findNearestWaterSource(level, bot.blockPosition(), 12);
-            if (bucketRefillWaterPos == null) {
-                bucketRefillCooldown = 100;
-                return false;
-            }
-            bucketRefillTimeout = 120;
-        }
-        if (--bucketRefillTimeout <= 0 || !isSourceWater(level, bucketRefillWaterPos)
-            || !CompatBridge.canUseBucketInClaim(bot, bucketRefillWaterPos)) {
-            bucketRefillWaterPos = null;
-            bucketRefillCooldown = 100;
-            return false;
-        }
-
-        if (bot.getEyePosition().distanceTo(Vec3.atCenterOf(bucketRefillWaterPos)) <= 3.8) {
-            BlockPos wp = bucketRefillWaterPos;
-            int slot = emptyBucketSlot;
-            arbiter.submit(ChannelArbiter.Channel.LOOK, 48, 1, "refill_look",
-                () -> gaze.trackPoint(bot, Vec3.atCenterOf(wp), 0.9f, false));
-            arbiter.submit(ChannelArbiter.Channel.MAINHAND, 48, 1, "refill_bucket", true, () -> {
-                inv.selected = slot;
-                bot.gameMode.useItem(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND);
-                bot.swing(InteractionHand.MAIN_HAND, true);
-            });
-            bucketRefillWaterPos = null;
-            bucketRefillCooldown = 60;
-            return true;
-        }
-
-        hasIdleAnchor = false;
-        movementExecutor.tickNavigate(bot, bucketRefillWaterPos, 2.5, false, false, false, 0.85, false, fallMitigation, arbiter);
-        return true;
-    }
-
-    /**
-     * Vanilla Boat Steering: drives AbstractBoat purely through vanilla paddle inputs (setInput),
-     * zero direct setYRot() / setDeltaMovement() physics overrides!
-     */
-    private void tickBoatDrive(AbstractBoat boat, BlockPos dest) {
-        double dx = (dest.getX() + 0.5) - boat.getX();
-        double dz = (dest.getZ() + 0.5) - boat.getZ();
-        double horizDist = Math.sqrt(dx * dx + dz * dz);
-        if (horizDist <= 2.5) {
-            boat.setInput(false, false, false, false);
-            bot.stopRiding();
-            scheduleBoatReclaimIfOwned(boat);
-            return;
-        }
-        float targetYaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
-        float yawDiff = Mth.wrapDegrees(targetYaw - boat.getYRot());
-        boolean turnLeft = yawDiff < -8.0f;
-        boolean turnRight = yawDiff > 8.0f;
-        boolean forward = Math.abs(yawDiff) < 68.0f;
-        boat.setInput(turnLeft, turnRight, forward, false);
-
-        double yawRad = Math.toRadians(boat.getYRot());
-        double fwdX = -Math.sin(yawRad);
-        double fwdZ = Math.cos(yawRad);
-        BlockPos ahead = BlockPos.containing(boat.getX() + fwdX * 1.5, boat.getY(), boat.getZ() + fwdZ * 1.5);
-        if (!Pathfinder.isWater(bot.serverLevel(), ahead) && !bot.serverLevel().getBlockState(ahead.below()).isAir()
-            && !Pathfinder.isWater(bot.serverLevel(), ahead.below())) {
-            boat.setInput(false, false, false, false);
-            bot.stopRiding();
-            scheduleBoatReclaimIfOwned(boat);
-        }
-    }
-
-    private void scheduleBoatReclaimIfOwned(AbstractBoat boat) {
-        if (lastOwnedBoatUuid != null && lastOwnedBoatUuid.equals(boat.getUUID())) {
-            reclaimBoatUntilMs = System.currentTimeMillis() + 5000L;
-        }
-    }
-
-    /**
-     * Reclaims our own deployed boat after shoreline dismount via vanilla melee break + item pickup,
-     * skipping immediately if inventory is full or the bot is under melee threat / lava danger.
-     */
-    private void tickBoatReclaim() {
-        if (lastOwnedBoatUuid == null || reclaimBoatUntilMs <= 0L) return;
-        long now = System.currentTimeMillis();
-        if (now > reclaimBoatUntilMs || bot.isPassenger() || isInTightMeleeCrisis()
-            || bot.isInLava() || bot.getInventory().getFreeSlot() < 0) {
-            reclaimBoatUntilMs = 0L;
-            return;
-        }
-        ServerLevel level = bot.serverLevel();
-        Entity ent = level.getEntity(lastOwnedBoatUuid);
-        if (!(ent instanceof AbstractBoat boat) || !boat.isAlive() || !boat.getPassengers().isEmpty()) {
-            lastOwnedBoatUuid = null;
-            reclaimBoatUntilMs = 0L;
-            return;
-        }
-        if (bot.distanceToSqr(boat) > 30.25) { // > 5.5 blocks away
-            reclaimBoatUntilMs = 0L;
-            return;
-        }
-        Vec3 boatCenter = boat.position().add(0.0, 0.35, 0.0);
-        arbiter.submit(ChannelArbiter.Channel.LOOK, 54, 1, "reclaim_boat_look",
-            () -> gaze.trackPoint(bot, boatCenter, 1.1f, false));
-        if (bot.distanceToSqr(boat) > 12.25) { // Step closer if 3.5..5.5 blocks
-            arbiter.submit(ChannelArbiter.Channel.MOVE, 54, 0, "reclaim_boat_move",
-                () -> MovementExecutor.projectWorldMoveToInputs(bot, boat.position().subtract(bot.position()), false, false));
-        } else {
-            arbiter.submit(ChannelArbiter.Channel.MAINHAND, 54, 1, "reclaim_boat", false, () -> {
-                if (!GazeController.isLookAligned(bot, boatCenter, 34.0f)) return;
-                bot.attack(boat);
-                bot.swing(InteractionHand.MAIN_HAND, true);
-            });
         }
     }
 
@@ -2943,36 +1637,7 @@ public final class AgentController {
     }
 
     void tryDeployBoatInWater(BlockPos dest) {
-        if (!bb.autoBoatCrossing || bot.isPassenger() || !bot.isInWater()) return;
-        if (bot.blockPosition().distSqr(dest) < 49.0) return;
-        int boatSlot = InventoryManager.findBoatInHotbar(bot.getInventory());
-        if (boatSlot < 0) return;
-
-        Vec3 dir = Vec3.atBottomCenterOf(dest).subtract(bot.position()).normalize();
-        BlockPos ahead = BlockPos.containing(bot.getX() + dir.x * 3.0, bot.getY(), bot.getZ() + dir.z * 3.0);
-        if (!Pathfinder.isWater(bot.serverLevel(), ahead)) return;
-
-        Vec3 aim = Vec3.atCenterOf(ahead);
-        arbiter.submit(ChannelArbiter.Channel.LOOK, 52, 1, "deploy_boat_look",
-            () -> gaze.trackPoint(bot, aim, 1.15f, false));
-        arbiter.submit(ChannelArbiter.Channel.MAINHAND, 52, 1, "deploy_boat", true, () -> {
-            if (!GazeController.isLookAligned(bot, aim, 32.0f)) return;
-            deployAndBoardBoat(boatSlot);
-        });
-    }
-
-    private void deployAndBoardBoat(int boatSlot) {
-        bot.getInventory().selected = boatSlot;
-        bot.gameMode.useItem(bot, bot.serverLevel(), bot.getMainHandItem(), InteractionHand.MAIN_HAND);
-        List<AbstractBoat> boats = bot.serverLevel().getEntitiesOfClass(
-            AbstractBoat.class, bot.getBoundingBox().inflate(3.0), b -> b.isAlive() && b.getPassengers().isEmpty()
-        );
-        if (!boats.isEmpty()) {
-            AbstractBoat boat = boats.get(0);
-            lastOwnedBoatUuid = boat.getUUID();
-            reclaimBoatUntilMs = 0L;
-            bot.interactOn(boat, InteractionHand.MAIN_HAND);
-        }
+        cleanupAndBoat.tryDeployBoatInWater(dest, arbiter);
     }
 
     private boolean checkPlayerEvasionOrHighSpeed(Entity player) {
@@ -3107,12 +1772,13 @@ public final class AgentController {
     /** Emits debounced factual social-perception cues (sustained staring / trailing) to System 2 Brain. */
     private void maybeEmitSocialPerceptionCues(long now) {
         // Do not emit suspicious staring/trailing alarms while actively executing a player's block task
-        if (blockTask != BlockTaskType.NONE) return;
+        if (blockTasks.getBlockTaskType() != BlockTaskType.NONE) return;
         for (TacticalBlackboard.EntityBelief b : tacticalBlackboard.getAllBeliefs()) {
             if (!b.isPlayer || !b.visibleNow) continue;
             // Looking at a companion you are actively following is normal cooperation, not suspicious staring!
             if (b.uuid.equals(bb.followTargetUuid)) continue;
-            if (!blockTaskRequester.isBlank() && b.name.equalsIgnoreCase(blockTaskRequester)) continue;
+            String req = blockTasks.getBlockTaskRequester();
+            if (!req.isBlank() && b.name.equalsIgnoreCase(req)) continue;
             if (now - b.social.lastSocialCueEmitMs < 45_000L) continue;
             if (b.social.continuousStareSec >= 4.2 && b.social.gazeAtMeEma >= 0.55) {
                 b.social.lastSocialCueEmitMs = now;
@@ -3297,58 +1963,6 @@ public final class AgentController {
         }
     }
 
-    private boolean tryPlaceBlockAt(BlockPos target, @Nullable String preferredItemId) {
-        ServerLevel level = bot.serverLevel();
-        if (!level.getBlockState(target).canBeReplaced() || !CompatBridge.canPlaceInClaim(bot, target)) return false;
-        if (!selectBlockItem(preferredItemId)) return false;
-
-        Direction supportDir = null;
-        BlockPos supportPos = null;
-        for (Direction d : Direction.values()) {
-            BlockPos adj = target.relative(d);
-            if (!level.getBlockState(adj).isAir()) {
-                supportPos = adj;
-                supportDir = d.getOpposite();
-                break;
-            }
-        }
-        if (supportPos == null) {
-            supportPos = target.below();
-            supportDir = Direction.UP;
-        }
-
-        bot.swing(InteractionHand.MAIN_HAND, true);
-        Vec3 hitPos = Vec3.atCenterOf(supportPos).add(
-            supportDir.getStepX() * 0.5, supportDir.getStepY() * 0.5, supportDir.getStepZ() * 0.5
-        );
-        BlockHitResult hit = new BlockHitResult(hitPos, supportDir, supportPos, false);
-        return bot.gameMode.useItemOn(bot, level, bot.getMainHandItem(), InteractionHand.MAIN_HAND, hit).consumesAction();
-    }
-
-    /** Strictly selects real items present in hotbar (NEVER conjures infinite cobblestone out of thin air!). */
-    private boolean selectBlockItem(@Nullable String preferredItemId) {
-        if (preferredItemId != null && !preferredItemId.isBlank()) {
-            ResourceLocation rl = ResourceLocation.tryParse(preferredItemId);
-            if (rl != null) {
-                Item wanted = BuiltInRegistries.ITEM.getValue(rl);
-                for (int i = 0; i < 9; i++) {
-                    if (bot.getInventory().getItem(i).is(wanted)) {
-                        bot.getInventory().selected = i;
-                        return true;
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < 9; i++) {
-            ItemStack stack = bot.getInventory().getItem(i);
-            if (!stack.isEmpty() && stack.getItem() instanceof BlockItem) {
-                bot.getInventory().selected = i;
-                return true;
-            }
-        }
-        return false;
-    }
-
     private void selectBestHotbarMelee() {
         int bestSlot = bot.getInventory().selected;
         int bestScore = 0;
@@ -3391,67 +2005,20 @@ public final class AgentController {
     }
 
     public int findGoldenAppleSlot() {
-        int bestSlot = -1;
-        int bestRank = -1;
-        for (int i = 0; i < 9; i++) {
-            ItemStack st = bot.getInventory().getItem(i);
-            if (st.is(Items.ENCHANTED_GOLDEN_APPLE) && bestRank < 2) {
-                bestRank = 2;
-                bestSlot = i;
-            } else if (st.is(Items.GOLDEN_APPLE) && bestRank < 1) {
-                bestRank = 1;
-                bestSlot = i;
-            }
-        }
-        return bestSlot;
+        return survivalReflex.findGoldenAppleSlot();
     }
 
     /** Finds best routine safe food in hotbar (excludes Golden Apples, raw cookables, and poisonous/rotten junk!). */
     public int findRoutineSafeFoodSlot() {
-        int bestSlot = -1;
-        double bestQuality = -1.0;
-        ServerLevel level = bot.serverLevel();
-        for (int i = 0; i < 9; i++) {
-            ItemStack st = bot.getInventory().getItem(i);
-            if (st.isEmpty() || st.is(Items.GOLDEN_APPLE) || st.is(Items.ENCHANTED_GOLDEN_APPLE)) continue;
-            if (!HomesteadManager.isSafeQualityFood(level, st)) continue;
-            var props = st.get(DataComponents.FOOD);
-            if (props != null && bot.canEat(props.canAlwaysEat())) {
-                double q = props.nutrition() * 2.0 + props.saturation() * 3.0;
-                if (q > bestQuality) {
-                    bestQuality = q;
-                    bestSlot = i;
-                }
-            }
-        }
-        // Starvation emergency fallback (foodLevel <= 6): allow raw cookable meat/fish (NEVER poisonous/rotten junk!)
-        if (bestSlot < 0 && bot.getFoodData().getFoodLevel() <= 6) {
-            for (int i = 0; i < 9; i++) {
-                ItemStack st = bot.getInventory().getItem(i);
-                if (!HomesteadManager.isCookableRawFood(level, st)) continue;
-                var props = st.get(DataComponents.FOOD);
-                if (props != null && bot.canEat(props.canAlwaysEat())) {
-                    return i;
-                }
-            }
-        }
-        return bestSlot;
+        return survivalReflex.findRoutineSafeFoodSlot();
     }
 
     public int findEdibleSlot() {
-        int routine = findRoutineSafeFoodSlot();
-        return routine >= 0 ? routine : findGoldenAppleSlot();
+        return survivalReflex.findEdibleSlot();
     }
 
     private boolean hasAnyFoodInInventory() {
-        var inv = bot.getInventory();
-        for (int i = 0; i < 36; i++) {
-            if (!inv.getItem(i).isEmpty() && inv.getItem(i).has(DataComponents.FOOD)) return true;
-        }
-        for (ItemStack st : inv.offhand) {
-            if (!st.isEmpty() && st.has(DataComponents.FOOD)) return true;
-        }
-        return false;
+        return survivalReflex.hasAnyFoodInInventory();
     }
 
     @Nullable
@@ -3472,25 +2039,7 @@ public final class AgentController {
 
     @Nullable
     BlockPos findNearestSafeShore(ServerLevel level, BlockPos origin, int radius) {
-        BlockPos best = null;
-        double bestDistSq = Double.MAX_VALUE;
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-                for (int dy = 2; dy >= -1; dy--) {
-                    BlockPos cand = origin.offset(dx, dy, dz);
-                    if (Pathfinder.isStandable(level, cand, false) && !Pathfinder.isHazard(level, cand)
-                        && !Pathfinder.isHazard(level, cand.below()) && !Pathfinder.isWater(level, cand)) {
-                        double dSq = cand.distSqr(origin);
-                        if (dSq < bestDistSq) {
-                            bestDistSq = dSq;
-                            best = cand;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        return best;
+        return SurvivalReflexController.findNearestSafeShore(level, origin, radius);
     }
 
     private BlockPos projectToGround(ServerLevel level, BlockPos pos) {
@@ -3500,49 +2049,6 @@ public final class AgentController {
             cur = cur.below();
         }
         return cur;
-    }
-
-    @Nullable
-    private BlockPos pickBlindSearchPoint(ServerLevel level, BlockPos center, double radius) {
-        int r = (int) radius;
-        for (int attempt = 0; attempt < 10; attempt++) {
-            int dx = bot.getRandom().nextInt(r * 2 + 1) - r;
-            int dz = bot.getRandom().nextInt(r * 2 + 1) - r;
-            if (dx * dx + dz * dz < 25) continue;
-            BlockPos cand = center.offset(dx, 0, dz);
-            if (cand.distSqr(bot.blockPosition()) < 25.0) continue;
-            for (int dy = 4; dy >= -4; dy--) {
-                BlockPos test = cand.offset(0, dy, 0);
-                if (Pathfinder.isStandable(level, test, false) && !Pathfinder.isHazard(level, test)) return test;
-            }
-        }
-        return center;
-    }
-
-    private static boolean isSourceWater(ServerLevel level, BlockPos pos) {
-        var fluid = level.getFluidState(pos);
-        return fluid.isSource() && fluid.is(FluidTags.WATER);
-    }
-
-    @Nullable
-    private static BlockPos findNearestWaterSource(ServerLevel level, BlockPos origin, int radius) {
-        BlockPos best = null;
-        double bestDistSq = Double.MAX_VALUE;
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-                for (int dy = 2; dy >= -3; dy--) {
-                    BlockPos pos = origin.offset(dx, dy, dz);
-                    if (isSourceWater(level, pos) && !Pathfinder.isHazard(level, pos.above())) {
-                        double dSq = pos.distSqr(origin);
-                        if (dSq < bestDistSq) {
-                            bestDistSq = dSq;
-                            best = pos.immutable();
-                        }
-                    }
-                }
-            }
-        }
-        return best;
     }
 
     private void pickupNearbyItems() {
@@ -3560,39 +2066,12 @@ public final class AgentController {
         }
     }
 
-    private void clearInputs() {
+    void clearInputs() {
         bot.xxa = 0.0f;
         bot.zza = 0.0f;
         bot.setJumping(false);
         bot.setSprinting(false);
         bot.setShiftKeyDown(false);
-    }
-
-    private void advanceOrCompleteBlockTask(boolean emitQueueDoneIfEmpty) {
-        QueuedBlockAction next = blockTaskQueue.pollFirst();
-        if (next != null) {
-            activateBlockAction(next);
-            return;
-        }
-        int totalDone = completedQueuedActionsInBatch;
-        clearBlockTask();
-        if (emitQueueDoneIfEmpty && totalDone > 0) {
-            BridgeServer.emitActionEvent(bot, "task_queue_done",
-                "Completed all " + totalDone + " queued block action(s)");
-        }
-    }
-
-    private void clearBlockTask() {
-        blockTask = BlockTaskType.NONE;
-        blockTaskPos = null;
-        blockTaskItem = null;
-        blockTaskRequester = "";
-        blockTaskNoProgressTicks = 0;
-        blockTaskBestDistSq = Double.POSITIVE_INFINITY;
-        blockTaskQueue.clear();
-        completedQueuedActionsInBatch = 0;
-        pillarRemaining = 0;
-        pillarAirTicks = 0;
     }
 
     private void resetPath() {
